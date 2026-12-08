@@ -26,7 +26,7 @@ namespace LearnPurrnet
         private void LateUpdate()
         {
             // 横向缩小 Game 窗口时，场地边缘仍然可见。
-            arenaCamera.orthographicSize = Mathf.Max(5.8f, 7.8f / arenaCamera.aspect);
+            arenaCamera.orthographicSize = Mathf.Max(6.1f, 9.3f / arenaCamera.aspect);
         }
 
         private void OnGUI()
@@ -52,7 +52,7 @@ namespace LearnPurrnet
             if (!player)
                 return;
 
-            var point = arenaCamera.WorldToScreenPoint(player.transform.position + Vector3.up * 1.35f);
+            var point = arenaCamera.WorldToScreenPoint(player.transform.position + Vector3.up * 2.15f);
             var badge = new Rect(point.x - 16, Screen.height - point.y - 21, 32, 21);
             DrawPanel(badge);
             GUI.Label(badge, "我", marker);
