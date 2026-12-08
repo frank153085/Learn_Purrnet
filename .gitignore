@@ -1,0 +1,28 @@
+# Unity caches, local settings, and build output
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+/[Cc]odeCoverage/
+
+# IDE caches and generated C# project files
+/.vs/
+/.idea/
+/*.csproj
+/*.sln
+/*.slnx
+/*.unityproj
+*.csproj.user
+*.suo
+*.userprefs
+*.sln.DotSettings.user
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
