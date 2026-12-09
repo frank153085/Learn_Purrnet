@@ -10,6 +10,9 @@ namespace LearnPurrnet.Arena
         public ArenaMap map;
         public int slot;
         internal Func<FighterInput> readInput;
+        PredictedEvent<CombatEffect> shotFeedback;
+        internal PredictedEvent<CombatEffect> LocalShot =>
+            shotFeedback ??= new PredictedEvent<CombatEffect>(predictionManager, this);
 
         protected override FighterMotion GetInitialState() => map.SpawnMotion(slot, 1);
 
@@ -38,23 +41,53 @@ namespace LearnPurrnet.Arena
             input.fire = false;
         }
 
+        internal FighterMotion ConfirmedMotion => isServer ? currentState :
+            TryGetLatestVerifiedState(out _, out var motion) ? motion : default;
+
+        static readonly Vector3 HurtSize = new Vector3(.67f, 1.91f, .65f);
+        internal static Bounds HurtBounds(Vector2 feet) => new Bounds((Vector3)feet + Vector3.up * (HurtSize.y * .5f), HurtSize);
+        PurrNet.Modules.RollbackModule history;
+        BoxCollider hitbox;
+        internal bool hasHitHistory => history != null;
+
         protected override void Simulate(FighterInput input, ref FighterMotion state, float delta)
         {
-            if (!state.canMove)
+            var match = map.match.currentState;
+            var fighter = match.Get(slot);
+            if (fighter.life != 0 && fighter.life != state.life)
+                state = map.SpawnMotion(slot, fighter.life);
+            state.canMove = match.phase == Phase.Playing && fighter.health > 0 && !(map.match.practice && slot == 1);
+            if (state.canMove)
+            {
+                if (input.sequence <= 0 || input.life != state.life)
+                    input = new FighterInput { aim = state.aim, gun = state.gun };
+                map.Move(ref state, input, delta);
+            }
+            else
+                state.moving = false;
+
+            // Clients predict contact against their local pose. The server queries recorded collider poses.
+            if (!isServer || map.match.practice)
                 return;
-            if (input.sequence <= 0 || input.life != state.life)
-                input = new FighterInput { aim = state.aim, gun = state.gun };
-            map.Move(ref state, input, delta);
+            if (history == null && predictionManager.lagCompensation.module is { } module)
+            {
+                hitbox = gameObject.AddComponent<BoxCollider>();
+                gameObject.layer = ArenaMap.FighterLayer + slot;
+                hitbox.size = HurtSize;
+                hitbox.center = Vector3.up * (HurtSize.y * .5f);
+                history = module;
+                history.Register(hitbox, .3f);
+            }
+            transform.position = state.position;
+            if (hitbox)
+                hitbox.enabled = fighter.health > 0;
         }
 
-        // Called by combat after the server's prediction tick. The opponent is rendered on the relay timeline.
-        internal double OpponentHistoryTick(double fallback)
+        protected override void OnDestroy()
         {
-            if (lastVerifiedTick is not ulong tick)
-                return fallback;
-            var world = predictionManager;
-            double viewTick = world.GetLagCompensationTick(owner, tick) - world.GetLagCompensationRelayOffset(owner, tick);
-            return world.TryGetColliderRollbackTick(Math.Max(0, viewTick), out double historyTick) ? historyTick : fallback;
+            if (hitbox)
+                history?.Unregister(hitbox);
+            base.OnDestroy();
         }
 
         protected override FighterMotion Interpolate(FighterMotion from, FighterMotion to, float t)

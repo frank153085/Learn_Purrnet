@@ -11,9 +11,10 @@ namespace LearnPurrnet.Arena
         public Camera vista;
         public Transform[] spawns;
         public ArenaPredictedMotor[] motors;
+        ArenaPredictedMatch cachedMatch;
+        public ArenaPredictedMatch match => cachedMatch ? cachedMatch : cachedMatch = GetComponent<ArenaPredictedMatch>();
         public const int WorldLayer = 8, FighterLayer = 9;
         public const int WorldMask = 1 << WorldLayer;
-        public const int BattleMask = WorldMask | (3 << FighterLayer);
         public const float Limit = 8.1f;
 
         public static Vector2 Shoulder(Vector2 feet, Gun gun) => feet + Vector2.up *
@@ -29,7 +30,7 @@ namespace LearnPurrnet.Arena
             life = life
         };
 
-        // Shared by the offline range and PurrDiction's predicted and authoritative ticks.
+        // Called from the motor's prediction tick on every peer.
         public void Move(ref FighterMotion s, FighterInput input, float dt)
         {
             const float radius = .32f, height = 1.92f;

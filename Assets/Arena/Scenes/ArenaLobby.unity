@@ -133,7 +133,6 @@ GameObject:
   - component: {fileID: 1778261027}
   - component: {fileID: 1778261026}
   - component: {fileID: 1778261025}
-  - component: {fileID: 1778261024}
   - component: {fileID: 1778261023}
   - component: {fileID: 1778261022}
   m_Layer: 0
@@ -170,23 +169,6 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 5d3682880729ef84bbc578262ef660a6, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
---- !u!114 &1778261024
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1778261021}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: ced7bf28cdbee104e8cdc34ab761b039, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  _playerPrefab: {fileID: 2577195516621515097, guid: 1a8c356e9b438b7438e8d95fa41fa59b, type: 3}
-  _ignoreNetworkRules: 0
-  spawnPoints:
-  - {fileID: 0}
-  - {fileID: 0}
 --- !u!114 &1778261025
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -205,7 +187,7 @@ MonoBehaviour:
   _cookieScope: 1
   _dontDestroyOnLoad: 0
   _transport: {fileID: 1778261026}
-  _networkPrefabs: {fileID: 11400000, guid: 76be45c3345f97b45a338b4c754ba819, type: 2}
+  _networkPrefabs: {fileID: 0}
   _networkAssets: {fileID: 0}
   _networkRules: {fileID: 11400000, guid: ff5a11973fb33cb488524e4ae0247f93, type: 2}
   _visibilityRules: {fileID: 11400000, guid: 8f014a5bd8dc68646a2a3c0b18c5bbd8, type: 2}

@@ -10,7 +10,6 @@ namespace LearnPurrnet.Arena
         public float runSpeed = 5.3f, jumpSpeed = 10, gravity = 24;
         public float rifleInterval = .15f, rocketInterval = .7f, rocketSpeed = 8, blastRadius = 2.5f;
         public int rifleDamage = 20, rocketDamage = 80;
-        public const float Step = 1f / 30f;
         public bool IsFinished(float remaining, int first, int second, out int winner)
         {
             winner = first == second ? -1 : first > second ? 0 : 1;

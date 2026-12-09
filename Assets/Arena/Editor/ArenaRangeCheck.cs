@@ -16,6 +16,7 @@ namespace LearnPurrnet.Arena.Editor
         static int stage = -1;
         static bool rifleWall, rocketWall, flight, backwards, rifleFlash, explosion, react, grip;
         static float originalX;
+        static int hitsBeforeRocket;
         static ArenaRangeCheck()
         {
             EditorApplication.update += Advance;
@@ -30,9 +31,9 @@ namespace LearnPurrnet.Arena.Editor
         static FighterInput Drive()
         {
             var p = play.fighters[0].State.position;
-            var gun = stage == 2 ? Gun.Launcher : Gun.Rifle;
+            var gun = stage == 2 || stage == 4 ? Gun.Launcher : Gun.Rifle;
             var dest = stage == 0   ? new Vector2(6, 2)
-                       : stage == 3 ? play.Frame.second.position + Vector2.up * 1.6f
+                       : stage >= 3 ? play.Frame.second.position + Vector2.up * 1.6f
                                     : new Vector2(0, .45f);
             return new FighterInput { gun = gun, move = stage == 0 ? -1 : 0, fire = stage != 0,
                                       aim = (dest - ArenaMap.Shoulder(p, gun)).normalized };
@@ -89,7 +90,14 @@ namespace LearnPurrnet.Arena.Editor
                 if (stage == 3)
                     react |= play.ConfirmedHits > 0 && play.Frame.second.health < play.map.rules.health &&
                              play.fighters[1].animator.GetCurrentAnimatorStateInfo(0).IsName("HitReact");
-                if (stage == 3 && elapsed > .5f && react)
+                if (stage == 3 && react)
+                {
+                    hitsBeforeRocket = play.ConfirmedHits;
+                    stage = 4;
+                    begin = Time.time;
+                    return;
+                }
+                if (stage == 4 && play.ConfirmedHits > hitsBeforeRocket && v.State.gun == Gun.Launcher)
                 {
                     if (!(rifleWall && rocketWall && flight && backwards && rifleFlash && explosion && grip))
                         throw new Exception(
@@ -98,15 +106,15 @@ namespace LearnPurrnet.Arena.Editor
                     if (!rules.IsFinished(0, 2, 2, out int tie) || tie != -1 ||
                         !rules.IsFinished(0, 1, 2, out int win) || win != 1 || rules.IsFinished(1, 2, 2, out _))
                         throw new Exception("Timed match result is incorrect");
-                    ArenaBlastCheck.Run(rules, false);
-                    ArenaBlastCheck.Run(rules, true);
+                    if (play.Frame.second.health > rules.health - rules.rifleDamage - 10)
+                        throw new Exception("Direct rocket failed to damage the exposed target");
                     Capture(play.map.vista);
                     Debug.Log("RANGE PASS backpedal, muzzle axis, left-hand grip, wall tracer, rocket flight, " +
                               "three-part explosion, hit reaction and health");
                     End(0);
                     return;
                 }
-                if (stage != 3 && elapsed > (stage == 0 ? .42f : stage == 1 ? .48f : 1.6f))
+                if (stage < 3 && elapsed > (stage == 0 ? .42f : stage == 1 ? .48f : 1.6f))
                 {
                     if (stage == 2 && play.Frame.second.health != play.map.rules.health)
                         throw new Exception("Wall did not shield target");

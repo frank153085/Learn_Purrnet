@@ -24,7 +24,7 @@ namespace LearnPurrnet.Arena
 
         public void MarkHit() => markerUntil = Time.unscaledTime + .19f;
 
-        public void Draw(RoomFrame frame, FighterState[] displayed, int maxHealth, Gun gun, Vector2 cursor)
+        public void Draw(MatchView frame, FighterState[] displayed, int maxHealth, Gun gun, Vector2 cursor)
         {
             if (title == null)
             {
@@ -59,7 +59,7 @@ namespace LearnPurrnet.Arena
             DrawCrosshair(cursor);
         }
 
-        void DrawMatchStatus(RoomFrame frame, FighterState own)
+        void DrawMatchStatus(MatchView frame, FighterState own)
         {
             string status;
             switch (frame.phase)

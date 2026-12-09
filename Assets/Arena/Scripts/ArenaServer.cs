@@ -1,9 +1,7 @@
-using System;
 using System.Collections.Generic;
 using System.Linq;
 using PurrNet;
 using PurrNet.Modules;
-using PurrNet.Transports;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -20,12 +18,11 @@ namespace LearnPurrnet.Arena
         }
         sealed class Room
         {
-            public int number, winner = -1;
+            public int number;
             public SceneID scene;
-            public ArenaBattle battle;
             public ArenaMap map;
-            public Phase phase;
-            public float clock;
+            public Phase announced;
+            public Phase phase => map ? map.match.currentState.phase : Phase.Waiting;
             public readonly Seat[] seats = new Seat[2];
             public int Count => (seats[0] != null ? 1 : 0) + (seats[1] != null ? 1 : 0);
         }
@@ -34,7 +31,6 @@ namespace LearnPurrnet.Arena
         readonly Dictionary<int, Room> rooms = new Dictionary<int, Room>();
         readonly Dictionary<PlayerID, Room> membership = new Dictionary<PlayerID, Room>();
         readonly List<int> retired = new List<int>();
-        long tickCosts, worstCost;
         int measuredTicks;
         public int RoomCount => rooms.Count;
 
@@ -54,8 +50,6 @@ namespace LearnPurrnet.Arena
             net.onPlayerLoadedScene -= Loaded;
             net.onPlayerLeft -= Disconnected;
             net.onTick -= Tick;
-            foreach (var room in rooms.Values)
-                room.battle?.Dispose();
         }
         void Request(PlayerID player, RoomRequest msg, bool server)
         {
@@ -104,7 +98,7 @@ namespace LearnPurrnet.Arena
             int slot = room.seats[0] == null ? 0 : 1;
             room.seats[slot] = new Seat { player = player };
             membership.Add(player, room);
-            if (room.battle != null)
+            if (room.map)
                 net.scenePlayersModule.AddPlayerToScene(player, room.scene);
             RefreshLobby();
         }
@@ -124,14 +118,11 @@ namespace LearnPurrnet.Arena
             int slot = Slot(room, p);
             room.seats[slot] = null;
             membership.Remove(p);
-            if (room.battle != null && !disconnected)
+            if (room.map && !disconnected)
                 net.scenePlayersModule.RemovePlayerFromScene(p, room.scene);
             if (room.phase == Phase.Playing || room.phase == Phase.Countdown)
             {
-                room.phase = Phase.Results;
-                room.winner = 1 - slot;
-                EnableMovement(room, false);
-                room.clock = 0;
+                room.map.match.Forfeit(1 - slot);
             }
             if (!disconnected)
                 Reply(p);
@@ -152,29 +143,10 @@ namespace LearnPurrnet.Arena
             foreach (var p in net.players)
                 Reply(p);
         }
-        static FighterInput CombatInput(Room room, int slot)
-        {
-            var motor = room.map.motors[slot];
-            var input = motor.currentInput;
-            var state = room.battle.Get(slot);
-            if (state.health <= 0 || input.room != room.number || input.sequence <= state.ack ||
-                input.life != state.motion.life)
-                return default;
-            return input;
-        }
-
-        static void EnableMovement(Room room, bool enabled)
-        {
-            foreach (var motor in room.map.motors)
-                motor.currentState.canMove = enabled && room.battle.Get(motor.slot).health > 0;
-        }
-
         void Tick(bool server)
         {
             if (!server)
                 return;
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            int tick = (int)net.tickModule.localTick;
             foreach (var r in rooms.Values)
             {
                 if (!net.sceneModule.TryGetSceneState(r.scene, out var ss))
@@ -184,28 +156,16 @@ namespace LearnPurrnet.Arena
                     retired.Add(r.number);
                     continue;
                 }
-                if (r.battle == null)
+                if (!r.map)
                 {
-                    r.map = ss.scene.GetRootGameObjects().Select(g => g.GetComponent<ArenaMap>()).First(m => m);
-                    var factory = net.GetModule<ColliderRollbackFactory>(true);
-                    if (!factory.TryGetModule(r.scene, out var rollback))
+                    var map = ss.scene.GetRootGameObjects().Select(g => g.GetComponent<ArenaMap>()).FirstOrDefault(m => m);
+                    if (!map || !map.match.predictionManager || map.motors.Any(m => !m.predictionManager))
                         continue;
-                    // The scene manager registers both authored identities before their seats are assigned.
-                    if (!r.map.motors[0].predictionManager || !r.map.motors[1].predictionManager)
-                        continue;
-                    r.map.effects.enabled = false;
-                    foreach (var light in r.map.GetComponentsInChildren<Light>())
+                    r.map = map;
+                    foreach (var light in map.GetComponentsInChildren<Light>())
                         light.enabled = false;
-                    foreach (var visual in r.map.GetComponentsInChildren<Renderer>())
+                    foreach (var visual in map.GetComponentsInChildren<Renderer>())
                         visual.enabled = false;
-                    r.battle = new ArenaBattle(r.map, false, rollback, r.map.motors);
-                    r.battle.OnCue += cue =>
-                    {
-                        cue.room = r.number;
-                        foreach (var seat in r.seats)
-                            if (seat != null)
-                                net.Send(seat.player, cue);
-                    };
                     foreach (var seat in r.seats)
                         if (seat != null)
                             net.scenePlayersModule.AddPlayerToScene(seat.player, r.scene);
@@ -214,64 +174,25 @@ namespace LearnPurrnet.Arena
                 {
                     for (int slot = 0; slot < r.seats.Length; slot++)
                         r.map.motors[slot].owner = r.seats[slot].player;
-                    r.phase = Phase.Countdown;
-                    r.clock = 3;
+                    r.map.match.Begin(r.number);
+                }
+                if (r.announced != r.phase)
+                {
+                    r.announced = r.phase;
                     RefreshLobby();
-                }
-                else if (r.phase == Phase.Countdown)
-                {
-                    r.clock -= ArenaRules.Step;
-                    if (r.clock <= 0)
-                    {
-                        r.phase = Phase.Playing;
-                        EnableMovement(r, true);
-                        r.clock = r.map.rules.roundSeconds;
-                        RefreshLobby();
-                    }
-                }
-                else if (r.phase == Phase.Playing)
-                {
-                    r.battle.Step(CombatInput(r, 0), CombatInput(r, 1), tick);
-                    r.clock -= ArenaRules.Step;
-                    int a = r.battle.Get(0).score, b = r.battle.Get(1).score;
-                    if (r.map.rules.IsFinished(r.clock, a, b, out int winner))
-                    {
-                        r.phase = Phase.Results;
-                        EnableMovement(r, false);
-                        r.clock = 0;
-                        r.winner = winner;
-                        RefreshLobby();
-                    }
-                }
-                if ((tick & 1) == 0)
-                {
-                    var frame = r.battle.Frame(r.number, r.phase, r.clock, r.winner);
-                    frame.tick = tick;
-                    foreach (var seat in r.seats)
-                        if (seat != null && seat.loaded)
-                            net.Send(seat.player, frame, Channel.UnreliableSequenced);
                 }
             }
             foreach (int id in retired)
             {
-                var room = rooms[id];
-                room.battle?.Dispose();
-                net.sceneModule.UnloadSceneAsync(room.scene);
+                net.sceneModule.UnloadSceneAsync(rooms[id].scene);
                 rooms.Remove(id);
             }
             retired.Clear();
-            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
-            tickCosts += elapsed;
-            worstCost = Math.Max(worstCost, elapsed);
             if (++measuredTicks == 150)
             {
-                double ms = 1000d / System.Diagnostics.Stopwatch.Frequency;
-                int rockets = rooms.Values.Sum(r => r.battle?.ActiveMissiles ?? 0);
-                Debug.Log(
-                    $"Arena rooms={rooms.Count} rockets={rockets} tickAvgMs={tickCosts*ms/measuredTicks:F3} tickMaxMs={worstCost*ms:F3}");
+                int rockets = rooms.Values.Where(r => r.map).Sum(r => r.map.match.currentState.rockets.Count);
+                Debug.Log($"Arena rooms={rooms.Count} rockets={rockets} tick={net.tickModule.localTick}");
                 measuredTicks = 0;
-                tickCosts = 0;
-                worstCost = 0;
             }
         }
     }

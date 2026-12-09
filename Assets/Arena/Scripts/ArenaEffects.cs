@@ -1,6 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.SceneManagement;
+using PurrNet.Pooling;
 
 namespace LearnPurrnet.Arena
 {
@@ -10,8 +10,8 @@ namespace LearnPurrnet.Arena
         public LineRenderer tracer;
         public GameObject rocketPrefab;
         public AudioClip metalImpact, rifleSound, launchSound, blastSound;
-        public ArenaRules rules;
-        readonly Dictionary<int, GameObject> rockets = new Dictionary<int, GameObject>();
+        readonly Dictionary<(int, int), GameObject> rockets = new Dictionary<(int, int), GameObject>();
+        readonly List<(int, int)> missing = new List<(int, int)>();
 
         public void Flash(Vector2 position, Vector2 direction, Gun gun)
         {
@@ -27,7 +27,7 @@ namespace LearnPurrnet.Arena
             fx.Play(true);
             Destroy(fx.gameObject, 2f);
         }
-        public void Present(BattleCue cue)
+        public void Present(CombatEffect cue)
         {
             switch (cue.kind)
             {
@@ -42,31 +42,36 @@ namespace LearnPurrnet.Arena
                     GetComponent<AudioSource>().PlayOneShot(metalImpact, .5f);
                 }
                 break;
-            case Cue.Launch:
-                var rocket = Instantiate(rocketPrefab, cue.start, Quaternion.LookRotation(cue.end), transform);
-                rockets.Add(cue.id, rocket);
-                break;
             case Cue.Explosion:
-                if (rockets.TryGetValue(cue.id, out var existing))
-                {
-                    Destroy(existing);
-                    rockets.Remove(cue.id);
-                }
                 Burst(explosion, cue.end, Vector2.up);
                 GetComponent<AudioSource>().PlayOneShot(blastSound, .75f);
                 break;
             }
         }
-        void Update()
+        public void ShowRockets(DisposableList<RocketState> active)
         {
-            foreach (var rocket in rockets.Values)
-                rocket.transform.position += rocket.transform.forward * (rules.rocketSpeed * Time.deltaTime);
-        }
-        public void Clear()
-        {
-            foreach (var rocket in rockets.Values)
-                Destroy(rocket);
-            rockets.Clear();
+            if (active.isDisposed)
+                return;
+            missing.Clear();
+            foreach (var key in rockets.Keys)
+                missing.Add(key);
+            for (int i = 0; i < active.Count; i++)
+            {
+                var rocket = active[i];
+                var key = (rocket.owner, rocket.sequence);
+                missing.Remove(key);
+                if (!rockets.TryGetValue(key, out var model))
+                {
+                    model = Instantiate(rocketPrefab, rocket.position, Quaternion.LookRotation(rocket.direction), transform);
+                    rockets.Add(key, model);
+                }
+                model.transform.position = rocket.position;
+            }
+            foreach (var key in missing)
+            {
+                Destroy(rockets[key]);
+                rockets.Remove(key);
+            }
         }
     }
 }

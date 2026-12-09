@@ -753,7 +753,6 @@ MonoBehaviour:
   rifleSound: {fileID: 8300000, guid: e780ee40e0264864a91e4d3c1e094d3f, type: 3}
   launchSound: {fileID: 8300000, guid: b7ec3640c9ee936459e09f89738a03b8, type: 3}
   blastSound: {fileID: 8300000, guid: 4bca5a7263c8e8e4aa80d6e9d7bf5af7, type: 3}
-  rules: {fileID: 11400000, guid: ba180e1ff3435e84090f2919225afa63, type: 2}
 --- !u!1 &1529217730118044002
 GameObject:
   m_ObjectHideFlags: 0
@@ -2186,6 +2185,7 @@ GameObject:
   m_Component:
   - component: {fileID: 3198403084829777653}
   - component: {fileID: 7304368787298755008}
+  - component: {fileID: 7755331100}
   m_Layer: 0
   m_Name: Depot
   m_TagString: Untagged
@@ -5337,3 +5337,18 @@ Transform:
   m_CorrespondingSourceObject: {fileID: -8679921383154817045, guid: a73fdf48467791045b1e117505b28829, type: 3}
   m_PrefabInstance: {fileID: 5361491676706655708}
   m_PrefabAsset: {fileID: 0}
+--- !u!114 &7755331100
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 4077816198359588160}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: e23e50ea2bd93b44fbf483a612591ccf, type: 3}
+  m_Name:
+  m_EditorClassIdentifier:
+  _predictionPolicySource: 1
+  _predictionPolicy: 0
+  practice: 0

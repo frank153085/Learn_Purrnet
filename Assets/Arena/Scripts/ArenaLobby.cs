@@ -14,7 +14,7 @@ namespace LearnPurrnet.Arena
         public Camera lobbyCamera;
         public ArenaPlay Play { get; private set; }
         public LobbyReply Membership { get; private set; }
-        public RoomFrame Latest { get; private set; }
+        public MatchView Latest => Play ? Play.Frame : default;
         public bool serverMode { get; private set; }
         string address = "127.0.0.1", number = "", notice = "";
         RoomListing[] rooms = Array.Empty<RoomListing>();
@@ -22,7 +22,6 @@ namespace LearnPurrnet.Arena
         Vector2 scroll;
         GUIStyle label, heading;
         Font font;
-        public event Action<BattleCue> CueReceived;
         void Awake()
         {
             var args = Environment.GetCommandLineArgs();
@@ -36,8 +35,6 @@ namespace LearnPurrnet.Arena
             if (port >= 0 && port + 1 < args.Length && ushort.TryParse(args[port + 1], out ushort value))
                 transport.serverPort = value;
             net.Subscribe<LobbyReply>(Reply, false);
-            net.Subscribe<RoomFrame>(Snapshot, false);
-            net.Subscribe<BattleCue>(ReceiveCue, false);
         }
         void Start()
         {
@@ -64,6 +61,8 @@ namespace LearnPurrnet.Arena
         {
             if (serverMode)
                 return;
+            if (connected && Membership.room != 0 && !Play)
+                TryEnterMatch();
             if (connected != net.isClient)
             {
                 connected = net.isClient;
@@ -88,7 +87,6 @@ namespace LearnPurrnet.Arena
             }
             lobbyCamera.gameObject.SetActive(true);
             ready = false;
-            Latest = default;
         }
         void Reply(PlayerID sender, LobbyReply reply, bool server)
         {
@@ -99,42 +97,24 @@ namespace LearnPurrnet.Arena
             if (reply.notice != null)
                 notice = reply.notice;
         }
-        void Snapshot(PlayerID sender, RoomFrame frame, bool server)
+        void TryEnterMatch()
         {
-            if (frame.room != Membership.room || frame.tick < Latest.tick)
-                return;
-            Latest = frame;
-            if (Play)
-            {
-                Play.Snapshot(frame);
-                return;
-            }
-            if (frame.phase == Phase.Waiting ||
-                !net.sceneModule.TryGetSceneState(new SceneID(Membership.scene), out var state))
+            if (!net.sceneModule.TryGetSceneState(new SceneID(Membership.scene), out var state) || !state.scene.isLoaded)
                 return;
             var map =
                 state.scene.GetRootGameObjects().Select(g => g.GetComponent<ArenaMap>()).FirstOrDefault(m => m);
-            if (!map)
+            if (!map || !map.match.predictionManager || map.match.Confirmed.room != Membership.room ||
+                map.match.Confirmed.phase == Phase.Waiting)
                 return;
             lobbyCamera.gameObject.SetActive(false);
             Play = map.gameObject.AddComponent<ArenaPlay>();
             Play.map = map;
             Play.leave = () => Request(RoomAction.Leave, Membership.room);
-            Play.Bind(Membership.slot, frame);
-        }
-        void ReceiveCue(PlayerID sender, BattleCue cue, bool server)
-        {
-            if (cue.room != Membership.room)
-                return;
-            CueReceived?.Invoke(cue);
-            if (Play)
-                Play.Show(cue);
+            Play.Bind(Membership.slot);
         }
         void OnDestroy()
         {
             net.Unsubscribe<LobbyReply>(Reply, false);
-            net.Unsubscribe<RoomFrame>(Snapshot, false);
-            net.Unsubscribe<BattleCue>(ReceiveCue, false);
             if (font)
                 Destroy(font);
         }

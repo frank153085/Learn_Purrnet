@@ -14,7 +14,7 @@ namespace LearnPurrnet.Arena.Tests
     {
         int id, pair, room, explosions, launches, hitEvents;
         float began, shootTime;
-        bool shooting, testingMotion, testingAmmo = true;
+        bool shooting, testingMotion, predictedAmmo, testingAmmo = true;
         string folder;
         ArenaLobby lobby;
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -89,10 +89,9 @@ namespace LearnPurrnet.Arena.Tests
                 File.Move(mapping + ".tmp", mapping);
             }
             Debug.Log("QA room " + id + " " + room);
-            lobby.net.Subscribe<BattleCue>(AuditCue, false);
-            lobby.net.Subscribe<RoomFrame>(AuditFrame, false);
             lobby.Request(RoomAction.Ready, room);
             yield return new WaitUntil(() => lobby.Play && lobby.Latest.phase == Phase.Playing);
+            lobby.Play.ConfirmedEffect += AuditCue;
             Mark("started" + id);
             lobby.Play.inputOverride = Drive;
             var motor = lobby.Play.map.motors[lobby.Membership.slot];
@@ -100,6 +99,7 @@ namespace LearnPurrnet.Arena.Tests
                                             motor.predictionManager.verifiedServerTick > 0);
             Check(!lobby.Play.map.motors[1 - lobby.Membership.slot].isOwner, "remote seat ownership");
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(j => Exists("started" + j)));
+            CheckRoomCharacters();
             began = Time.realtimeSinceStartup;
             yield return new WaitUntil(() => explosions >= 2 && lobby.Latest.first.ammo == 0);
             yield return new WaitForSecondsRealtime(1);
@@ -107,6 +107,8 @@ namespace LearnPurrnet.Arena.Tests
             Check(rtt >= 75, "latency simulation inactive: " + rtt + " ms");
             Debug.Log("QA measured RTT " + rtt + " ms");
             Check(launches == 2, "empty launcher or duplicate command spawned an extra rocket");
+            if (id % 2 == 0)
+                Check(predictedAmmo, "launcher ammo waited for the server echo");
             testingAmmo = false;
             Check(lobby.Latest.first.health == 100 && lobby.Latest.second.health == 100,
                   "wall blast damaged a player");
@@ -170,6 +172,7 @@ namespace LearnPurrnet.Arena.Tests
                     }
                     lobby.Request(RoomAction.Ready, room);
                     yield return new WaitUntil(() => lobby.Latest.phase == Phase.Playing);
+                    CheckRoomCharacters();
                     Mark(tag + "-live" + id);
                     yield return new WaitUntil(() => Exists(tag + "-live0") && Exists(tag + "-live1"));
                     if (id == 0)
@@ -209,14 +212,19 @@ namespace LearnPurrnet.Arena.Tests
             Mark("passed" + id);
             Application.Quit(0);
         }
-        void AuditFrame(PlayerID sender, RoomFrame f, bool server)
+        void CheckRoomCharacters()
         {
-            if (lobby.Membership.room == room && room != 0)
-                Check(f.room == room, "foreign room snapshot");
+            // Include the persistent lobby and other loaded scenes: their models share the match camera.
+            var demoPlayers = FindObjectsByType<DemoPlayer>(FindObjectsSortMode.None);
+            var fighters = FindObjectsByType<ArenaFighterView>(FindObjectsSortMode.None);
+            var seats = lobby.Play.fighters;
+            Check(demoPlayers.Length == 0 && fighters.Length == 2 && seats[0] != seats[1] &&
+                  fighters.Contains(seats[0]) && fighters.Contains(seats[1]),
+                  $"room {lobby.Membership.room} has {fighters.Length} Arena fighters and {demoPlayers.Length} Demo players");
         }
-        void AuditCue(PlayerID sender, BattleCue cue, bool server)
+        void AuditCue(CombatEffect cue)
         {
-            Check(cue.room == room, "foreign room combat event");
+            Check(lobby.Latest.room == room, "foreign room combat event");
             if (cue.kind == Cue.Launch)
                 launches++;
             if (cue.kind == Cue.Explosion && cue.contact && Mathf.Abs(Mathf.Abs(cue.end.x) - .7f) < .21f)
@@ -230,6 +238,8 @@ namespace LearnPurrnet.Arena.Tests
             if (testingMotion)
                 return new FighterInput { move = -.5f, jump = true, aim = Vector2.left, gun = Gun.Launcher };
             var own = lobby.Latest.Get(slot);
+            if (testingAmmo && slot == 0 && lobby.Play.map.match.currentState.first.ammo < own.ammo)
+                predictedAmmo = true;
             var target = lobby.Latest.Get(1 - slot);
             bool rifle = shooting && id == 0;
             var gun = rifle ? Gun.Rifle : Gun.Launcher;
