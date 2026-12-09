@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using UnityEngine.SceneManagement;
 
 namespace LearnPurrnet.Arena
@@ -19,7 +18,6 @@ namespace LearnPurrnet.Arena
         public readonly int capacity, minimum;
         public readonly LocalPhysicsMode physics;
         public readonly Func<Scene, IRoomGame> bind;
-        public string SceneName => Path.GetFileNameWithoutExtension(scenePath);
 
         public RoomGame(ushort id, string name, string scenePath, int capacity, int minimum,
                         LocalPhysicsMode physics, Func<Scene, IRoomGame> bind)

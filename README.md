@@ -19,11 +19,11 @@
 
 ## 从哪里读横版对战代码
 
-1. 从 `Assets/Arena/Scripts/ArenaPredictedMotor.cs` 开始。每个席位有一个预测身份。`GetFinalInput` 提交移动、瞄准和开火输入，`Simulate` 推进移动。自己的士兵使用本地预测，对手使用已确认位置插值。
+1. 从 `Assets/Arena/Games/SideScroller/Runtime/ArenaPredictedMotor.cs` 开始。每个席位有一个预测身份。`GetFinalInput` 提交移动、瞄准和开火输入，`Simulate` 推进移动。自己的士兵使用本地预测，对手使用已确认位置插值。
 2. 接着读 `ArenaPredictedMatch.LateSimulate`。两个席位完成移动后，同一预测 tick 处理枪械冷却、火箭飞行、掩体、伤害、重生和胜负。每个房间有自己的 `PredictionManager`。步枪在服务端使用 PurrDiction 的延迟补偿查询目标受击盒。
 3. `ArenaMatchState.cs` 中的 `MatchState` 保存双方战斗数值、在飞火箭和最近的表现事件。PurrDiction 管理每一份历史状态的复制、确认和回滚。地图、出生点和可调规则分别在 `ArenaMap` 与 `MatchRules.asset`。
 4. `ArenaPlay` 连接预测状态与显示。本机开火获准后立即播放枪口反馈，服务器确认后显示命中标记、血量和比分。`ArenaFighterView` 处理动作与握枪，`ArenaEffects` 按预测视图中的火箭位置绘制弹体。
-5. `ArenaServer` 用 PurrNet 管理房号、场景、席位、准备、弃权和回收。战斗运行在 PurrDiction 的 30 Hz 模拟中，状态发送频率配置为 15 Hz。离线靶场在本地使用 `LocalTransport` 启动 host，共用同一套战斗组件。
+5. `ArenaServer` 用 PurrNet 管理房号、场景、席位、准备和回收。`ShooterGame` 处理对战弃权与合作退房。战斗运行在 PurrDiction 的 30 Hz 模拟中，状态发送频率配置为 15 Hz。离线靶场在本地使用 `LocalTransport` 启动 host，共用同一套战斗组件。
 
 要复测多房间，先构建同一版本的 Windows 客户端和服务端，再选 **Arena → Build acceptance client**，从项目根目录运行 `Assets/Arena/Tests/RunMatchCheck.ps1`。它在本机启动一个独立战斗服和四个后台客户端，使用 UDP 5126，检查延迟下的本地起跳、对手视角和人为位置误差的自动校正，再验证计分、弃权及房间回收。测试记录在 `obj/ArenaQA`。
 

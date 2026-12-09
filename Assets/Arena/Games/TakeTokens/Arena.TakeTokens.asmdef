@@ -1,0 +1,5 @@
+{
+    "name": "Arena.TakeTokens",
+    "references": ["Arena.Rooms", "PurrNet.Runtime"],
+    "defineConstraints": ["UNITY_EDITOR || ARENA_DEV"]
+}

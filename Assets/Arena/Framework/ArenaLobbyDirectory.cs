@@ -24,6 +24,14 @@ namespace LearnPurrnet.Arena
                 requested.Add(player);
         }
 
+        public void Clear()
+        {
+            browsers.Clear();
+            requested.Clear();
+            snapshot = Array.Empty<RoomListing>();
+            dirty = true;
+        }
+
         public void Remove(PlayerID player)
         {
             browsers.Remove(player);

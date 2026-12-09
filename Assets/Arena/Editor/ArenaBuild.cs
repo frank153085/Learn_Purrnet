@@ -30,15 +30,16 @@ namespace LearnPurrnet.Arena.Editor
 
         public void OnProcessScene(Scene scene, BuildReport report)
         {
-            if (report == null || Path.GetFileName(report.summary.outputPath) != "ArenaServer.exe")
-                return;
+            if (report == null) return;
+            bool server = Path.GetFileName(report.summary.outputPath) == "ArenaServer.exe";
             foreach (var root in scene.GetRootGameObjects())
-                if (root && root.TryGetComponent<ArenaLobby>(out var lobby))
-                {
-                    lobby.viewPrefab = null;
-                    if (lobby.lobbyCamera)
-                        UnityEngine.Object.DestroyImmediate(lobby.lobbyCamera.gameObject);
-                }
+            {
+                if (!root) continue;
+                if (server && root.TryGetComponent<ArenaLobby>(out var lobby) && lobby.lobbyCamera)
+                    UnityEngine.Object.DestroyImmediate(lobby.lobbyCamera.gameObject);
+                if (!server && root.TryGetComponent<ArenaMap>(out var map) && !map.match.practice)
+                    root.AddComponent<ShooterViewAssets>().prefab = ShooterViewAssets.EditorPrefab();
+            }
         }
         [MenuItem("Arena/Build Windows client and server")]
         public static void Windows() => Pair("Builds/Arena", false);
@@ -90,7 +91,14 @@ namespace LearnPurrnet.Arena.Editor
                             .ToArray();
             if (!paths.Contains("Assets/Arena/MatchRules.asset"))
                 throw new Exception("Unity build report has no packed Arena rules: " + path);
-            File.WriteAllLines(Path.Combine(Path.GetDirectoryName(path), "PackedAssets.txt"), scenes.Concat(paths));
+            var manifest = scenes.Concat(paths).Distinct().ToArray();
+            foreach (var definition in ArenaCatalog.Create(true).Games)
+            {
+                bool expected = scenes.Contains(definition.scenePath);
+                if (manifest.Contains(definition.scenePath) != expected)
+                    throw new Exception("Unexpected gameplay scene in build: " + definition.scenePath);
+            }
+            File.WriteAllLines(Path.Combine(Path.GetDirectoryName(path), "PackedAssets.txt"), manifest);
             if (server)
             {
                 var invalid =

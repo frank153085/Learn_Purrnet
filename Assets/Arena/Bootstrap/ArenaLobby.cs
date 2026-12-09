@@ -12,7 +12,6 @@ namespace LearnPurrnet.Arena
         public NetworkManager net;
         public UDPTransport transport;
         public Camera lobbyCamera;
-        public ArenaRoomView viewPrefab;
         IRoomView view;
         public ArenaPlay Play => ActiveView as ArenaPlay;
         public IRoomView ActiveView => view is UnityEngine.Object obj && !obj ? null : view;
@@ -34,7 +33,7 @@ namespace LearnPurrnet.Arena
             serverMode = ArenaEndpoint.Configure(transport);
             games = ArenaCatalog.Create(ArenaEndpoint.Development);
             GetComponent<ArenaServer>().Games = games;
-            ArenaCatalog.RegisterViews(views, viewPrefab, net);
+            ArenaCatalog.RegisterViews(views, net);
             client = new RoomClient(net);
             client.Changed += OnMembership;
         }

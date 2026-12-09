@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity')][string]$Scenario='Coop',
+    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks')][string]$Scenario='Coop',
     [ValidateSet(1,2,4,8)][int[]]$Rooms=@(1,2,4,8),
     [switch]$CaptureView,
     [string]$ReleaseBuild='Builds/Arena',
@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 $project=(Resolve-Path "$PSScriptRoot/../../..").Path
 $serverExe=Join-Path $project "$DevelopmentBuild/Server/ArenaServer.exe"
 $clientExe=Join-Path $project 'obj/ArenaQA/Client/Probe.exe'
-if($Scenario -in @('CoopTie','Recovery','InitialLoad')){$serverExe=$clientExe}
+if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks')){$serverExe=$clientExe}
 if($Scenario -eq 'Release'){$serverExe=Join-Path $project "$ReleaseBuild/Server/ArenaServer.exe"}
 foreach($exe in @($serverExe,$clientExe)){if(!(Test-Path -LiteralPath $exe)){throw "Missing $exe"}}
 $run=Join-Path $project ('obj/ArenaQA/'+$Scenario+'-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -21,6 +21,8 @@ $overBudget=@()
 foreach($count in $Rooms){
     $folder=Join-Path $run "$count-rooms"
     New-Item -Type Directory -Path $folder | Out-Null
+    $mixed=$Scenario -in @('Mixed','RoundTasks')
+    $clients=if($mixed){5}else{2*$count}
     $workers=@()
     $observer=$null
     $quotedFolder='"'+$folder+'"'
@@ -30,6 +32,7 @@ foreach($count in $Rooms){
         if($Scenario -eq 'Capacity'){$serverArgs+=@('-arena-metrics',$quotedFolder)}
         if($Scenario -eq 'CoopTie'){$serverArgs+=@('-arena-same-tick',$quotedFolder)}
         if($Scenario -in @('Recovery','InitialLoad')){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
+        if($Scenario -eq 'RoundTasks'){$serverArgs+=@('-arena-task-server',$quotedFolder)}
         $workers+=Start-Process -FilePath $serverExe -ArgumentList $serverArgs -WindowStyle Hidden -PassThru
         Start-Sleep -Seconds 2
         $workers[0].Refresh()
@@ -45,13 +48,14 @@ foreach($count in $Rooms){
                 Start-Sleep -Milliseconds 100
             }
         }
-        foreach($i in 0..(2*$count-1)){
-            $probe=if($Scenario -eq 'InitialLoad'){'-arena-lobby-probe'}else{'-arena-wave'}
+        foreach($i in 0..($clients-1)){
+            $probe=if($mixed){'-arena-mixed'}elseif($Scenario -eq 'InitialLoad'){'-arena-lobby-probe'}else{'-arena-wave'}
             $clientArgs=$common+@($probe,$i,$quotedFolder,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
             if($CaptureView -and $i -eq 0 -and $Scenario -in @('Coop','CoopTie')){
                 $clientArgs=@($clientArgs | Where-Object {$_ -notin @('-nographics','-batchmode')})
                 $clientArgs+=@('-arena-capture','-screen-fullscreen',0,'-screen-width',1024,'-screen-height',600)
             }
+            if($Scenario -eq 'RoundTasks'){$clientArgs+='-arena-tasks'}
             if($Scenario -eq 'CoopTie'){$clientArgs+='-arena-tie-client'}
             if($Scenario -eq 'Release'){$clientArgs+='-arena-release-check'}
             if($Scenario -eq 'Recovery'){$clientArgs+='-arena-recovery-client'}
@@ -67,7 +71,7 @@ foreach($count in $Rooms){
             if($observer -and $observer.HasExited -and !(Test-Path "$folder/observer-passed")){throw 'Lobby observer failed'}
             $allReady=$true
             $allPassed=$true
-            foreach($i in 0..(2*$count-1)){
+            foreach($i in 0..($clients-1)){
                 if(!(Test-Path "$folder/ready$i")){$allReady=$false}
                 if(!(Test-Path "$folder/passed$i")){
                     $allPassed=$false
@@ -86,6 +90,7 @@ foreach($count in $Rooms){
                 $nextSample=(Get-Date).AddSeconds(1)
             }
             if($observer -and !(Test-Path "$folder/observer-passed")){$allPassed=$false}
+            if($Scenario -eq 'RoundTasks' -and !(Test-Path "$folder/server-stop-ok")){$allPassed=$false}
             if($allPassed){break}
             Start-Sleep -Milliseconds 350
         }

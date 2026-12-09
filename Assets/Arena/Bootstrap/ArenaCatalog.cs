@@ -8,16 +8,21 @@ namespace LearnPurrnet.Arena
     public static class ArenaCatalog
     {
         public static void RegisterViews(Dictionary<ushort, Func<Scene, RoomMembership, Action, IRoomView>> views,
-                                         ArenaRoomView prefab, NetworkManager net)
+                                         NetworkManager net)
         {
-            IRoomView Bind(Scene scene, RoomMembership member, Action leave) => ShooterView.Bind(scene, member, prefab, leave);
-            views.Add(ShooterGame.Duel, Bind);
-            views.Add(ShooterGame.Coop, Bind);
+            views.Add(ShooterGame.Duel, ShooterView.Bind);
+            views.Add(ShooterGame.Coop, ShooterView.Bind);
+#if UNITY_EDITOR || ARENA_DEV
+            views.Add(Tokens.TokenTable.GameId, (scene, player, leave) => Tokens.TokenView.Bind(scene, player, leave, net));
+#endif
         }
         public static GameRegistry Create(bool development)
         {
             var games = new GameRegistry();
             ShooterGame.Register(games);
+#if UNITY_EDITOR || ARENA_DEV
+            if (development) Tokens.TokenTable.Register(games);
+#endif
             return games;
         }
     }

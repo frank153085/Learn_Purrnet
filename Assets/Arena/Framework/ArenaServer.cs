@@ -3,7 +3,7 @@ using System.Linq;
 using PurrNet;
 using PurrNet.Modules;
 using UnityEngine;
-using UnityEngine.SceneManagement;
+using PurrNet.Transports;
 
 namespace LearnPurrnet.Arena
 {
@@ -33,7 +33,7 @@ namespace LearnPurrnet.Arena
         readonly Dictionary<int, Room> rooms = new Dictionary<int, Room>();
         readonly Dictionary<PlayerID, Room> membership = new Dictionary<PlayerID, Room>();
         readonly List<int> retired = new List<int>();
-        readonly List<ArenaSceneLoad> unloading = new List<ArenaSceneLoad>();
+        RoomSceneLoader scenes;
         ArenaLobbyDirectory directory;
         public int RoomCount => rooms.Count;
 #if UNITY_EDITOR || ARENA_DEV
@@ -44,6 +44,7 @@ namespace LearnPurrnet.Arena
         void Awake()
         {
             net = GetComponent<NetworkManager>();
+            scenes = new RoomSceneLoader(net);
             directory = new ArenaLobbyDirectory(() => rooms.Values.Where(r => r.Count > 0)
                 .Select(r => new RoomListing { room = r.number, players = r.Count, stage = r.Stage, status = r.Status, game = r.game.id, capacity = r.seats.Capacity })
                 .ToArray());
@@ -51,6 +52,7 @@ namespace LearnPurrnet.Arena
             net.onPlayerLoadedScene += Loaded;
             net.onPlayerLeft += Disconnected;
             net.onTick += Tick;
+            net.onServerConnectionState += ServerState;
         }
         void OnDestroy()
         {
@@ -58,13 +60,19 @@ namespace LearnPurrnet.Arena
             net.onPlayerLoadedScene -= Loaded;
             net.onPlayerLeft -= Disconnected;
             net.onTick -= Tick;
+            net.onServerConnectionState -= ServerState;
+            ServerState(ConnectionState.Disconnected);
         }
-        ArenaSceneLoad Load(RoomGame game)
+        void ServerState(ConnectionState state)
         {
-            var op = net.sceneModule.LoadSceneAsync(
-                game.SceneName, new PurrSceneSettings { isPublic = false, mode = LoadSceneMode.Additive,
-                                              physicsMode = game.physics });
-            return op == null ? null : new ArenaSceneLoad(net.sceneModule.lastSceneId);
+            if (state != ConnectionState.Disconnected) return;
+            foreach (var room in rooms.Values)
+                room.live.Round?.Dispose();
+            rooms.Clear();
+            membership.Clear();
+            retired.Clear();
+            scenes.OnServerStopped();
+            directory.Clear();
         }
         void Request(PlayerID p, RoomRequest msg, bool server)
         {
@@ -89,7 +97,7 @@ namespace LearnPurrnet.Arena
                     msg.generation == room.generation && room.Count >= room.game.minimum && room.next == null &&
                     room.Stage == RoomStage.Running)
                 {
-                    room.next = Load(room.game);
+                    room.next = scenes.Load(room.game);
                     if (room.next == null)
                         Reply(p, RoomNotice.RestartFailed);
                 }
@@ -102,7 +110,7 @@ namespace LearnPurrnet.Arena
             }
             if (msg.action == RoomAction.Create && Games.TryGet(msg.game, out var definition))
             {
-                var world = Load(definition);
+                var world = scenes.Load(definition);
                 if (world == null)
                 {
                     Reply(p, RoomNotice.MapUnavailable);
@@ -220,7 +228,7 @@ namespace LearnPurrnet.Arena
                     CloseFailedRoom(r);
                     return;
                 }
-                Retire(next);
+                scenes.Retire(next);
                 r.next = null;
                 for (int i = 0; i < r.seats.Capacity; i++)
                     if (r.seats[i] is PlayerID player) Reply(player, RoomNotice.LoadTimeout);
@@ -229,7 +237,7 @@ namespace LearnPurrnet.Arena
             Prepare(next, r);
             if (!next.Ready)
                 return;
-            Retire(r.live);
+            scenes.Retire(r.live);
             r.live = next;
             r.next = null;
             r.generation++;
@@ -237,12 +245,6 @@ namespace LearnPurrnet.Arena
             Debug.Log($"Arena restart room={r.number} generation={r.generation}");
             RoomChanged(r);
         }
-        void Retire(ArenaSceneLoad world)
-        {
-            world.Round?.Dispose();
-            unloading.Add(world);
-        }
-
         void Tick(bool server)
         {
             if (!server)
@@ -256,7 +258,7 @@ namespace LearnPurrnet.Arena
                 }
                 if (r.waiting && r.next == null)
                 {
-                    r.next = Load(r.game);
+                    r.next = scenes.Load(r.game);
                     if (r.next == null)
                     {
                         CloseFailedRoom(r);
@@ -285,19 +287,14 @@ namespace LearnPurrnet.Arena
             foreach (int id in retired)
             {
                 var r = rooms[id];
-                Retire(r.live);
+                scenes.Retire(r.live);
                 if (r.next != null)
-                    Retire(r.next);
+                    scenes.Retire(r.next);
                 rooms.Remove(id);
             }
             retired.Clear();
             directory.Flush(net);
-            for (int i = unloading.Count - 1; i >= 0; i--)
-                if (net.sceneModule.TryGetSceneState(unloading[i].scene, out var ss) && ss.scene.isLoaded)
-                {
-                    net.sceneModule.UnloadSceneAsync(unloading[i].scene);
-                    unloading.RemoveAt(i);
-                }
+            scenes.Flush();
             if (++measuredTicks == 150)
             {
                 Debug.Log($"Arena rooms={rooms.Count} tick={net.tickModule.localTick}");
