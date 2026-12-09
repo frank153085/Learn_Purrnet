@@ -1,41 +1,53 @@
 param(
-    [ValidateSet('Coop','CoopTie','Restart','Recovery','Release','Capacity')][string]$Scenario='Coop',
+    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity')][string]$Scenario='Coop',
     [ValidateSet(1,2,4,8)][int[]]$Rooms=@(1,2,4,8),
     [switch]$CaptureView,
     [string]$ReleaseBuild='Builds/Arena',
-    [int]$Port=15320
+    [int]$Port=15320,
+    [string]$DevelopmentBuild='Builds/ArenaDev'
 )
 $ErrorActionPreference='Stop'
 $project=(Resolve-Path "$PSScriptRoot/../../..").Path
-$serverExe=Join-Path $project 'Builds/ArenaDev/Server/ArenaServer.exe'
+$serverExe=Join-Path $project "$DevelopmentBuild/Server/ArenaServer.exe"
 $clientExe=Join-Path $project 'obj/ArenaQA/Client/Probe.exe'
-if($Scenario -in @('CoopTie','Recovery')){$serverExe=$clientExe}
+if($Scenario -in @('CoopTie','Recovery','InitialLoad')){$serverExe=$clientExe}
 if($Scenario -eq 'Release'){$serverExe=Join-Path $project "$ReleaseBuild/Server/ArenaServer.exe"}
 foreach($exe in @($serverExe,$clientExe)){if(!(Test-Path -LiteralPath $exe)){throw "Missing $exe"}}
 $run=Join-Path $project ('obj/ArenaQA/'+$Scenario+'-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -Type Directory -Path $run | Out-Null
 Write-Output "Arena results $run"
-if($Scenario -in @('Recovery','Release')){$Rooms=@(1)}elseif($Scenario -ne 'Capacity'){$Rooms=@(2)}
+if($Scenario -in @('Recovery','InitialLoad','Release')){$Rooms=@(1)}elseif($Scenario -ne 'Capacity'){$Rooms=@(2)}
 $overBudget=@()
 foreach($count in $Rooms){
     $folder=Join-Path $run "$count-rooms"
     New-Item -Type Directory -Path $folder | Out-Null
     $workers=@()
+    $observer=$null
     $quotedFolder='"'+$folder+'"'
     $common=@('-arena-port',$Port,'-batchmode','-nographics','-job-worker-count',1)
     try {
         $serverArgs=$common+@('-arena-server','-logFile',('"'+$folder+'/server.log"'))
         if($Scenario -eq 'Capacity'){$serverArgs+=@('-arena-metrics',$quotedFolder)}
         if($Scenario -eq 'CoopTie'){$serverArgs+=@('-arena-same-tick',$quotedFolder)}
-        if($Scenario -eq 'Recovery'){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
+        if($Scenario -in @('Recovery','InitialLoad')){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
         $workers+=Start-Process -FilePath $serverExe -ArgumentList $serverArgs -WindowStyle Hidden -PassThru
         Start-Sleep -Seconds 2
         $workers[0].Refresh()
         $baselineBytes=[long]$workers[0].WorkingSet64
         $rss=[System.Collections.Generic.List[long]]::new()
         $nextSample=Get-Date
+        if($Scenario -eq 'Restart'){
+            $observerArgs=$common+@('-arena-lobby-probe','observe',$quotedFolder,'-logFile',('"'+$folder+'/observer.log"'))
+            $observer=Start-Process -FilePath $clientExe -ArgumentList $observerArgs -WindowStyle Hidden -PassThru
+            $readyBy=(Get-Date).AddSeconds(30)
+            while(!(Test-Path "$folder/observer-ready")){
+                if($observer.HasExited -or (Get-Date) -ge $readyBy){throw 'Lobby observer failed to connect'}
+                Start-Sleep -Milliseconds 100
+            }
+        }
         foreach($i in 0..(2*$count-1)){
-            $clientArgs=$common+@('-arena-wave',$i,$quotedFolder,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
+            $probe=if($Scenario -eq 'InitialLoad'){'-arena-lobby-probe'}else{'-arena-wave'}
+            $clientArgs=$common+@($probe,$i,$quotedFolder,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
             if($CaptureView -and $i -eq 0 -and $Scenario -in @('Coop','CoopTie')){
                 $clientArgs=@($clientArgs | Where-Object {$_ -notin @('-nographics','-batchmode')})
                 $clientArgs+=@('-arena-capture','-screen-fullscreen',0,'-screen-width',1024,'-screen-height',600)
@@ -52,6 +64,7 @@ foreach($count in $Rooms){
         $warm=$null
         while((Get-Date) -lt $deadline) {
             if($workers[0].HasExited){throw 'Server exited'}
+            if($observer -and $observer.HasExited -and !(Test-Path "$folder/observer-passed")){throw 'Lobby observer failed'}
             $allReady=$true
             $allPassed=$true
             foreach($i in 0..(2*$count-1)){
@@ -72,6 +85,7 @@ foreach($count in $Rooms){
                 $rss.Add($workers[0].WorkingSet64)
                 $nextSample=(Get-Date).AddSeconds(1)
             }
+            if($observer -and !(Test-Path "$folder/observer-passed")){$allPassed=$false}
             if($allPassed){break}
             Start-Sleep -Milliseconds 350
         }
@@ -89,6 +103,7 @@ foreach($count in $Rooms){
             Write-Output "$verdict $count rooms, $($row.hz) Hz, P99 $($row.p99_ms) ms"
         }else{Write-Output "PASS $Scenario"}
     } finally {
+        if($observer -and !$observer.HasExited){Stop-Process -Id $observer.Id -Force}
         foreach($worker in $workers){if(!$worker.HasExited){Stop-Process -Id $worker.Id -Force}}
     }
 }

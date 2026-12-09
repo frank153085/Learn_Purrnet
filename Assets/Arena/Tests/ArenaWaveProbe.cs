@@ -19,6 +19,7 @@ namespace LearnPurrnet.Arena.Tests
         ArenaLobby lobby;
         ArenaPlay bound;
         int defeatedMask;
+        int listsWhileSeated;
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         static void Install()
         {
@@ -59,6 +60,8 @@ namespace LearnPurrnet.Arena.Tests
             Application.targetFrameRate = 40;
             QualitySettings.vSyncCount = 0;
             lobby = FindFirstObjectByType<ArenaLobby>();
+            if (duel && !release && !recovery)
+                lobby.net.Subscribe<LobbyDirectorySnapshot>(CountDirectory, false);
             yield return null;
             if (!load)
             {
@@ -209,8 +212,7 @@ namespace LearnPurrnet.Arena.Tests
                 Mark("disconnect-during-load");
                 lobby.Request(RoomAction.Restart, room);
                 yield return new WaitUntil(() => lobby.Membership.generation == 2 && !lobby.Play);
-                var list = lobby.Membership.list;
-                Check(list.Any(r => r.room == room && r.phase == Phase.Waiting && r.players == 1),
+                Check(lobby.Membership.phase == Phase.Waiting && lobby.Membership.players == 1,
                       "remaining seat not waiting");
                 lobby.Request(RoomAction.Leave, room);
                 yield return new WaitUntil(() => lobby.Membership.room == 0);
@@ -229,8 +231,10 @@ namespace LearnPurrnet.Arena.Tests
 
         IEnumerator RestartScenario()
         {
+            yield return new WaitUntil(() => Has("observer-ready"));
             if (pair == 1)
             {
+                lobby.Request(RoomAction.List);
                 int initial = lobby.Membership.generation;
                 yield return CompareWall();
                 fireRocket = true;
@@ -280,8 +284,15 @@ namespace LearnPurrnet.Arena.Tests
                 if (id == 0)
                     Mark("restarts-done");
             }
+            Check(listsWhileSeated == 0, "seated player received a lobby list");
             Mark("passed" + id);
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(i => Has("passed" + i)));
+            yield return new WaitUntil(() => Has("observer-passed"));
+        }
+        void CountDirectory(PlayerID sender, LobbyDirectorySnapshot message, bool server)
+        {
+            if (lobby.Membership.room != 0)
+                listsWhileSeated++;
         }
         IEnumerator CompareWall()
         {

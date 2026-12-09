@@ -32,7 +32,16 @@ namespace LearnPurrnet.Arena.Tests
 
         void Stall(Scene scene, LoadSceneMode mode)
         {
-            if (scene.name != ArenaServer.MapName || !File.Exists(Path.Combine(folder, "fail-load")))
+            if (scene.name != ArenaServer.MapName)
+                return;
+            if (File.Exists(Path.Combine(folder, "missing-seat")))
+            {
+                foreach (var root in scene.GetRootGameObjects())
+                    if (root.TryGetComponent<ArenaMap>(out var arena))
+                        arena.motors = new[] { arena.motors[0] };
+                return;
+            }
+            if (!File.Exists(Path.Combine(folder, "fail-load")))
                 return;
             foreach (var root in scene.GetRootGameObjects())
             {
@@ -51,6 +60,16 @@ namespace LearnPurrnet.Arena.Tests
 
         void Update()
         {
+            if (GetComponent<ArenaServer>().RoomCount == 0 && SceneManager.sceneCount == 1)
+                foreach (string stage in new[] { "missing", "unconfirmed", "leave-loading", "healthy" })
+                {
+                    var request = Path.Combine(folder, stage + "-check-clean");
+                    if (File.Exists(request))
+                    {
+                        File.Delete(request);
+                        File.WriteAllText(Path.Combine(folder, stage + "-clean"), "rooms=0 gameplayScenes=0");
+                    }
+                }
             if (waitingForDisconnect && net.players.Count == 1 && map)
             {
                 map.SetParent(null, true);

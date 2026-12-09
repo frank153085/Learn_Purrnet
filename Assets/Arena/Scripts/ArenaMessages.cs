@@ -20,6 +20,7 @@ namespace LearnPurrnet.Arena
         internal const string MapUnavailable = "map-unavailable";
         internal const string RoomUnavailable = "room-unavailable";
         internal const string LoadTimeout = "load-timeout";
+        internal const string InitialLoadTimeout = "initial-load-timeout";
 
         public static string Display(string code) => code switch
         {
@@ -27,7 +28,8 @@ namespace LearnPurrnet.Arena
             AlreadyInRoom => "请先离开当前房间",
             MapUnavailable => "地图加载失败",
             RoomUnavailable => "该房间不可加入",
-            LoadTimeout => "新地图加载超时",
+            LoadTimeout => "重开加载超时，已保留当前对局",
+            InitialLoadTimeout => "房间加载超时，已返回大厅",
             _ => code
         };
     }
@@ -38,14 +40,18 @@ namespace LearnPurrnet.Arena
         public int room, generation;
         public ArenaMode mode;
     }
-    public struct LobbyReply : IPackedAuto
+    public struct RoomMembership : IPackedAuto
     {
-        public int room, slot, generation;
+        public int room, slot, generation, players;
+        public Phase phase;
         public ArenaMode mode;
         public bool canRestart;
         public ushort scene;
         public string notice;
-        public RoomListing[] list;
+    }
+    public struct LobbyDirectorySnapshot : IPackedAuto
+    {
+        public RoomListing[] rooms;
     }
     public struct RoomListing : IPackedAuto
     {

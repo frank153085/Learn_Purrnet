@@ -14,7 +14,7 @@ namespace LearnPurrnet.Arena
         public Camera lobbyCamera;
         public ArenaRoomView viewPrefab;
         public ArenaPlay Play { get; private set; }
-        public LobbyReply Membership { get; private set; }
+        public RoomMembership Membership { get; private set; }
         public MatchView Latest => Play ? Play.Frame : default;
         public bool serverMode { get; private set; }
         string address = "127.0.0.1", number = "", notice = "";
@@ -36,7 +36,8 @@ namespace LearnPurrnet.Arena
             int port = Array.IndexOf(args, "-arena-port");
             if (port >= 0 && port + 1 < args.Length && ushort.TryParse(args[port + 1], out ushort value))
                 transport.serverPort = value;
-            net.Subscribe<LobbyReply>(Reply, false);
+            net.Subscribe<RoomMembership>(OnMembership, false);
+            net.Subscribe<LobbyDirectorySnapshot>(OnDirectory, false);
         }
         void Start()
         {
@@ -94,12 +95,18 @@ namespace LearnPurrnet.Arena
             lobbyCamera.gameObject.SetActive(true);
             ready = false;
         }
-        void Reply(PlayerID sender, LobbyReply reply, bool server)
+        void OnDirectory(PlayerID sender, LobbyDirectorySnapshot snapshot, bool server)
+        {
+            if (Membership.room == 0)
+                rooms = snapshot.rooms ?? Array.Empty<RoomListing>();
+        }
+        void OnMembership(PlayerID sender, RoomMembership reply, bool server)
         {
             if (reply.room != Membership.room || reply.generation != Membership.generation || reply.scene != Membership.scene)
                 ResetView();
             Membership = reply;
-            rooms = reply.list ?? Array.Empty<RoomListing>();
+            if (reply.room != 0)
+                rooms = Array.Empty<RoomListing>();
             if (reply.notice != null)
             {
                 notice = RoomNotice.Display(reply.notice);
@@ -124,7 +131,8 @@ namespace LearnPurrnet.Arena
         }
         void OnDestroy()
         {
-            net.Unsubscribe<LobbyReply>(Reply, false);
+            net.Unsubscribe<RoomMembership>(OnMembership, false);
+            net.Unsubscribe<LobbyDirectorySnapshot>(OnDirectory, false);
             if (font)
                 Destroy(font);
         }
