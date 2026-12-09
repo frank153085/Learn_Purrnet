@@ -1,0 +1,10 @@
+{
+    "name": "Arena.Bootstrap",
+    "references": [
+        "Arena.SideScroller",
+        "Arena.SideScroller.Client",
+        "PurrNet.Runtime",
+        "PurrNet.Prediction",
+        "Arena.Rooms"
+    ]
+}

@@ -13,12 +13,17 @@ namespace LearnPurrnet.Arena
         public UDPTransport transport;
         public Camera lobbyCamera;
         public ArenaRoomView viewPrefab;
-        public ArenaPlay Play { get; private set; }
-        public RoomMembership Membership { get; private set; }
+        IRoomView view;
+        public ArenaPlay Play => ActiveView as ArenaPlay;
+        public IRoomView ActiveView => view is UnityEngine.Object obj && !obj ? null : view;
+        GameRegistry games;
+        RoomClient client;
+        readonly System.Collections.Generic.Dictionary<ushort, Func<Scene, RoomMembership, Action, IRoomView>> views = new();
+
+        public RoomMembership Membership => client.Membership;
         public MatchView Latest => Play ? Play.Frame : default;
         public bool serverMode { get; private set; }
         string address = "127.0.0.1", number = "", notice = "";
-        RoomListing[] rooms = Array.Empty<RoomListing>();
         bool connected, ready;
         float noticeUntil;
         Vector2 scroll;
@@ -26,37 +31,25 @@ namespace LearnPurrnet.Arena
         Font font;
         void Awake()
         {
-            var args = Environment.GetCommandLineArgs();
-            serverMode =
-                args.Contains("-arena-server") || string.Equals(System.IO.Path.GetFileNameWithoutExtension(args[0]),
-                                                                "ArenaServer", StringComparison.OrdinalIgnoreCase);
-#if UNITY_SERVER
-            serverMode = true;
-#endif
-            int port = Array.IndexOf(args, "-arena-port");
-            if (port >= 0 && port + 1 < args.Length && ushort.TryParse(args[port + 1], out ushort value))
-                transport.serverPort = value;
-            net.Subscribe<RoomMembership>(OnMembership, false);
-            net.Subscribe<LobbyDirectorySnapshot>(OnDirectory, false);
+            serverMode = ArenaEndpoint.Configure(transport);
+            games = ArenaCatalog.Create(ArenaEndpoint.Development);
+            GetComponent<ArenaServer>().Games = games;
+            ArenaCatalog.RegisterViews(views, viewPrefab, net);
+            client = new RoomClient(net);
+            client.Changed += OnMembership;
         }
         void Start()
         {
-            if (!serverMode)
-                return;
-            Application.runInBackground = true;
-            QualitySettings.vSyncCount = 0;
-            Application.targetFrameRate = 60;
-            net.StartServer();
-            Debug.Log($"Arena server starting on UDP {transport.serverPort}");
+            if (serverMode) ArenaEndpoint.Start(net, transport);
         }
         public void Connect(string ip)
         {
             transport.address = ip.Trim();
             net.StartClient();
         }
-        public void Request(RoomAction action, int room = 0, ArenaMode mode = ArenaMode.Duel)
+        public void Request(RoomAction action, int room = 0, ushort game = ShooterGame.Duel)
         {
-            net.SendToServer(new RoomRequest { action = action, room = room, mode = mode, generation = Membership.generation });
+            client.Send(action, room, game);
             if (action == RoomAction.Ready)
                 ready = true;
         }
@@ -65,11 +58,11 @@ namespace LearnPurrnet.Arena
             if (serverMode)
                 return;
 #if UNITY_EDITOR || ARENA_DEV
-            if (Play && Membership.canRestart && Input.GetKeyDown(KeyCode.F5) &&
+            if (ActiveView != null && Membership.canRestart && Input.GetKeyDown(KeyCode.F5) &&
                 (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)))
                 Request(RoomAction.Restart, Membership.room);
 #endif
-            if (connected && Membership.room != 0 && Membership.scene != 0 && !Play)
+            if (connected && Membership.room != 0 && Membership.stage == RoomStage.Running && Membership.scene != 0 && ActiveView == null)
                 TryEnterMatch();
             if (connected != net.isClient)
             {
@@ -79,34 +72,25 @@ namespace LearnPurrnet.Arena
                 else
                 {
                     ResetView();
-                    Membership = default;
-                    rooms = Array.Empty<RoomListing>();
+                    client.Clear();
                     notice = "连接已断开";
                 }
             }
         }
         void ResetView()
         {
-            if (Play)
+            if (ActiveView != null)
             {
-                Play.Hide();
-                Play = null;
+                view.Hide();
+                view = null;
             }
             lobbyCamera.gameObject.SetActive(true);
             ready = false;
         }
-        void OnDirectory(PlayerID sender, LobbyDirectorySnapshot snapshot, bool server)
+        void OnMembership(RoomMembership previous, RoomMembership reply)
         {
-            if (Membership.room == 0)
-                rooms = snapshot.rooms ?? Array.Empty<RoomListing>();
-        }
-        void OnMembership(PlayerID sender, RoomMembership reply, bool server)
-        {
-            if (reply.room != Membership.room || reply.generation != Membership.generation || reply.scene != Membership.scene)
+            if (reply.room != previous.room || reply.generation != previous.generation || reply.scene != previous.scene)
                 ResetView();
-            Membership = reply;
-            if (reply.room != 0)
-                rooms = Array.Empty<RoomListing>();
             if (reply.notice != null)
             {
                 notice = RoomNotice.Display(reply.notice);
@@ -117,22 +101,13 @@ namespace LearnPurrnet.Arena
         {
             if (!net.sceneModule.TryGetSceneState(new SceneID(Membership.scene), out var state) || !state.scene.isLoaded)
                 return;
-            var map =
-                state.scene.GetRootGameObjects().Select(g => g.GetComponent<ArenaMap>()).FirstOrDefault(m => m);
-            if (!map || !map.match.predictionManager || map.match.Confirmed.room != Membership.room ||
-                map.match.Confirmed.generation != Membership.generation || map.match.Confirmed.phase == Phase.Waiting)
-                return;
-            lobbyCamera.gameObject.SetActive(false);
-            Play = map.gameObject.AddComponent<ArenaPlay>();
-            Play.map = map;
-            Play.viewPrefab = viewPrefab;
-            Play.leave = () => Request(RoomAction.Leave, Membership.room);
-            Play.Bind(Membership.slot);
+            if (views.TryGetValue(Membership.game, out var bind))
+                view = bind(state.scene, Membership, () => Request(RoomAction.Leave, Membership.room));
+            if (ActiveView != null) lobbyCamera.gameObject.SetActive(false);
         }
         void OnDestroy()
         {
-            net.Unsubscribe<RoomMembership>(OnMembership, false);
-            net.Unsubscribe<LobbyDirectorySnapshot>(OnDirectory, false);
+            client?.Dispose();
             if (font)
                 Destroy(font);
         }
@@ -140,7 +115,7 @@ namespace LearnPurrnet.Arena
         {
             if (serverMode)
                 return;
-            if (Play)
+            if (ActiveView != null)
             {
                 if (label != null && Time.unscaledTime < noticeUntil)
                     GUI.Label(new Rect(20, Screen.height - 58, Screen.width - 40, 30), notice, label);
@@ -159,7 +134,7 @@ namespace LearnPurrnet.Arena
                                          Screen.height * .8f),
                                 GUI.skin.box);
             GUILayout.Space(12);
-            GUILayout.Label("横版射击  /  联机大厅", heading);
+            GUILayout.Label("多人游戏  /  联机大厅", heading);
             GUILayout.Space(10);
             if (!connected)
             {
@@ -175,20 +150,20 @@ namespace LearnPurrnet.Arena
             }
             else if (Membership.room == 0)
             {
-                if (GUILayout.Button("创建 1v1 对战", GUILayout.Height(34)))
-                    Request(RoomAction.Create);
-                if (GUILayout.Button("创建双人合作关", GUILayout.Height(34)))
-                    Request(RoomAction.Create, 0, ArenaMode.Coop);
+                foreach (var game in games.Games)
+                    if (GUILayout.Button("创建" + game.name, GUILayout.Height(34)))
+                        Request(RoomAction.Create, 0, game.id);
                 GUILayout.BeginHorizontal();
                 number = GUILayout.TextField(number, 8);
                 if (GUILayout.Button("按房号加入", GUILayout.Width(110)) && int.TryParse(number, out int id))
                     Request(RoomAction.Join, id);
                 GUILayout.EndHorizontal();
                 scroll = GUILayout.BeginScrollView(scroll);
-                foreach (var room in rooms)
+                foreach (var room in client.Listings)
                 {
-                    GUI.enabled = room.phase == Phase.Waiting && room.players < 2;
-                    if (GUILayout.Button($"{(room.mode == ArenaMode.Coop ? "双人合作" : "1v1")}  {room.room}     {room.players}/2    {room.phase}"))
+                    if (!games.TryGet(room.game, out var game)) continue;
+                    GUI.enabled = room.stage != RoomStage.Running && room.players < room.capacity;
+                    if (GUILayout.Button($"{game.name}  {room.room}     {room.players}/{room.capacity}    {room.status}"))
                         Request(RoomAction.Join, room.room);
                 }
                 GUI.enabled = true;
@@ -198,7 +173,7 @@ namespace LearnPurrnet.Arena
             }
             else
             {
-                GUILayout.Label($"房间 {Membership.room}    等待双方准备", label);
+                GUILayout.Label($"房间 {Membership.room}    {Membership.players}/{Membership.capacity} 人　等待准备", label);
                 GUI.enabled = !ready;
                 if (GUILayout.Button(ready ? "已准备" : "准备", GUILayout.Height(32)))
                     Request(RoomAction.Ready, Membership.room);

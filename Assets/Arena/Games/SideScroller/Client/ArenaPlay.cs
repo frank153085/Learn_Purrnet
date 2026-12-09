@@ -6,7 +6,7 @@ using UnityEngine;
 namespace LearnPurrnet.Arena
 {
     [DefaultExecutionOrder(-1100)]
-    public sealed class ArenaPlay : MonoBehaviour
+    public sealed class ArenaPlay : MonoBehaviour, IRoomView
     {
         public ArenaMap map;
         public ArenaRoomView viewPrefab;

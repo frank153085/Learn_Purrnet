@@ -61,7 +61,8 @@ namespace LearnPurrnet.Arena.Editor
         public static void Build(string path, params string[] defines)
         {
             bool server = Path.GetFileName(path) == "ArenaServer.exe";
-            var scenes = new[] { Scenes + "ArenaLobby.unity", Scenes + "DuelMap.unity", Scenes + "CoopMap.unity" };
+            var scenes = ArenaCatalog.Create(defines.Contains("ARENA_DEV")).Games.Select(g => g.scenePath)
+                .Prepend(Scenes + "ArenaLobby.unity").Distinct().ToArray();
             if (!server)
                 scenes = scenes.Append(Scenes + "WeaponRange.unity").ToArray();
             Directory.CreateDirectory(Path.GetDirectoryName(path));

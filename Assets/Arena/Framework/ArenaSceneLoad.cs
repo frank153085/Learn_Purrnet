@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
 using PurrNet;
 using PurrNet.Modules;
 using UnityEngine;
@@ -13,8 +12,10 @@ namespace LearnPurrnet.Arena
         readonly double serverDeadline;
         readonly Dictionary<PlayerID, double> pending = new Dictionary<PlayerID, double>();
         public readonly SceneID scene;
-        public ArenaMap map { get; private set; }
-        public bool Ready => map && pending.Count == 0;
+        public IRoomGame Game { get; private set; }
+        public RoundContext Round { get; private set; }
+        public void Begin(RoundContext round) { Round = round; Game.Begin(round); }
+        public bool Ready => Game != null && pending.Count == 0;
 
         public ArenaSceneLoad(SceneID scene)
         {
@@ -24,7 +25,7 @@ namespace LearnPurrnet.Arena
 
         public bool Expired(double now)
         {
-            if (!map)
+            if (Game == null)
                 return now >= serverDeadline;
             foreach (var deadline in pending.Values)
                 if (now >= deadline)
@@ -32,17 +33,12 @@ namespace LearnPurrnet.Arena
             return false;
         }
 
-        public bool TryBind(NetworkManager net)
+        public bool TryBind(NetworkManager net, RoomGame definition)
         {
             if (!net.sceneModule.TryGetSceneState(scene, out var state) || !state.scene.isLoaded)
                 return false;
-            var candidate = state.scene.GetRootGameObjects().Select(root => root.GetComponent<ArenaMap>())
-                                 .FirstOrDefault(m => m);
-            if (!candidate || !candidate.match || !candidate.match.predictionManager || candidate.motors == null ||
-                candidate.motors.Length != 2 || candidate.motors.Any(m => !m || !m.predictionManager))
-                return false;
-            map = candidate;
-            return true;
+            Game = definition.bind(state.scene);
+            return Game != null;
         }
 
         public void Invite(NetworkManager net, PlayerID player)
@@ -60,7 +56,7 @@ namespace LearnPurrnet.Arena
         public void Leave(NetworkManager net, PlayerID player, bool disconnected)
         {
             pending.Remove(player);
-            if (map && !disconnected)
+            if (Game != null && !disconnected)
                 net.scenePlayersModule.RemovePlayerFromScene(player, scene);
         }
     }

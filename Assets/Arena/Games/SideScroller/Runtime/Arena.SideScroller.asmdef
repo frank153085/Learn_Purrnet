@@ -1,0 +1,8 @@
+{
+    "name": "Arena.SideScroller",
+    "references": [
+        "PurrNet.Runtime",
+        "PurrNet.Prediction",
+        "Arena.Rooms"
+    ]
+}

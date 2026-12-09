@@ -21,7 +21,7 @@ try {
     }
     if($all){
       $metrics=Select-String -LiteralPath "$out/server.log" -Pattern '^Arena rooms=' | Select-Object -Last 1
-      if($metrics -and $metrics.Line -match '^Arena rooms=0 rockets=0 '){
+      if($metrics -and $metrics.Line -match '^Arena rooms=0 '){
         Write-Output "PASS: four clients, simultaneous matches, scoring, forfeit and 20 recycled rooms"
         exit 0
       }

@@ -84,12 +84,12 @@ namespace LearnPurrnet.Arena.Tests
                 var first = list.FirstOrDefault(r => r.room == a);
                 var second = list.FirstOrDefault(r => r.room == b);
                 foreach (var r in list)
-                    Require(r.players >= 1 && r.players <= 2 && (r.phase == Phase.Waiting || r.players == 2),
+                    Require(r.players >= 1 && r.players <= 2 && (r.stage != RoomStage.Running || r.players == 2),
                             "invalid public population or phase");
-                bool now = first.room == a && first.phase == Phase.Playing;
+                bool now = first.room == a && first.status == nameof(Phase.Playing);
                 if (now && !playing) starts++;
                 playing = now;
-                bothPlaying |= now && second.room == b && second.phase == Phase.Playing;
+                bothPlaying |= now && second.room == b && second.status == nameof(Phase.Playing);
             }
             Require(bothPlaying && starts == 21, $"observer saw {starts} starts, both playing={bothPlaying}");
             Mark("observer-passed");

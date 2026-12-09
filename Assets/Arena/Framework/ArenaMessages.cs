@@ -2,7 +2,7 @@ using PurrNet.Packing;
 
 namespace LearnPurrnet.Arena
 {
-    public enum ArenaMode : byte { Duel, Coop }
+    public enum RoomStage : byte { Waiting, Loading, Running, Recycling }
 
     public enum RoomAction : byte
     {
@@ -13,14 +13,14 @@ namespace LearnPurrnet.Arena
         Leave,
         Restart
     }
-    internal static class RoomNotice
+    public static class RoomNotice
     {
-        internal const string RestartFailed = "restart-failed";
-        internal const string AlreadyInRoom = "already-in-room";
-        internal const string MapUnavailable = "map-unavailable";
-        internal const string RoomUnavailable = "room-unavailable";
-        internal const string LoadTimeout = "load-timeout";
-        internal const string InitialLoadTimeout = "initial-load-timeout";
+        public const string RestartFailed = "restart-failed";
+        public const string AlreadyInRoom = "already-in-room";
+        public const string MapUnavailable = "map-unavailable";
+        public const string RoomUnavailable = "room-unavailable";
+        public const string LoadTimeout = "load-timeout";
+        public const string InitialLoadTimeout = "initial-load-timeout";
 
         public static string Display(string code) => code switch
         {
@@ -38,13 +38,15 @@ namespace LearnPurrnet.Arena
     {
         public RoomAction action;
         public int room, generation;
-        public ArenaMode mode;
+        public ushort game;
     }
     public struct RoomMembership : IPackedAuto
     {
         public int room, slot, generation, players;
-        public Phase phase;
-        public ArenaMode mode;
+        public RoomStage stage;
+        public string status;
+        public int capacity;
+        public ushort game;
         public bool canRestart;
         public ushort scene;
         public string notice;
@@ -56,7 +58,9 @@ namespace LearnPurrnet.Arena
     public struct RoomListing : IPackedAuto
     {
         public int room, players;
-        public Phase phase;
-        public ArenaMode mode;
+        public RoomStage stage;
+        public string status;
+        public int capacity;
+        public ushort game;
     }
 }

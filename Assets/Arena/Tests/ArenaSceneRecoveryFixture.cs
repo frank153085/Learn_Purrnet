@@ -32,7 +32,7 @@ namespace LearnPurrnet.Arena.Tests
 
         void Stall(Scene scene, LoadSceneMode mode)
         {
-            if (scene.name != ArenaServer.MapName)
+            if (scene.name != ShooterGame.DuelMap)
                 return;
             if (File.Exists(Path.Combine(folder, "missing-seat")))
             {

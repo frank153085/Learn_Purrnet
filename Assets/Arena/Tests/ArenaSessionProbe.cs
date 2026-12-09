@@ -224,7 +224,7 @@ namespace LearnPurrnet.Arena.Tests
                 }
             }
             yield return new WaitUntil(
-                () => !UnityEngine.SceneManagement.SceneManager.GetSceneByName(ArenaServer.MapName).isLoaded);
+                () => !UnityEngine.SceneManagement.SceneManager.GetSceneByName(ShooterGame.DuelMap).isLoaded);
             Mark("passed" + id);
             Application.Quit(0);
         }

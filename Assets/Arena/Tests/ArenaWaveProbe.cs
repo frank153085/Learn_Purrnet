@@ -77,7 +77,7 @@ namespace LearnPurrnet.Arena.Tests
             lobby.Connect("127.0.0.1");
             yield return new WaitUntil(() => lobby.net.isClient);
             if (id % 2 == 0)
-                lobby.Request(RoomAction.Create, 0, duel ? ArenaMode.Duel : ArenaMode.Coop);
+                lobby.Request(RoomAction.Create, 0, duel ? ShooterGame.Duel : ShooterGame.Coop);
             else
             {
                 int next = 0;
@@ -212,7 +212,7 @@ namespace LearnPurrnet.Arena.Tests
                 Mark("disconnect-during-load");
                 lobby.Request(RoomAction.Restart, room);
                 yield return new WaitUntil(() => lobby.Membership.generation == 2 && !lobby.Play);
-                Check(lobby.Membership.phase == Phase.Waiting && lobby.Membership.players == 1,
+                Check(lobby.Membership.stage == RoomStage.Waiting && lobby.Membership.players == 1,
                       "remaining seat not waiting");
                 lobby.Request(RoomAction.Leave, room);
                 yield return new WaitUntil(() => lobby.Membership.room == 0);
