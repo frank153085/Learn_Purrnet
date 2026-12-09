@@ -9,6 +9,8 @@ namespace LearnPurrnet.Arena
         public float roundSeconds = 180, respawnSeconds = 3, protectionSeconds = 1;
         public float runSpeed = 5.3f, jumpSpeed = 10, gravity = 24;
         public float rifleInterval = .15f, rocketInterval = .7f, rocketSpeed = 8, blastRadius = 2.5f;
+        public int enemyHealth = 60, enemyDamage = 18;
+        public float enemySpeed = .9f, enemyInterval = .78f;
         public int rifleDamage = 20, rocketDamage = 80;
         public bool IsFinished(float remaining, int first, int second, out int winner)
         {

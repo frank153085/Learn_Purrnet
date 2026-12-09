@@ -12,6 +12,7 @@ namespace LearnPurrnet.Arena
         public NetworkManager net;
         public UDPTransport transport;
         public Camera lobbyCamera;
+        public ArenaRoomView viewPrefab;
         public ArenaPlay Play { get; private set; }
         public LobbyReply Membership { get; private set; }
         public MatchView Latest => Play ? Play.Frame : default;
@@ -19,6 +20,7 @@ namespace LearnPurrnet.Arena
         string address = "127.0.0.1", number = "", notice = "";
         RoomListing[] rooms = Array.Empty<RoomListing>();
         bool connected, ready;
+        float noticeUntil;
         Vector2 scroll;
         GUIStyle label, heading;
         Font font;
@@ -51,9 +53,9 @@ namespace LearnPurrnet.Arena
             transport.address = ip.Trim();
             net.StartClient();
         }
-        public void Request(RoomAction action, int room = 0)
+        public void Request(RoomAction action, int room = 0, ArenaMode mode = ArenaMode.Duel)
         {
-            net.SendToServer(new RoomRequest { action = action, room = room });
+            net.SendToServer(new RoomRequest { action = action, room = room, mode = mode, generation = Membership.generation });
             if (action == RoomAction.Ready)
                 ready = true;
         }
@@ -61,7 +63,12 @@ namespace LearnPurrnet.Arena
         {
             if (serverMode)
                 return;
-            if (connected && Membership.room != 0 && !Play)
+#if UNITY_EDITOR || ARENA_DEV
+            if (Play && Membership.canRestart && Input.GetKeyDown(KeyCode.F5) &&
+                (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt)))
+                Request(RoomAction.Restart, Membership.room);
+#endif
+            if (connected && Membership.room != 0 && Membership.scene != 0 && !Play)
                 TryEnterMatch();
             if (connected != net.isClient)
             {
@@ -81,8 +88,7 @@ namespace LearnPurrnet.Arena
         {
             if (Play)
             {
-                Play.map.vista.gameObject.SetActive(false);
-                Play.enabled = false;
+                Play.Hide();
                 Play = null;
             }
             lobbyCamera.gameObject.SetActive(true);
@@ -90,12 +96,15 @@ namespace LearnPurrnet.Arena
         }
         void Reply(PlayerID sender, LobbyReply reply, bool server)
         {
-            if (reply.room != Membership.room)
+            if (reply.room != Membership.room || reply.generation != Membership.generation || reply.scene != Membership.scene)
                 ResetView();
             Membership = reply;
             rooms = reply.list ?? Array.Empty<RoomListing>();
             if (reply.notice != null)
-                notice = reply.notice;
+            {
+                notice = RoomNotice.Display(reply.notice);
+                noticeUntil = Time.unscaledTime + 3;
+            }
         }
         void TryEnterMatch()
         {
@@ -104,11 +113,12 @@ namespace LearnPurrnet.Arena
             var map =
                 state.scene.GetRootGameObjects().Select(g => g.GetComponent<ArenaMap>()).FirstOrDefault(m => m);
             if (!map || !map.match.predictionManager || map.match.Confirmed.room != Membership.room ||
-                map.match.Confirmed.phase == Phase.Waiting)
+                map.match.Confirmed.generation != Membership.generation || map.match.Confirmed.phase == Phase.Waiting)
                 return;
             lobbyCamera.gameObject.SetActive(false);
             Play = map.gameObject.AddComponent<ArenaPlay>();
             Play.map = map;
+            Play.viewPrefab = viewPrefab;
             Play.leave = () => Request(RoomAction.Leave, Membership.room);
             Play.Bind(Membership.slot);
         }
@@ -120,8 +130,14 @@ namespace LearnPurrnet.Arena
         }
         void OnGUI()
         {
-            if (serverMode || Play)
+            if (serverMode)
                 return;
+            if (Play)
+            {
+                if (label != null && Time.unscaledTime < noticeUntil)
+                    GUI.Label(new Rect(20, Screen.height - 58, Screen.width - 40, 30), notice, label);
+                return;
+            }
             if (label == null)
             {
                 font = Font.CreateDynamicFontFromOSFont(new[] { "Microsoft YaHei", "SimHei", "Arial" }, 16);
@@ -135,7 +151,7 @@ namespace LearnPurrnet.Arena
                                          Screen.height * .8f),
                                 GUI.skin.box);
             GUILayout.Space(12);
-            GUILayout.Label("横版射击  /  1v1 对战", heading);
+            GUILayout.Label("横版射击  /  联机大厅", heading);
             GUILayout.Space(10);
             if (!connected)
             {
@@ -151,8 +167,10 @@ namespace LearnPurrnet.Arena
             }
             else if (Membership.room == 0)
             {
-                if (GUILayout.Button("创建两人房间", GUILayout.Height(34)))
+                if (GUILayout.Button("创建 1v1 对战", GUILayout.Height(34)))
                     Request(RoomAction.Create);
+                if (GUILayout.Button("创建双人合作关", GUILayout.Height(34)))
+                    Request(RoomAction.Create, 0, ArenaMode.Coop);
                 GUILayout.BeginHorizontal();
                 number = GUILayout.TextField(number, 8);
                 if (GUILayout.Button("按房号加入", GUILayout.Width(110)) && int.TryParse(number, out int id))
@@ -162,7 +180,7 @@ namespace LearnPurrnet.Arena
                 foreach (var room in rooms)
                 {
                     GUI.enabled = room.phase == Phase.Waiting && room.players < 2;
-                    if (GUILayout.Button($"房间 {room.room}     {room.players}/2    {room.phase}"))
+                    if (GUILayout.Button($"{(room.mode == ArenaMode.Coop ? "双人合作" : "1v1")}  {room.room}     {room.players}/2    {room.phase}"))
                         Request(RoomAction.Join, room.room);
                 }
                 GUI.enabled = true;

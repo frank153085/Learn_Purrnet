@@ -154,6 +154,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: bb39d0634dca7e844a3f57c2086e2366, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  viewPrefab: {fileID: 824654291466670305, guid: 4b04c77e9c5c8404ebe8262c4c0acfd4, type: 3}
   net: {fileID: 1778261025}
   transport: {fileID: 1778261026}
   lobbyCamera: {fileID: 1858521207}

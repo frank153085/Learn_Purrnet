@@ -9,6 +9,8 @@ namespace LearnPurrnet.Arena
     public sealed class ArenaPlay : MonoBehaviour
     {
         public ArenaMap map;
+        public ArenaRoomView viewPrefab;
+        public ArenaRoomView View { get; private set; }
         public NetworkManager rangeHost;
         public int LocalSlot { get; private set; }
         public MatchView Frame => map.match.ConfirmedView();
@@ -36,6 +38,7 @@ namespace LearnPurrnet.Arena
 
         public void Bind(int slot)
         {
+            View = Instantiate(viewPrefab, map.transform);
             LocalSlot = slot;
             map.motors[slot].readInput = ReadCommand;
             map.motors[slot].LocalShot.AddListener(Flash);
@@ -43,16 +46,17 @@ namespace LearnPurrnet.Arena
             var frame = Frame;
             for (int i = 0; i < 2; i++)
             {
-                fighters[i] = Instantiate(map.fighterPrefab, map.transform);
+                fighters[i] = Instantiate(View.fighterPrefab, View.transform);
                 displayed[i] = frame.Get(i);
                 fighters[i].dummy = map.match.practice && i == 1;
-                fighters[i].Tint(i == slot ? new Color(.1f, .82f, .79f) : new Color(.98f, .34f, .15f));
+                fighters[i].Tint(i == slot || frame.mode == ArenaMode.Coop ? new Color(.1f, .82f, .79f) : new Color(.98f, .34f, .15f));
                 fighters[i].Apply(displayed[i]);
                 if (fighters[i].dummy)
                     fighters[i].animator.transform.localRotation = Quaternion.Euler(0, -70, 0);
             }
-            map.vista.gameObject.SetActive(true);
-            hud.Bind(map.vista, slot, map.match.practice);
+            View.vista.gameObject.SetActive(true);
+            hud.Bind(View.vista, slot, map.match.practice);
+            if(frame.mode == ArenaMode.Coop) View.BindWave(map);
             initialized = true;
         }
 
@@ -63,8 +67,8 @@ namespace LearnPurrnet.Arena
             if (cue.slot == LocalSlot)
                 lastFlash = cue.sequence;
             var gun = cue.kind == Cue.Rifle ? Gun.Rifle : Gun.Launcher;
-            fighters[cue.slot].Kick(gun);
-            map.effects.Flash(cue.start, cue.end, gun);
+            if (cue.slot < fighters.Length) fighters[cue.slot].Kick(gun);
+            View.effects.Flash(cue.start, cue.end, gun);
         }
 
         void Present(CombatEffect cue)
@@ -72,7 +76,8 @@ namespace LearnPurrnet.Arena
             ConfirmedEffect?.Invoke(cue);
             if (cue.kind == Cue.Hit || cue.kind == Cue.Kill)
             {
-                fighters[cue.id].React(cue.kind == Cue.Kill);
+                if (cue.id < fighters.Length) fighters[cue.id].React(cue.kind == Cue.Kill);
+                else View.React(cue.id-2, cue.kind == Cue.Kill);
                 if (cue.kind == Cue.Hit && cue.slot == LocalSlot)
                 {
                     hud.MarkHit();
@@ -87,14 +92,14 @@ namespace LearnPurrnet.Arena
                     flash.end = (cue.end - cue.start).normalized;
                 Flash(flash);
             }
-            map.effects.Present(cue);
+            View.effects.Present(cue);
         }
 
         void Update()
         {
             if (!initialized)
                 return;
-            map.vista.orthographicSize = Mathf.Max(3.5f, 9.2f / map.vista.aspect);
+            View.vista.orthographicSize = Mathf.Max(3.5f, 9.2f / View.vista.aspect);
             playerInput.CaptureFrame();
             if (playerInput.LeavePressed)
             {
@@ -119,7 +124,7 @@ namespace LearnPurrnet.Arena
                 return default;
             }
             var input = inputOverride != null ? inputOverride() :
-                playerInput.Read(map.vista, fighter.WithMotion(map.motors[LocalSlot].currentState));
+                playerInput.Read(View.vista, fighter.WithMotion(map.motors[LocalSlot].currentState));
             playerInput.ClearPresses();
             input.sequence = ++sequence;
             return input;
@@ -151,13 +156,21 @@ namespace LearnPurrnet.Arena
                 displayed[i] = vitals.WithMotion(motion);
                 fighters[i].Apply(displayed[i]);
             }
-            map.effects.ShowRockets(map.match.viewState.rockets);
+            if (confirmed.mode == ArenaMode.Coop) View.ShowWave(confirmed);
+            View.effects.ShowRockets(map.match.viewState.rockets);
         }
 
         void OnGUI()
         {
             if (initialized)
                 hud.Draw(Frame, displayed, map.rules.health, playerInput.SelectedGun, playerInput.CursorPosition);
+        }
+
+        public void Hide()
+        {
+            enabled = false;
+            if (View) { View.gameObject.SetActive(false); Destroy(View.gameObject); }
+            Destroy(this);
         }
 
         void OnDisable()

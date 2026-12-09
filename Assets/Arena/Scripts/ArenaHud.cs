@@ -37,6 +37,7 @@ namespace LearnPurrnet.Arena
             RectFill(new Rect(14, 12, practice ? 285 : 338, 57), PanelColor);
             RectFill(new Rect(14, 12, 4, 57), OwnColor);
             string heading = practice ? "双武器靶场"
+                : frame.mode == ArenaMode.Coop ? (frame.gateOpen ? "出口已开 · 两人抵达右侧出口" : $"双人合作 · 剩余敌兵 {frame.remaining}/3")
                 : $"房间 {frame.room}     {own.score}  :  {frame.Get(1 - localSlot).score}     {Mathf.CeilToInt(frame.clock)} 秒";
             GUI.Label(new Rect(27, 16, 320, 25), heading, title);
             string weapon = gun == Gun.Rifle ? "自动步枪" : "火箭筒";
@@ -52,7 +53,7 @@ namespace LearnPurrnet.Arena
                 var bar = new Rect(at.x - 31, Screen.height - at.y, 62, 5);
                 RectFill(bar, PanelColor);
                 bar.width *= frame.Get(i).health / (float)maxHealth;
-                RectFill(bar, i == localSlot ? OwnColor : EnemyColor);
+                RectFill(bar, i == localSlot || frame.mode == ArenaMode.Coop ? OwnColor : EnemyColor);
             }
             if (!practice && (frame.phase != Phase.Playing || own.health <= 0))
                 DrawMatchStatus(frame, own);
@@ -71,7 +72,7 @@ namespace LearnPurrnet.Arena
                     status = $"准备  {Mathf.CeilToInt(frame.clock)}";
                     break;
                 case Phase.Results:
-                    string outcome = frame.winner < 0 ? "平局" : frame.winner == localSlot ? "胜利" : "落败";
+                    string outcome = frame.mode == ArenaMode.Coop ? "合作通关" : frame.winner < 0 ? "平局" : frame.winner == localSlot ? "胜利" : "落败";
                     status = outcome + "   ·   Esc 返回大厅";
                     break;
                 default:

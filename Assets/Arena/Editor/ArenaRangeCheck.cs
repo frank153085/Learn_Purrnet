@@ -64,7 +64,7 @@ namespace LearnPurrnet.Arena.Editor
                 if (stage == 0)
                     backwards |= v.State.position.x < originalX - .3f && v.State.moving &&
                                  Vector3.Dot(v.Barrel.forward, Vector3.right) > .9f;
-                var fx = play.map.effects;
+                var fx = play.View.effects;
                 foreach (Transform child in fx.transform)
                 {
                     if (child.name.StartsWith("MuzzleFlash"))
@@ -108,7 +108,7 @@ namespace LearnPurrnet.Arena.Editor
                         throw new Exception("Timed match result is incorrect");
                     if (play.Frame.second.health > rules.health - rules.rifleDamage - 10)
                         throw new Exception("Direct rocket failed to damage the exposed target");
-                    Capture(play.map.vista);
+                    Capture(play.View.vista);
                     Debug.Log("RANGE PASS backpedal, muzzle axis, left-hand grip, wall tracer, rocket flight, " +
                               "three-part explosion, hit reaction and health");
                     End(0);

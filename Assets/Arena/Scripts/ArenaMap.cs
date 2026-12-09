@@ -6,9 +6,8 @@ namespace LearnPurrnet.Arena
     {
         public ArenaRules rules;
         public BoxCollider[] cover;
-        public ArenaFighterView fighterPrefab;
-        public ArenaEffects effects;
-        public Camera vista;
+        public Transform[] patrols;
+        public BoxCollider exit;
         public Transform[] spawns;
         public ArenaPredictedMotor[] motors;
         ArenaPredictedMatch cachedMatch;
@@ -39,6 +38,8 @@ namespace LearnPurrnet.Arena
                 s.verticalSpeed = rules.jumpSpeed;
             s.verticalSpeed -= rules.gravity * dt;
             float x = Mathf.Clamp(p.x + Mathf.Clamp(input.move, -1, 1) * rules.runSpeed * dt, -Limit, Limit);
+            if (exit && !match.currentState.gateOpen)
+                x = Mathf.Min(x, exit.bounds.min.x - radius);
             foreach (var box in cover)
             {
                 var b = box.bounds;

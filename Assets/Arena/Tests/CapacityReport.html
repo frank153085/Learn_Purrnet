@@ -1,0 +1,63 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arena 双人合作关容量实测</title>
+<style>
+:root{color-scheme:light dark;--bg:#fafaf7;--ink:#142923;--muted:#495c56;--line:#c6d2cc;--accent:#18684f}
+@media(prefers-color-scheme:dark){:root{--bg:#16201e;--ink:#e1ebe7;--muted:#a5b7af;--line:#465a52;--accent:#83d0ad}}
+*{box-sizing:border-box}body{font:16px/1.6 "Microsoft YaHei","Segoe UI",sans-serif;background:var(--bg);color:var(--ink);max-width:1100px;margin:auto;padding:32px 24px}h1,h2{line-height:1.35}h1{font-size:28px;margin:0 0 9px}h2{font-size:19px;margin:32px 0 8px}p{margin:9px 0}.lead{font-size:20px;color:var(--accent);font-weight:bold}.quiet,small{color:var(--muted)}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:8px 9px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}th:first-child,td:first-child{text-align:left}thead{color:var(--muted);font-size:14px}.bars{max-width:660px}.bar{display:grid;grid-template-columns:3em 1fr 7em;gap:10px;align-items:center;min-height:32px;font-variant-numeric:tabular-nums}.track{border-bottom:1px solid var(--line);height:8px}.fill{display:block;height:6px;background:var(--accent)}a{color:var(--accent)}code,pre{font:14px/1.5 Consolas,monospace}pre{overflow:auto}details{border-top:1px solid var(--line);padding:8px 0}summary{cursor:pointer}li{margin:5px 0}@media print{details>*{display:block}body{padding:0}}
+</style><main><h1>Arena 双人合作关容量实测</h1>
+<p class="lead">该负载下已验证八房</p>
+<p>8 房、16 名客户端同时交火和重开时，整进程 tick 的 P99 为 <b>2.8733 ms</b>，实际频率为 <b>29.999 Hz</b>。30 Hz 对应每个 tick 33.33 ms。</p>
+<p class="quiet">2026-12-09 · Intel(R) Core(TM) i5-14600K · 20 logical processors; 32509 MiB system RAM · Windows 10  (10.0.19045) 64bit · Unity 2022.3.62f3</p>
+<h2>各档实测</h2><div class="scroll"><table><thead><tr><th>房间 / 玩家</th><th>P99（ms）</th><th>实测 Hz</th><th>服务端 RSS（MiB）</th><th>新增一房 ΔMiB</th><th>客户端收 B/s¹</th><th>客户端发 B/s¹</th><th>每房通关²</th><th>结果</th></tr></thead><tbody>
+<tr><td>1 / 2</td><td>1.0590</td><td>29.999</td><td>160.10</td><td>+20.85</td><td>1,673</td><td>3,217</td><td>22</td><td>通过</td></tr>
+<tr><td>2 / 4</td><td>1.5733</td><td>30.000</td><td>165.29</td><td>+5.19</td><td>1,707</td><td>3,208</td><td>22</td><td>通过</td></tr>
+<tr><td>4 / 8</td><td>2.4788</td><td>29.999</td><td>175.15</td><td>+4.93</td><td>1,808</td><td>3,209</td><td>22</td><td>通过</td></tr>
+<tr><td>8 / 16</td><td>2.8733</td><td>29.999</td><td>195.38</td><td>+5.06</td><td>2,164</td><td>3,231</td><td>22</td><td>通过</td></tr>
+</tbody></table></div><small>¹ 每客户端算术平均，逐连接读数见下方。² 通关计数来自每房每代唯一一次服务端 Results，含预热。MiB = 1,048,576 字节。</small>
+<h2>整进程 tick 预算使用率</h2><div class="bars">
+<div class="bar"><span>1 房</span><span class="track"><span class="fill" style="width:3.18%"></span></span><span>3.2%</span></div>
+<div class="bar"><span>2 房</span><span class="track"><span class="fill" style="width:4.72%"></span></span><span>4.7%</span></div>
+<div class="bar"><span>4 房</span><span class="track"><span class="fill" style="width:7.44%"></span></span><span>7.4%</span></div>
+<div class="bar"><span>8 房</span><span class="track"><span class="fill" style="width:8.62%"></span></span><span>8.6%</span></div>
+</div><small>横向满刻度为 33.33 ms，条长为对应档位 P99 占该预算的百分比。</small>
+<h2>测量口径</h2><ul><li>各档都重新启动一个 Windows x64 无窗口开发战斗服。每房两个独立 Unity 测试进程，在同一台机器上使用 UDP 回环。服务器与客户端均使用一个 Unity job worker。服务端目标帧率 60，客户端目标帧率 40，战斗模拟 30 Hz。</li><li>每一局包含移动、瞄准、步枪与火箭交火、三个服务端 AI、清场、双人进门和房主原房重开。各档所有玩家进入战斗后预热 30 秒，连续计时 120 秒；每个房间、每个席位均须实际完成过关。</li><li>服务端用单调时钟从 NetworkManager.onPreTick 计至 TickManager.onReliablePostTick，覆盖该进程所有房间的预测工作。P99 为按耗时排序后的第 ⌈0.99 × 样本数⌉ 项。实测 Hz 为完成的 tick 数除以采样秒数。通过标准为 P99 ≤ 33.33 ms、频率 ≥ 29.5 Hz 且功能脚本完成。</li><li>PowerShell 通过 Windows WorkingSet64 在采样窗口约每秒读取一次服务端工作集，取算术平均。第一房减同次进程的空房基线；后续档按相邻档的平均工作集差除以新增房数。它包含 Unity、分配器和场景重载引起的工作集波动。</li><li>带宽取自服务端 PurrNet UDPTransport 的发送和接收回调，按连接和实际秒数汇总。含网络协议消息、状态和输入的传输载荷。网卡上的 UDP/IP 包头与底层重传未计入。容量档使用本机回环，96–104 ms 延迟和 2% 丢包另作功能回归。</li></ul><h2>逐连接吞吐和原始记录</h2>
+<details><summary>1 房 · 2 个连接 · 3600 tick / 120.003 s</summary><p>空房基线 139.25 MiB，工作集样本 109 个。</p><table><thead><tr><th>连接</th><th>客户端收（B/s）</th><th>客户端发（B/s）</th></tr></thead><tbody>
+<tr><td>001</td><td>1653.5</td><td>3216.0</td></tr>
+<tr><td>002</td><td>1692.5</td><td>3218.6</td></tr>
+</tbody></table><p><a href="../../../obj/ArenaQA/Capacity-20261209-123503/1-rooms/server.csv">server.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/1-rooms/memory.csv">memory.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/1-rooms/traffic.csv">traffic.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/1-rooms/server.log">server.log</a></p></details>
+<details><summary>2 房 · 4 个连接 · 3600 tick / 120.001 s</summary><p>空房基线 138.52 MiB，工作集样本 109 个。</p><table><thead><tr><th>连接</th><th>客户端收（B/s）</th><th>客户端发（B/s）</th></tr></thead><tbody>
+<tr><td>001</td><td>1686.7</td><td>3208.9</td></tr>
+<tr><td>002</td><td>1724.1</td><td>3206.2</td></tr>
+<tr><td>003</td><td>1690.3</td><td>3206.4</td></tr>
+<tr><td>004</td><td>1728.0</td><td>3211.2</td></tr>
+</tbody></table><p><a href="../../../obj/ArenaQA/Capacity-20261209-123503/2-rooms/server.csv">server.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/2-rooms/memory.csv">memory.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/2-rooms/traffic.csv">traffic.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/2-rooms/server.log">server.log</a></p></details>
+<details><summary>4 房 · 8 个连接 · 3600 tick / 120.005 s</summary><p>空房基线 139.51 MiB，工作集样本 109 个。</p><table><thead><tr><th>连接</th><th>客户端收（B/s）</th><th>客户端发（B/s）</th></tr></thead><tbody>
+<tr><td>001</td><td>1785.2</td><td>3202.4</td></tr>
+<tr><td>002</td><td>1822.8</td><td>3209.2</td></tr>
+<tr><td>003</td><td>1789.5</td><td>3202.7</td></tr>
+<tr><td>004</td><td>1828.9</td><td>3207.9</td></tr>
+<tr><td>005</td><td>1791.7</td><td>3207.7</td></tr>
+<tr><td>006</td><td>1827.6</td><td>3214.9</td></tr>
+<tr><td>007</td><td>1791.3</td><td>3211.4</td></tr>
+<tr><td>008</td><td>1829.0</td><td>3213.8</td></tr>
+</tbody></table><p><a href="../../../obj/ArenaQA/Capacity-20261209-123503/4-rooms/server.csv">server.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/4-rooms/memory.csv">memory.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/4-rooms/traffic.csv">traffic.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/4-rooms/server.log">server.log</a></p></details>
+<details><summary>8 房 · 16 个连接 · 3600 tick / 120.004 s</summary><p>空房基线 138.90 MiB，工作集样本 110 个。</p><table><thead><tr><th>连接</th><th>客户端收（B/s）</th><th>客户端发（B/s）</th></tr></thead><tbody>
+<tr><td>001</td><td>2160.2</td><td>3234.9</td></tr>
+<tr><td>002</td><td>2197.8</td><td>3229.6</td></tr>
+<tr><td>003</td><td>2157.3</td><td>3233.6</td></tr>
+<tr><td>004</td><td>2189.6</td><td>3232.8</td></tr>
+<tr><td>005</td><td>2153.1</td><td>3230.1</td></tr>
+<tr><td>006</td><td>2188.8</td><td>3234.8</td></tr>
+<tr><td>007</td><td>2143.6</td><td>3223.3</td></tr>
+<tr><td>008</td><td>2176.4</td><td>3233.3</td></tr>
+<tr><td>009</td><td>2133.4</td><td>3224.7</td></tr>
+<tr><td>010</td><td>2171.6</td><td>3225.6</td></tr>
+<tr><td>011</td><td>2137.4</td><td>3227.2</td></tr>
+<tr><td>012</td><td>2173.4</td><td>3233.7</td></tr>
+<tr><td>013</td><td>2137.8</td><td>3235.5</td></tr>
+<tr><td>014</td><td>2174.9</td><td>3233.3</td></tr>
+<tr><td>015</td><td>2144.1</td><td>3228.1</td></tr>
+<tr><td>016</td><td>2179.5</td><td>3232.5</td></tr>
+</tbody></table><p><a href="../../../obj/ArenaQA/Capacity-20261209-123503/8-rooms/server.csv">server.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/8-rooms/memory.csv">memory.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/8-rooms/traffic.csv">traffic.csv</a> · <a href="../../../obj/ArenaQA/Capacity-20261209-123503/8-rooms/server.log">server.log</a></p></details>
+<h2>复跑</h2><p>用 Unity 的 Arena 菜单构建开发客户端与战斗服，再构建验收客户端。从工程根目录执行以下命令。</p><pre>./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario Capacity</pre>
+<p><small>采样运行 Capacity-20261209-123503。开发战斗服 Assembly-CSharp.dll SHA-256 为 <code>abd186117886747e3fa50cd91819ff5029b12d212493518cdd5ffc18de8d418d</code>。该指纹与交付目录中战斗服的程序集一致。</small></p></main></html>

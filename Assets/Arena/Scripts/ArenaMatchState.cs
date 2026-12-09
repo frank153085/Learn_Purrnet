@@ -58,7 +58,9 @@ namespace LearnPurrnet.Arena
 
     public struct MatchView
     {
-        public int room, winner;
+        public int room, generation, winner, remaining;
+        public ArenaMode mode;
+        public bool gateOpen;
         public Phase phase;
         public float clock;
         public FighterState first, second;
@@ -74,6 +76,13 @@ namespace LearnPurrnet.Arena
         {
             motion = motion, health = health, score = score, ammo = ammo, respawn = respawn, protection = protection
         };
+    }
+
+    public struct EnemyState : IPackedAuto
+    {
+        public Vector2 position, aim;
+        public int health, target, direction;
+        public float cooldown;
     }
 
     public struct RocketState : IPackedAuto
@@ -93,7 +102,19 @@ namespace LearnPurrnet.Arena
 
     public struct MatchState : IPredictedData<MatchState>, IDuplicate<MatchState>
     {
-        public int room, winner, effectSerial;
+        public int room, generation, winner, effectSerial;
+        public bool gateOpen;
+        public ArenaMode mode;
+        public DisposableList<EnemyState> enemies;
+        public int LivingEnemies
+        {
+            get
+            {
+                int count=0;
+                for(int i=0;i<enemies.Count;i++) if(enemies[i].health>0)count++;
+                return count;
+            }
+        }
         public Phase phase;
         public float clock;
         public FighterVitals first, second;
@@ -106,6 +127,7 @@ namespace LearnPurrnet.Arena
         public MatchState Duplicate()
         {
             var copy = this;
+            copy.enemies = enemies.Duplicate();
             copy.rockets = rockets.Duplicate();
             copy.effects = effects.Duplicate();
             return copy;
@@ -113,6 +135,7 @@ namespace LearnPurrnet.Arena
 
         public void Dispose()
         {
+            enemies.Dispose();
             rockets.Dispose();
             effects.Dispose();
         }

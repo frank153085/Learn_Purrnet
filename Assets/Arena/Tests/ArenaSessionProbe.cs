@@ -33,12 +33,27 @@ namespace LearnPurrnet.Arena.Tests
         }
         void Start()
         {
+            Application.targetFrameRate = 40;
+            QualitySettings.vSyncCount = 0;
             StartCoroutine(Scenario());
         }
         void Mark(string s)
         {
             File.WriteAllText(Path.Combine(folder, s), "ok");
             Debug.Log("QA " + id + " " + s);
+        }
+        internal static bool TryReadRoom(string path, out int number)
+        {
+            number = 0;
+            try
+            {
+                return File.Exists(path) && int.TryParse(File.ReadAllText(path), out number);
+            }
+            catch (IOException)
+            {
+                // A second Unity process can see the marker before Windows releases its file handle.
+                return false;
+            }
         }
         bool Exists(string s) => File.Exists(Path.Combine(folder, s));
         void Check(bool ok, string error)
@@ -78,8 +93,9 @@ namespace LearnPurrnet.Arena.Tests
                 lobby.Request(RoomAction.Create);
             else
             {
-                yield return new WaitUntil(() => File.Exists(mapping));
-                lobby.Request(RoomAction.Join, int.Parse(File.ReadAllText(mapping)));
+                int next = 0;
+                yield return new WaitUntil(() => TryReadRoom(mapping, out next));
+                lobby.Request(RoomAction.Join, next);
             }
             yield return new WaitUntil(() => lobby.Membership.room != 0);
             room = lobby.Membership.room;
@@ -159,9 +175,9 @@ namespace LearnPurrnet.Arena.Tests
                         lobby.Request(RoomAction.Create);
                     else
                     {
-                        yield return new WaitUntil(() => Exists(tag + "-room"));
-                        lobby.Request(RoomAction.Join,
-                                      int.Parse(File.ReadAllText(Path.Combine(folder, tag + "-room"))));
+                        int next = 0;
+                        yield return new WaitUntil(() => TryReadRoom(Path.Combine(folder, tag + "-room"), out next));
+                        lobby.Request(RoomAction.Join, next);
                     }
                     yield return new WaitUntil(() => lobby.Membership.room != 0);
                     room = lobby.Membership.room;

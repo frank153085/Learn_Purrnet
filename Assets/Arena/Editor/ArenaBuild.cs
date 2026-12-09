@@ -1,34 +1,107 @@
 using System;
 using System.IO;
+using System.Linq;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace LearnPurrnet.Arena.Editor
 {
-    public static class ArenaBuild
+    public sealed class ArenaBuild : IProcessSceneWithReport, IPreprocessBuildWithReport
     {
-        public static readonly string[] Scenes = { "Assets/Arena/Scenes/ArenaLobby.unity",
-                                                   "Assets/Arena/Scenes/DuelMap.unity",
-                                                   "Assets/Arena/Scenes/WeaponRange.unity" };
-        [MenuItem("Arena/Build Windows client and server")]
-        public static void Windows()
+        const string Scenes = "Assets/Arena/Scenes/";
+        static readonly string[] TestResources = { "Assets/Resources/PerformanceTestRunInfo.json",
+                                                   "Assets/Resources/PerformanceTestRunSettings.json" };
+        static string[] generatedResources = Array.Empty<string>();
+        public int callbackOrder => 1;
+
+        public void OnPreprocessBuild(BuildReport report)
         {
-            Build("Builds/Arena/Client/Arena.exe");
-            Build("Builds/Arena/Server/ArenaServer.exe");
-            File.WriteAllText("Builds/Arena/Server/StartServer.cmd",
-                              "@echo off\r\ncd /d \"%~dp0\"\r\nArenaServer.exe -arena-server -batchmode " +
-                              "-nographics -logFile ArenaServer.log %*\r\n");
+            // Unity Performance Testing 3.x creates these in its order-0 callback for every build.
+            if (Path.GetFileName(report.summary.outputPath) != "ArenaServer.exe")
+                return;
+            foreach (var path in generatedResources)
+                if (File.Exists(path))
+                    File.Delete(path);
+            AssetDatabase.Refresh();
+        }
+
+        public void OnProcessScene(Scene scene, BuildReport report)
+        {
+            if (report == null || Path.GetFileName(report.summary.outputPath) != "ArenaServer.exe")
+                return;
+            foreach (var root in scene.GetRootGameObjects())
+                if (root && root.TryGetComponent<ArenaLobby>(out var lobby))
+                {
+                    lobby.viewPrefab = null;
+                    if (lobby.lobbyCamera)
+                        UnityEngine.Object.DestroyImmediate(lobby.lobbyCamera.gameObject);
+                }
+        }
+        [MenuItem("Arena/Build Windows client and server")]
+        public static void Windows() => Pair("Builds/Arena", false);
+        [MenuItem("Arena/Build Windows development client and server")]
+        public static void Development() => Pair("Builds/ArenaDev", true);
+        static void Pair(string folder, bool dev)
+        {
+            string[] flags = dev ? new[] { "ARENA_DEV" } : Array.Empty<string>();
+            Build(folder + "/Client/Arena.exe", flags);
+            Build(folder + "/Server/ArenaServer.exe", flags);
+            File.WriteAllText(folder + "/StartServer.cmd",
+                              "@echo off\r\ncd /d \"%~dp0Server\"\r\nArenaServer.exe -arena-server -arena-port 5130 " +
+                                  "-batchmode -nographics -logFile ArenaServer.log %*\r\n");
+            File.WriteAllText(folder + "/StartClient.cmd",
+                              "@echo off\r\nstart \"\" \"%~dp0Client\\Arena.exe\" -arena-port 5130 %*\r\n");
+            File.WriteAllText(folder + "/Server/StartServer.cmd",
+                              "@echo off\r\ncd /d \"%~dp0\"\r\nArenaServer.exe -arena-server -batchmode -nographics " +
+                                  "-logFile ArenaServer.log %*\r\n");
         }
         public static void Build(string path, params string[] defines)
         {
+            bool server = Path.GetFileName(path) == "ArenaServer.exe";
+            var scenes = new[] { Scenes + "ArenaLobby.unity", Scenes + "DuelMap.unity", Scenes + "CoopMap.unity" };
+            if (!server)
+                scenes = scenes.Append(Scenes + "WeaponRange.unity").ToArray();
             Directory.CreateDirectory(Path.GetDirectoryName(path));
-            var report =
-                BuildPipeline.BuildPlayer(new BuildPlayerOptions { scenes = Scenes, locationPathName = path,
-                                                                   target = BuildTarget.StandaloneWindows64,
-                                                                   extraScriptingDefines = defines });
+            generatedResources = server ? TestResources.Where(p => !File.Exists(p)).ToArray() : Array.Empty<string>();
+            BuildReport report;
+            try
+            {
+                report = BuildPipeline.BuildPlayer(new BuildPlayerOptions { scenes = scenes, locationPathName = path,
+                                                                            target = BuildTarget.StandaloneWindows64,
+                                                                            extraScriptingDefines = defines,
+                                                                            options = BuildOptions.DetailedBuildReport |
+                                                                                      BuildOptions.CleanBuildCache });
+            }
+            finally
+            {
+                generatedResources = Array.Empty<string>();
+            }
             if (report.summary.result != BuildResult.Succeeded)
-                throw new Exception("Arena build failed: " + report.summary.result);
+                throw new Exception("Arena build failed: " + path);
+            var paths = report.packedAssets.SelectMany(a => a.contents)
+                            .Select(c => c.sourceAssetPath)
+                            .Where(s => !string.IsNullOrEmpty(s))
+                            .Distinct()
+                            .OrderBy(s => s)
+                            .ToArray();
+            if (!paths.Contains("Assets/Arena/MatchRules.asset"))
+                throw new Exception("Unity build report has no packed Arena rules: " + path);
+            File.WriteAllLines(Path.Combine(Path.GetDirectoryName(path), "PackedAssets.txt"), scenes.Concat(paths));
+            if (server)
+            {
+                var invalid =
+                    paths
+                        .Where(s => s.StartsWith("Assets/Arena/Prefabs/") || s.StartsWith("Assets/Arena/Materials/") ||
+                                    s.StartsWith("Assets/Arena/Audio/") ||
+                                    s.StartsWith("Assets/Toon Shooter Game Kit") || s.EndsWith("WeaponRange.unity") ||
+                                    TestResources.Contains(s))
+                        .ToArray();
+                if (invalid.Length > 0)
+                    throw new Exception("Server contains presentation assets: " + string.Join(", ", invalid));
+            }
             Debug.Log($"ARENA BUILD OK {path}");
         }
     }

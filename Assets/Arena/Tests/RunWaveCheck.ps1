@@ -1,0 +1,95 @@
+param(
+    [ValidateSet('Coop','CoopTie','Restart','Recovery','Release','Capacity')][string]$Scenario='Coop',
+    [ValidateSet(1,2,4,8)][int[]]$Rooms=@(1,2,4,8),
+    [switch]$CaptureView,
+    [string]$ReleaseBuild='Builds/Arena',
+    [int]$Port=15320
+)
+$ErrorActionPreference='Stop'
+$project=(Resolve-Path "$PSScriptRoot/../../..").Path
+$serverExe=Join-Path $project 'Builds/ArenaDev/Server/ArenaServer.exe'
+$clientExe=Join-Path $project 'obj/ArenaQA/Client/Probe.exe'
+if($Scenario -in @('CoopTie','Recovery')){$serverExe=$clientExe}
+if($Scenario -eq 'Release'){$serverExe=Join-Path $project "$ReleaseBuild/Server/ArenaServer.exe"}
+foreach($exe in @($serverExe,$clientExe)){if(!(Test-Path -LiteralPath $exe)){throw "Missing $exe"}}
+$run=Join-Path $project ('obj/ArenaQA/'+$Scenario+'-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -Type Directory -Path $run | Out-Null
+Write-Output "Arena results $run"
+if($Scenario -in @('Recovery','Release')){$Rooms=@(1)}elseif($Scenario -ne 'Capacity'){$Rooms=@(2)}
+$overBudget=@()
+foreach($count in $Rooms){
+    $folder=Join-Path $run "$count-rooms"
+    New-Item -Type Directory -Path $folder | Out-Null
+    $workers=@()
+    $quotedFolder='"'+$folder+'"'
+    $common=@('-arena-port',$Port,'-batchmode','-nographics','-job-worker-count',1)
+    try {
+        $serverArgs=$common+@('-arena-server','-logFile',('"'+$folder+'/server.log"'))
+        if($Scenario -eq 'Capacity'){$serverArgs+=@('-arena-metrics',$quotedFolder)}
+        if($Scenario -eq 'CoopTie'){$serverArgs+=@('-arena-same-tick',$quotedFolder)}
+        if($Scenario -eq 'Recovery'){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
+        $workers+=Start-Process -FilePath $serverExe -ArgumentList $serverArgs -WindowStyle Hidden -PassThru
+        Start-Sleep -Seconds 2
+        $workers[0].Refresh()
+        $baselineBytes=[long]$workers[0].WorkingSet64
+        $rss=[System.Collections.Generic.List[long]]::new()
+        $nextSample=Get-Date
+        foreach($i in 0..(2*$count-1)){
+            $clientArgs=$common+@('-arena-wave',$i,$quotedFolder,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
+            if($CaptureView -and $i -eq 0 -and $Scenario -in @('Coop','CoopTie')){
+                $clientArgs=@($clientArgs | Where-Object {$_ -notin @('-nographics','-batchmode')})
+                $clientArgs+=@('-arena-capture','-screen-fullscreen',0,'-screen-width',1024,'-screen-height',600)
+            }
+            if($Scenario -eq 'CoopTie'){$clientArgs+='-arena-tie-client'}
+            if($Scenario -eq 'Release'){$clientArgs+='-arena-release-check'}
+            if($Scenario -eq 'Recovery'){$clientArgs+='-arena-recovery-client'}
+            if($Scenario -eq 'Restart'){$clientArgs+='-arena-restart-check'}
+            if($Scenario -eq 'Capacity'){$clientArgs+='-arena-load'}
+            $workers+=Start-Process -FilePath $clientExe -ArgumentList $clientArgs -WindowStyle Hidden -PassThru
+            Start-Sleep -Milliseconds 200
+        }
+        $deadline=(Get-Date).AddSeconds(300)
+        $warm=$null
+        while((Get-Date) -lt $deadline) {
+            if($workers[0].HasExited){throw 'Server exited'}
+            $allReady=$true
+            $allPassed=$true
+            foreach($i in 0..(2*$count-1)){
+                if(!(Test-Path "$folder/ready$i")){$allReady=$false}
+                if(!(Test-Path "$folder/passed$i")){
+                    $allPassed=$false
+                    if($workers[$i+1].HasExited){throw "Client $i exited before passing"}
+                }
+            }
+            if($Scenario -eq 'Capacity' -and $allReady){
+                if($null -eq $warm){$warm=Get-Date}
+                if(((Get-Date)-$warm).TotalSeconds -ge 30 -and !(Test-Path "$folder/sample")){
+                    [IO.File]::WriteAllText("$folder/sample","measure")
+                }
+            }
+            if($Scenario -eq 'Capacity' -and (Test-Path "$folder/sample") -and !(Test-Path "$folder/server.csv") -and (Get-Date) -ge $nextSample){
+                $workers[0].Refresh()
+                $rss.Add($workers[0].WorkingSet64)
+                $nextSample=(Get-Date).AddSeconds(1)
+            }
+            if($allPassed){break}
+            Start-Sleep -Milliseconds 350
+        }
+        if($Scenario -eq 'CoopTie' -and !(Test-Path "$folder/same-tick")){throw 'Simultaneous impacts were not verified'}
+        if(!$allPassed){throw "$Scenario timeout"}
+        if($Scenario -eq 'Capacity'){
+            [pscustomobject]@{baseline_bytes=$baselineBytes;mean_rss_bytes=[long](($rss | Measure-Object -Average).Average);samples=$rss.Count} | Export-Csv -NoTypeInformation -LiteralPath "$folder/memory.csv"
+            $row=Import-Csv -LiteralPath "$folder/server.csv"
+            if([int]$row.peers -ne 2*$count){throw 'Unexpected measured client count'}
+            $verdict='PASS'
+            if([double]$row.p99_ms -gt (1000.0/30) -or [double]$row.hz -lt 29.5){
+                $verdict='OVER BUDGET'
+                $overBudget+=$count
+            }
+            Write-Output "$verdict $count rooms, $($row.hz) Hz, P99 $($row.p99_ms) ms"
+        }else{Write-Output "PASS $Scenario"}
+    } finally {
+        foreach($worker in $workers){if(!$worker.HasExited){Stop-Process -Id $worker.Id -Force}}
+    }
+}
+if($overBudget.Count){throw "Tick budget or frequency failed at room counts: $($overBudget -join ', ')"}

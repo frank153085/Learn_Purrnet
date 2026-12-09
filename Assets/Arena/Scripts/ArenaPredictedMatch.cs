@@ -7,7 +7,7 @@ using UnityEngine.SceneManagement;
 namespace LearnPurrnet.Arena
 {
     [RequireComponent(typeof(ArenaMap))]
-    public sealed class ArenaPredictedMatch : PredictedIdentity<MatchState>
+    public sealed partial class ArenaPredictedMatch : PredictedIdentity<MatchState>
     {
         ArenaMap arena;
         ArenaMap Map => arena ? arena : arena = GetComponent<ArenaMap>();
@@ -19,6 +19,7 @@ namespace LearnPurrnet.Arena
         {
             winner = -1, phase = practice ? Phase.Playing : Phase.Waiting,
             first = Spawn(default), second = Spawn(default),
+            enemies = DisposableList<EnemyState>.Create(3),
             rockets = DisposableList<RocketState>.Create(4), effects = DisposableList<CombatEffect>.Create(16)
         };
 
@@ -29,9 +30,12 @@ namespace LearnPurrnet.Arena
             born = predictionManager ? predictionManager.localTickInContext : 0
         };
 
-        internal void Begin(int room)
+        internal void Begin(int room, int generation, ArenaMode mode)
         {
             currentState.room = room;
+            currentState.generation = generation;
+            currentState.mode = mode;
+            if (mode == ArenaMode.Coop) StartWave(ref currentState);
             currentState.phase = Phase.Countdown;
             currentState.clock = 3;
         }
@@ -54,7 +58,7 @@ namespace LearnPurrnet.Arena
                 state.clock -= delta;
                 if (state.clock <= 0)
                 {
-                    state.clock = Rules.roundSeconds;
+                    state.clock = state.mode == ArenaMode.Coop ? 0 : Rules.roundSeconds;
                     state.phase = Phase.Playing;
                 }
                 return;
@@ -64,13 +68,17 @@ namespace LearnPurrnet.Arena
 
             Advance(ref state.first, delta);
             Advance(ref state.second, delta);
-            Fire(ref state, ref state.first, ref state.second, 0);
+            Fire(ref state, ref state.first, 0);
             if (!practice)
-                Fire(ref state, ref state.second, ref state.first, 1);
+                Fire(ref state, ref state.second, 1);
             for (int i = state.rockets.Count - 1; i >= 0; i--)
                 Fly(ref state, i, delta);
 
-            if (!practice)
+            if (state.mode == ArenaMode.Coop)
+            {
+                if (isServer) UpdateWave(ref state, delta);
+            }
+            else if (!practice)
             {
                 state.clock -= delta;
                 if (Rules.IsFinished(state.clock, state.first.score, state.second.score, out int winner))
@@ -91,7 +99,7 @@ namespace LearnPurrnet.Arena
             fighter.protection = Mathf.Max(0, fighter.protection - delta);
         }
 
-        void Fire(ref MatchState state, ref FighterVitals shooter, ref FighterVitals target, int slot)
+        void Fire(ref MatchState state, ref FighterVitals shooter, int slot)
         {
             var motor = Map.motors[slot];
             var input = motor.currentInput;
@@ -130,13 +138,13 @@ namespace LearnPurrnet.Arena
 
             bool wall = blocked || PhysicsWorld.Raycast(tip, aim, out hit, 26, ArenaMap.WorldMask);
             float distance = 0;
-            bool enemy = !blocked && target.health > 0 &&
-                         HitFighter(1 - slot, target, new Ray(tip, aim), wall ? hit.distance : 26, out distance);
+            int victim = blocked ? -1 : FirstTarget(state, slot, new Ray(tip,aim), wall ? hit.distance : 26, 0, out distance);
+            bool enemy = victim >= 0;
             shot.contact = enemy || wall;
             shot.end = enemy ? tip + aim * distance : wall ? (Vector2)hit.point : tip + aim * 26;
             Emit(ref state, shot);
             if (enemy)
-                Damage(ref state, ref shooter, ref target, slot, Rules.rifleDamage);
+                Damage(ref state, slot, victim, Rules.rifleDamage);
         }
 
         bool HitFighter(int slot, FighterVitals target, Ray ray, float limit, out float distance)
@@ -165,11 +173,7 @@ namespace LearnPurrnet.Arena
             var ray = new Ray(rocket.position, rocket.direction);
             const float radius = .085f;
             bool wall = PhysicsWorld.SphereCast(ray.origin, radius, ray.direction, out var hit, travel, ArenaMap.WorldMask);
-            int victim = 1 - rocket.owner;
-            var bounds = HurtBounds(victim);
-            bounds.Expand(2 * radius);
-            if (state.Get(victim).health > 0 && bounds.IntersectRay(ray, out float distance) &&
-                distance <= (wall ? hit.distance : travel))
+            if (FirstTarget(state, rocket.owner, ray, wall ? hit.distance : travel, radius, out float distance) >= 0)
             {
                 state.rockets.RemoveAt(index);
                 Explode(ref state, rocket, ray.GetPoint(distance), true);
@@ -198,32 +202,21 @@ namespace LearnPurrnet.Arena
                                                start = rocket.position, end = point, contact = contact });
             if (!contact)
                 return;
-            int victim = 1 - rocket.owner;
-            Vector2 nearest = HurtBounds(victim).ClosestPoint(point);
-            Vector2 delta = nearest - point;
-            float distance = delta.magnitude;
-            if (distance > Rules.blastRadius || PhysicsWorld.Raycast(point, delta.normalized, out _, distance, ArenaMap.WorldMask))
-                return;
-            int amount = Mathf.CeilToInt(Mathf.Lerp(Rules.rocketDamage, 10, distance / Rules.blastRadius));
-            if (rocket.owner == 0)
-                Damage(ref state, ref state.first, ref state.second, 0, amount);
+            if (state.mode == ArenaMode.Coop)
+            {
+                for (int i=0; i<state.enemies.Count; i++)
+                    BlastDamage(ref state,rocket.owner,FirstEnemy+i,ArenaPredictedMotor.HurtBounds(state.enemies[i].position),point);
+            }
             else
-                Damage(ref state, ref state.second, ref state.first, 1, amount);
+                BlastDamage(ref state,rocket.owner,1-rocket.owner,HurtBounds(1-rocket.owner),point);
         }
 
-        void Damage(ref MatchState state, ref FighterVitals attacker, ref FighterVitals victim, int slot, int amount)
+        void BlastDamage(ref MatchState state,int shooter,int target,Bounds bounds,Vector2 point)
         {
-            if (victim.health <= 0 || victim.protection > 0)
-                return;
-            victim.health = Mathf.Max(0, victim.health - amount);
-            var cue = new CombatEffect { kind = Cue.Hit, slot = slot, id = 1 - slot, contact = true };
-            Emit(ref state, cue);
-            if (victim.health > 0)
-                return;
-            victim.respawn = Rules.respawnSeconds;
-            attacker.score++;
-            cue.kind = Cue.Kill;
-            Emit(ref state, cue);
+            Vector2 delta=(Vector2)bounds.ClosestPoint(point)-point;
+            float distance=delta.magnitude;
+            if(distance>Rules.blastRadius || PhysicsWorld.Raycast(point,delta.normalized,out _,distance,ArenaMap.WorldMask)) return;
+            Damage(ref state,shooter,target,Mathf.CeilToInt(Mathf.Lerp(Rules.rocketDamage,10,distance/Rules.blastRadius)));
         }
 
         static void Emit(ref MatchState state, CombatEffect effect)
@@ -245,7 +238,8 @@ namespace LearnPurrnet.Arena
             var state = Confirmed;
             return new MatchView
             {
-                room = state.room, phase = state.phase, clock = state.clock, winner = state.winner,
+                room = state.room, generation = state.generation, mode = state.mode, gateOpen = state.gateOpen,
+                remaining = state.mode == ArenaMode.Coop ? state.LivingEnemies : 0, phase = state.phase, clock = state.clock, winner = state.winner,
                 first = state.first.WithMotion(Map.motors[0].ConfirmedMotion),
                 second = state.second.WithMotion(Map.motors[1].ConfirmedMotion)
             };
