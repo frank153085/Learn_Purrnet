@@ -95,14 +95,7 @@ namespace LearnPurrnet.Arena
                     room.seats.Ready(room.seats.Find(p));
                 return;
             case RoomAction.Restart:
-                if (DevelopmentRoom && room != null && room.creator == p && msg.room == room.number &&
-                    msg.generation == room.generation && room.Count >= room.game.minimum && room.next == null &&
-                    room.Stage == RoomStage.Running)
-                {
-                    room.next = scenes.Load(room.game);
-                    if (room.next == null)
-                        Reply(p, RoomNotice.RestartFailed);
-                }
+                TryRestart(p, msg.room, msg.generation);
                 return;
             }
             if (room != null)
@@ -112,7 +105,7 @@ namespace LearnPurrnet.Arena
             }
             if (msg.action == RoomAction.Create && Games.TryGet(msg.game, out var definition))
             {
-                var world = scenes.Load(definition);
+                var world = scenes.Load(definition, nextRoom + 1, 1);
                 if (world == null)
                 {
                     Reply(p, RoomNotice.MapUnavailable);
@@ -137,6 +130,17 @@ namespace LearnPurrnet.Arena
                 room.next.Invite(net, p);
             RoomChanged(room);
         }
+        public bool TryRestart(PlayerID p, int number, int generation)
+        {
+            if (!DevelopmentRoom || !membership.TryGetValue(p, out var room) || room.creator != p ||
+                number != room.number || generation != room.generation || room.Count < room.game.minimum ||
+                room.next != null || room.Stage != RoomStage.Running) return false;
+            room.next = scenes.Load(room.game, room.number, room.generation + 1);
+            if (room.next != null) return true;
+            Reply(p, RoomNotice.RestartFailed);
+            return false;
+        }
+
         void Loaded(PlayerID p, SceneID scene, bool server)
         {
             if (!server || !membership.TryGetValue(p, out var r))
@@ -239,6 +243,7 @@ namespace LearnPurrnet.Arena
             Prepare(next, r);
             if (!next.Ready)
                 return;
+            RoomTiming.SceneEvent?.Invoke(r.number, r.generation + 1, r.game.id, "SwitchReady", next.AgeSeconds);
             scenes.Retire(r.live);
             r.live = next;
             r.next = null;
@@ -256,39 +261,51 @@ namespace LearnPurrnet.Arena
 #endif
             foreach (var r in rooms.Values)
             {
-                if (r.Count == 0)
-                {
-                    retired.Add(r.number);
-                    continue;
-                }
-                if (r.waiting && r.next == null)
-                {
-                    r.next = scenes.Load(r.game);
-                    if (r.next == null)
-                    {
-                        CloseFailedRoom(r);
-                        continue;
-                    }
-                }
-                if (r.next != null)
-                    Switch(r);
-                if (r.waiting)
-                    continue;
-                if (r.live.Expired(Time.realtimeSinceStartupAsDouble))
+                long started = RoomTiming.Start();
+                try { AdvanceRoom(r); }
+                finally { RoomTiming.End(r.number, r.generation, r.game.id, "RoomLifecycle", started); }
+            }
+            FinishTick();
+        }
+
+        void AdvanceRoom(Room r)
+        {
+            if (r.Count == 0)
+            {
+                retired.Add(r.number);
+                return;
+            }
+            if (r.waiting && r.next == null)
+            {
+                r.next = scenes.Load(r.game, r.number, r.generation + 1);
+                if (r.next == null)
                 {
                     CloseFailedRoom(r);
-                    continue;
-                }
-                Prepare(r.live, r);
-                if (r.live.Ready && r.live.Round == null && r.seats.CanStart(r.game.minimum))
-                    r.live.Begin(new RoundContext(net, r.seats, r.number, r.generation));
-                r.live.Round?.Tick(Time.realtimeSinceStartupAsDouble);
-                if (r.announced != r.Stage || r.announcedStatus != r.Status)
-                {
-                    RoomChanged(r);
-                    Debug.Log($"Arena phase room={r.number} generation={r.generation} phase={r.Status}");
+                    return;
                 }
             }
+            if (r.next != null)
+                Switch(r);
+            if (r.waiting)
+                return;
+            if (r.live.Expired(Time.realtimeSinceStartupAsDouble))
+            {
+                CloseFailedRoom(r);
+                return;
+            }
+            Prepare(r.live, r);
+            if (r.live.Ready && r.live.Round == null && r.seats.CanStart(r.game.minimum))
+                r.live.Begin(new RoundContext(net, r.seats, r.number, r.generation));
+            r.live.Round?.Tick(Time.realtimeSinceStartupAsDouble);
+            if (r.announced != r.Stage || r.announcedStatus != r.Status)
+            {
+                RoomChanged(r);
+                Debug.Log($"Arena phase room={r.number} generation={r.generation} phase={r.Status}");
+            }
+        }
+
+        void FinishTick()
+        {
             foreach (int id in retired)
             {
                 var r = rooms[id];

@@ -1412,6 +1412,9 @@ namespace PurrNet.Prediction
             _stableLocalPlayerBlocked = true;
         }
 
+        partial void StartMeasurement(ref long stamp);
+        partial void EndMeasurement(string stage, long stamp);
+
         private void OnPreTick()
         {
             cachedIsServer = isServer;
@@ -1428,6 +1431,9 @@ namespace PurrNet.Prediction
                 return;
             }
 
+            long worldStart = 0, inputStart = 0;
+            StartMeasurement(ref worldStart);
+            StartMeasurement(ref inputStart);
             using var performance = PredictionPerformanceTelemetry.BeginPass(this, PredictionPassKind.Forward);
             var myPlayer = isSpawned ? localPlayer ?? default : default;
             var cachedIsClient = isClient;
@@ -1475,6 +1481,7 @@ namespace PurrNet.Prediction
                     _systems[i].SynchronizeEffectivePredictionPolicy();
             }
 
+            EndMeasurement("Input", inputStart);
             using (SaveHistoryMarker.Auto())
             {
                 for (var i = 0; i < _systemsCount; i++)
@@ -1496,7 +1503,10 @@ namespace PurrNet.Prediction
                     CaptureLifecycleHistory(localTick);
                     CapturePhysicsEventHierarchy(localTick);
                     _lastWrittenFrameTick = localTick;
+                    long prepared = 0;
+                    StartMeasurement(ref prepared);
                     WriteInitialFrameToOthers();
+                    EndMeasurement("SnapshotPrepare", prepared);
                 }
 
                 if (onServerTickReady != null)
@@ -1614,6 +1624,7 @@ namespace PurrNet.Prediction
             localTick += 1;
             localTickInContext = localTick;
             RecordColliderTick(localTick);
+            EndMeasurement("PredictionWorld", worldStart);
         }
 
         private void PrepareInputs()
@@ -2286,6 +2297,8 @@ namespace PurrNet.Prediction
 
         private void SendPreparedServerFrame(int index)
         {
+            long sendStart = 0;
+            StartMeasurement(ref sendStart);
             using var _ = SendFrameMarker.Auto();
             var clientFrame = _clientFrames[index];
             ulong frameTick = clientFrame.preparedFrameTick;
@@ -2393,6 +2406,7 @@ namespace PurrNet.Prediction
             }
 
             _clientFrames[index] = clientFrame;
+            EndMeasurement(isSimulating ? "SnapshotSendTick" : "SnapshotSendFrame", sendStart);
         }
 
         /// <summary>

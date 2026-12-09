@@ -28,6 +28,12 @@ namespace LearnPurrnet.Arena.Tests
         string folder;
         NetworkManager net;
         bool bound, active, finished;
+        ArenaRoomSamples rooms;
+        ArenaFrameSamples frames;
+        readonly List<(ulong tick,long elapsed,long bytes)> raw = new(4096);
+        long allocated;
+        int duration;
+        bool mixed;
         double started, nextPoll;
         long tickStart;
         readonly List<double> ticks = new List<double>(4096);
@@ -39,6 +45,10 @@ namespace LearnPurrnet.Arena.Tests
                 return;
             if (!bound)
             {
+                mixed = ArenaBenchRun.Profile == "Mixed";
+                duration = ArenaBenchRun.Number("-arena-seconds",120);
+                ArenaBenchRun.Fingerprint(folder,"server-build.txt");
+                rooms = new ArenaRoomSamples(folder,ArenaBenchRun.Has("-arena-detail"),ArenaBenchRun.Profile=="Storm",()=>net.tickModule.localTick);
                 net.onPreTick += Pre;
                 net.tickModule.onReliablePostTick += Post;
                 net.currentTransport.onDataSent += Sent;
@@ -57,15 +67,25 @@ namespace LearnPurrnet.Arena.Tests
                 nextPoll = now + .1;
                 if (!File.Exists(Path.Combine(folder, "sample")))
                     return;
-                active = true;
+                frames = new ArenaFrameSamples(()=>net.tickModule.localTick,ArenaBenchRun.Profile=="Storm");
+                rooms.active = active = true;
                 started = now;
             }
             if (!active)
                 return;
-            if (now - started < 120)
+            if (now - started < duration && (!mixed || !File.Exists(Path.Combine(folder,"finish-sample"))))
                 return;
             active = false;
             finished = true;
+            frames.Dispose();
+            frames.Write(folder);
+            frames=null;
+            rooms.Save();
+            using (var file=File.CreateText(Path.Combine(folder,"process-ticks.csv")))
+            {
+                file.WriteLine("tick,wall_us,main_alloc_bytes");
+                foreach(var v in raw)file.WriteLine(FormattableString.Invariant($"{v.tick},{v.elapsed*1e6/Stopwatch.Frequency:F3},{v.bytes}"));
+            }
             ticks.Sort();
             var seconds = now - started;
             var peers = sent.Keys.Union(received.Keys).OrderBy(p => p.ToString()).ToArray();
@@ -87,13 +107,19 @@ namespace LearnPurrnet.Arena.Tests
         void Pre(bool server)
         {
             if (active && server)
+            {
+                allocated = ArenaFrameSamples.ThreadBytes();
                 tickStart = Stopwatch.GetTimestamp();
+            }
         }
         void Post()
         {
             if (active && tickStart != 0)
             {
-                ticks.Add((Stopwatch.GetTimestamp() - tickStart) * 1000d / Stopwatch.Frequency);
+                long elapsed = Stopwatch.GetTimestamp() - tickStart;
+                raw.Add((net.tickModule.localTick,elapsed,ArenaFrameSamples.ThreadDelta(allocated)));
+                ticks.Add(elapsed * 1000d / Stopwatch.Frequency);
+                rooms.EndTick();
                 tickStart = 0;
             }
         }
@@ -115,6 +141,8 @@ namespace LearnPurrnet.Arena.Tests
         }
         void OnDestroy()
         {
+            frames?.Dispose();
+            rooms?.Dispose();
             if (bound && net)
             {
                 net.onPreTick -= Pre;

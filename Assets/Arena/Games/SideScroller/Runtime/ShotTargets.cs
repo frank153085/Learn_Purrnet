@@ -39,6 +39,13 @@ namespace LearnPurrnet.Arena
 
         public int FirstTarget(MatchState state, int shooter, Ray ray, float limit, float radius, out float distance)
         {
+            long stamp = RoomTiming.Start();
+            try { return Find(state, shooter, ray, limit, radius, out distance); }
+            finally { RoomTiming.End(state.room, state.generation, state.GameId, "TargetQuery", stamp); }
+        }
+
+        int Find(MatchState state, int shooter, Ray ray, float limit, float radius, out float distance)
+        {
             distance = limit;
             if (state.mode != ArenaMode.Coop)
             {

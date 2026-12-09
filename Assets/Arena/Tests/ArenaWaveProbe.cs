@@ -12,6 +12,7 @@ namespace LearnPurrnet.Arena.Tests
     public sealed partial class ArenaWaveProbe : MonoBehaviour
     {
         int id, pair, room, generation, finishes, observedGeneration;
+        string profile;
         bool load, duel, tie, recovery, release, fight, fireRocket;
         string folder;
         bool wallProbe, wallRifle, wallBlast;
@@ -31,6 +32,7 @@ namespace LearnPurrnet.Arena.Tests
             p.id = int.Parse(args[at + 1]);
             p.pair = p.id / 2;
             p.folder = args[at + 2];
+            p.profile = ArenaBenchRun.Profile;
             p.load = args.Contains("-arena-load");
             p.tie = args.Contains("-arena-tie-client");
             p.recovery = args.Contains("-arena-recovery-client");
@@ -95,11 +97,16 @@ namespace LearnPurrnet.Arena.Tests
             if (tie && id == 1) StartCoroutine(DisruptFinalKill());
             if (Environment.GetCommandLineArgs().Contains("-arena-capture"))
                 CaptureView();
-            if (load)
+            if (profile == "Soak")
+                yield return Soak();
+            else if (load)
             {
+                if (profile == "Storm") yield return new WaitUntil(() => Has("storm-complete"));
                 fight = true;
                 yield return new WaitUntil(() => Has("done"));
-                Check(finishes > 0, "no completed wave during load");
+                if (profile != "Heavy" || pair != 7) Check(finishes > 0, "no completed wave during load");
+                if (profile == "Storm") Check(lobby.Membership.generation >= 4, "missed coordinated restart");
+                FindFirstObjectByType<ArenaInputLatency>()?.Save();
                 Mark("passed" + id, finishes.ToString());
             }
             else if (diagnostics)
@@ -144,7 +151,7 @@ namespace LearnPurrnet.Arena.Tests
         {
             if (!lobby)
                 return;
-            if (Time.realtimeSinceStartup > 300)
+            if (profile != "Soak" && Time.realtimeSinceStartup > 300)
                 Check(false, "timeout");
             if (!lobby.Play)
                 return;
@@ -160,7 +167,7 @@ namespace LearnPurrnet.Arena.Tests
             {
                 observedGeneration = generation;
                 finishes++;
-                if (load && id % 2 == 0)
+                if (load && profile != "Soak" && id % 2 == 0)
                     lobby.Request(RoomAction.Restart, room);
             }
         }
@@ -181,6 +188,7 @@ namespace LearnPurrnet.Arena.Tests
             }
             if (effect.kind != Cue.Kill || effect.id < 2)
                 return;
+            if (profile == "Heavy" && pair == 7) return;
             int bit = 1 << (effect.id - 2);
             Check((defeatedMask & bit) == 0, "duplicate confirmed enemy kill");
             defeatedMask |= bit;

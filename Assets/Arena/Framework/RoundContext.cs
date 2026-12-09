@@ -23,6 +23,15 @@ namespace LearnPurrnet.Arena
             this.generation = generation;
         }
 
+        public static int ActiveNetworkSubscriptions { get; private set; }
+        public void Subscribe<T>(PlayerBroadcastDelegate<T> handler) where T : new()
+        {
+            if (!Active) throw new ObjectDisposedException(nameof(RoundContext));
+            network.Subscribe(handler, true);
+            ActiveNetworkSubscriptions++;
+            Closing += () => { network.Unsubscribe(handler, true); ActiveNetworkSubscriptions--; };
+        }
+
         public void Schedule(double seconds, Action action)
         {
             if (Active) pending.Add((Time.realtimeSinceStartupAsDouble + seconds, action));

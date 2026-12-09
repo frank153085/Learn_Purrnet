@@ -45,6 +45,9 @@ namespace LearnPurrnet.Arena.Editor
         public static void Windows() => Pair("Builds/Arena", false);
         [MenuItem("Arena/Build Windows development client and server")]
         public static void Development() => Pair("Builds/ArenaDev", true);
+        [MenuItem("Arena/Build Windows allocation profiling server")]
+        public static void AllocationProfile() =>
+            Build("Builds/ArenaProfile/Server/ArenaServer.exe", "ARENA_DEV", "ARENA_ALLOCATION_PROFILE");
         static void Pair(string folder, bool dev)
         {
             string[] flags = dev ? new[] { "ARENA_DEV" } : Array.Empty<string>();
@@ -68,14 +71,16 @@ namespace LearnPurrnet.Arena.Editor
                 scenes = scenes.Append(Scenes + "WeaponRange.unity").ToArray();
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             generatedResources = server ? TestResources.Where(p => !File.Exists(p)).ToArray() : Array.Empty<string>();
+            var options = BuildOptions.DetailedBuildReport | BuildOptions.CleanBuildCache;
+            if (defines.Contains("ARENA_ALLOCATION_PROFILE"))
+                options |= BuildOptions.Development;
             BuildReport report;
             try
             {
                 report = BuildPipeline.BuildPlayer(new BuildPlayerOptions { scenes = scenes, locationPathName = path,
                                                                             target = BuildTarget.StandaloneWindows64,
                                                                             extraScriptingDefines = defines,
-                                                                            options = BuildOptions.DetailedBuildReport |
-                                                                                      BuildOptions.CleanBuildCache });
+                                                                            options = options });
             }
             finally
             {

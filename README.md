@@ -1,6 +1,6 @@
 # PurrNet 横版射击
 
-用 Unity 2022.3.62f3 打开工程。双武器靶场和 1v1 对战都使用 `Assets/Arena` 下的士兵、武器、地图和战斗规则。
+用 Unity 2022.3.62f3 打开工程。离线双武器靶场、1v1 对战和双人合作关使用 `Assets/Arena` 下的士兵、武器、地图和战斗规则。
 
 ## 双武器靶场
 
@@ -8,12 +8,21 @@
 
 试着把鼠标放在靶子身上，同时按 A 后退；再分别对准中央墙面和墙上方的靶子开火。步枪立即显示曳光，火箭有飞行时间，命中靶子后会出现准星提示、受击动作和血条变化。靶场两种武器都有无限弹药，靶子被击倒后会重新出现。Esc 返回大厅。
 
+## 先试玩双人合作关
+
+1. 在 Windows 上运行 `Builds/ArenaDev/StartServer.cmd`，再运行两次同目录的 `StartClient.cmd`。同机填 `127.0.0.1`，两台电脑填主机的局域网 IPv4。根目录这组启动器使用 UDP 5130。
+2. 客户端 A 点「创建双人合作关」，B 从列表加入该房，双方点「准备」。在左侧出生后，用 A/D 移动、空格跳跃、鼠标瞄准，左键开火，1/2 换枪。
+3. 击倒三名步枪兵，等右侧出口开启。两名存活玩家同时进入出口即可通关。合作关允许无限次复活，每次等待 3 秒。队友离开后，留在房间的玩家可等新队友加入。
+4. 开发版中，房主在倒计时、交火或结算时按 **Alt+F5**，两名玩家会保留房号和席位，进入新一局。大厅里的「创建 1v1 对战」也可以用来试同房重开。
+
+Unity 菜单 **Arena → Build Windows development client and server** 可重新生成 `Builds/ArenaDev`。**Arena → Build Windows client and server** 生成正式版到 `Builds/Arena`。本次正式版副本位于 `Builds/Arena-Coop`。各自的 `Client/PackedAssets.txt` 和 `Server/PackedAssets.txt` 记录 Unity 实际打包的场景和依赖。
+
 ## 1v1 局域网对战
 
 1. 在编辑器菜单选择 **Arena → Build Windows client and server**。客户端输出到 `Builds/Arena/Client`，战斗服输出到 `Builds/Arena/Server`。分发时复制对应目录，可略去 Unity 生成的 `*_DoNotShip` 调试文件夹。
 2. 在主机运行 `Builds/Arena/Server/StartServer.cmd`。它使用标准 Windows 构建以 `-batchmode -nographics` 启动独立战斗服；本版本不依赖 Dedicated Server Build Support。进程默认监听 UDP 5000，日志是同目录的 `ArenaServer.log`。
 3. 每位玩家运行 `Builds/Arena/Client/Arena.exe`。同机填 `127.0.0.1`，局域网填战斗服机器的局域网 IPv4；局域网访问需要主机防火墙允许该程序的 UDP 5000。也可以在编辑器打开 `Assets/Arena/Scenes/ArenaLobby.unity` 作为一个客户端。
-4. 第一位玩家创建房间，第二位点击列表中的房间或输入房号。双方点「准备」后倒计时 3 秒。另两位玩家可以同时开第二间房。
+4. 第一位玩家点击「创建 1v1 对战」，第二位点击列表中的房间或输入房号。双方点「准备」后倒计时 3 秒。另两位玩家可以同时开第二间房。
 
 对战地图中央的集装箱会挡住地面直射。两侧出生高台可以对射，也可以跳上箱顶争夺射界。每局 3 分钟，先到 5 分获胜。时间到按击杀数判定，同分为平局。玩家有 100 生命，阵亡 3 秒后复活，出生保护持续 1 秒，主动开火即解除。步枪无限备弹，火箭每次出生配两发。战斗中退房或离线按弃权处理。Esc 离开对局，空房自动释放。
 
@@ -25,7 +34,36 @@
 4. `ArenaPlay` 连接预测状态与显示。本机开火获准后立即播放枪口反馈，服务器确认后显示命中标记、血量和比分。`ArenaFighterView` 处理动作与握枪，`ArenaEffects` 按预测视图中的火箭位置绘制弹体。
 5. `ArenaServer` 用 PurrNet 管理房号、场景、席位、准备和回收。`ShooterGame` 处理对战弃权与合作退房。战斗运行在 PurrDiction 的 30 Hz 模拟中，状态发送频率配置为 15 Hz。离线靶场在本地使用 `LocalTransport` 启动 host，共用同一套战斗组件。
 
-要复测多房间，先构建同一版本的 Windows 客户端和服务端，再选 **Arena → Build acceptance client**，从项目根目录运行 `Assets/Arena/Tests/RunMatchCheck.ps1`。它在本机启动一个独立战斗服和四个后台客户端，使用 UDP 5126，检查延迟下的本地起跳、对手视角和人为位置误差的自动校正，再验证计分、弃权及房间回收。测试记录在 `obj/ArenaQA`。
+6. 合作关的敌兵巡逻、视线与开火在 `EnemyWave.cs`，出口判定在同目录的 `MatchOutcome.cs`。在 `CoopMap.unity` 里调整三个巡逻点、掩体和出口，在 `MatchRules.asset` 里调整敌兵生命、伤害和射速。`ArenaRoomView` 从确认状态驱动敌兵和出口表现。
+
+## 回归和容量复测
+
+从项目根目录打开 PowerShell。先构建开发版与正式版，再选 **Arena → Build acceptance client**。以下命令分别运行。使用菜单默认生成的正式版时，省略命令中的 `-ServerBuild` 或 `-ReleaseBuild` 参数。输出写入 `obj/ArenaQA` 下带时间的目录。
+
+```powershell
+# 双房 1v1，其中一房连续重开 20 次
+./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario Restart
+
+# 重开加载超时回退、切换中断线、最后一个席位离开后回收所有场景
+./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario Recovery
+
+# 两间合作房、双方阵亡后复活、开门、结算、重开和中途离开
+./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario Coop
+
+# 最后一名敌兵同时受到两名玩家的致命爆炸，检查同一 tick 的两次命中只计一次击杀
+./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario CoopTie
+
+# 正式服拒绝开发重开请求
+./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario Release -ReleaseBuild Builds/Arena-Coop
+
+# 1v1 预测、回滚校正、比分、弃权和房间回收；使用本次交付的正式版
+./Assets/Arena/Tests/RunMatchCheck.ps1 -ServerBuild Builds/Arena-Coop
+
+# 连续运行 1、2、4、8 房；单档示例可在命令末尾加 -Rooms 4
+./Assets/Arena/Tests/RunWaveCheck.ps1 -Scenario Capacity
+```
+
+交火与重开回归在测试客户端注入约 100 ms 延迟和 2% 丢包。容量脚本使用本机 UDP，所有房间进入交火后预热 30 秒，每档采样 120 秒。逐连接吞吐写入 `traffic.csv`，整进程 tick 写入 `server.csv`，Windows 工作集写入 `memory.csv`。硬件、负载和本次各档实测值见[容量报告](Assets/Arena/Tests/CapacityReport.html)。
 
 ## 原双人移动示例
 

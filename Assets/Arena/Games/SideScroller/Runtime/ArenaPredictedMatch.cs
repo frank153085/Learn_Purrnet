@@ -83,8 +83,11 @@ namespace LearnPurrnet.Arena
             simulation.Fire(ref state, ref state.first, 0);
             if (!practice)
                 simulation.Fire(ref state, ref state.second, 1);
-            for (int i = state.rockets.Count - 1; i >= 0; i--)
+            long stamp = RoomTiming.Start();
+            int rockets = state.rockets.Count;
+            for (int i = rockets - 1; i >= 0; i--)
                 simulation.Fly(ref state, i, delta);
+            RoomTiming.End(state.room, state.generation, state.GameId, "Projectiles", stamp, rockets);
 
             if (state.mode == ArenaMode.Coop)
             {

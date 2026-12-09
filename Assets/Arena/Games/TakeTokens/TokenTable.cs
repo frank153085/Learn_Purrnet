@@ -34,20 +34,26 @@ namespace LearnPurrnet.Arena.Tokens
         {
             round = context;
             state = new TokenState { room = round.room, generation = round.generation, remaining = 9, winner = -1 };
-            round.network.Subscribe<TokenRequest>(Receive, true);
+            round.Subscribe<TokenRequest>(Receive);
             round.Closing += Unbind;
         }
         public bool ReturnToWaitingOnLeave(int vacantSlot) => true;
 
         void Unbind()
         {
-            round.network.Unsubscribe<TokenRequest>(Receive, true);
             round = null;
         }
 
         void Receive(PlayerID sender, TokenRequest request, bool server)
         {
             if (round == null || request.room != round.room || request.generation != round.generation) return;
+            long started = RoomTiming.Start();
+            try { HandleTurn(sender, request); }
+            finally { RoomTiming.End(round.room, round.generation, GameId, "TurnRequest", started); }
+        }
+
+        void HandleTurn(PlayerID sender, TokenRequest request)
+        {
             int slot = round.seats.Find(sender);
             if (slot < 0) return;
             if (request.read)

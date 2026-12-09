@@ -125,12 +125,15 @@ namespace LearnPurrnet.Arena
 
         public FighterVitals Get(int slot) => slot == 0 ? first : second;
 
+        public ushort GameId => mode == ArenaMode.Coop ? ShooterGame.Coop : ShooterGame.Duel;
         public MatchState Duplicate()
         {
+            long stamp = RoomTiming.Start();
             var copy = this;
             copy.enemies = enemies.Duplicate();
             copy.rockets = rockets.Duplicate();
             copy.effects = effects.Duplicate();
+            RoomTiming.End(room, generation, GameId, "MatchHistoryCopy", stamp);
             return copy;
         }
 

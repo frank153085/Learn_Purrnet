@@ -18,11 +18,14 @@ namespace LearnPurrnet.Arena
         }
         public void UpdateWave(ref MatchState state, float dt, BattleFrame frame)
         {
+            long stamp = RoomTiming.Start();
+            int alive = 0, rays = 0;
             for (int i = 0; i < state.enemies.Count; i++)
             {
                 var e = state.enemies[i];
                 if (e.health <= 0)
                     continue;
+                alive++;
                 var origin = ArenaMap.Shoulder(e.position, Gun.Rifle);
                 float nearest = float.PositiveInfinity;
                 e.target = -1;
@@ -32,8 +35,9 @@ namespace LearnPurrnet.Arena
                         continue;
                     var to = frame.motion[slot].position + Vector2.up * 1.28f - origin;
                     float length = to.magnitude;
-                    if (length >= nearest ||
-                        PhysicsWorld.Raycast(origin, to.normalized, out _, length, ArenaMap.WorldMask))
+                    if (length >= nearest) continue;
+                    rays++;
+                    if (PhysicsWorld.Raycast(origin, to.normalized, out _, length, ArenaMap.WorldMask))
                         continue;
                     nearest = length;
                     e.target = slot;
@@ -42,7 +46,7 @@ namespace LearnPurrnet.Arena
                 e.cooldown = Mathf.Max(0, e.cooldown - dt);
                 if (e.target < 0)
                 {
-                    float anchor = map.patrols[i].position.x;
+                    float anchor = map.patrols[i % map.patrols.Length].position.x;
                     e.position.x =
                         Mathf.Clamp(e.position.x + e.direction * Rules.enemySpeed * dt, anchor - .55f, anchor + .55f);
                     if (Mathf.Abs(e.position.x - anchor) >= .549f)
@@ -59,6 +63,8 @@ namespace LearnPurrnet.Arena
                 }
                 state.enemies[i] = e;
             }
+            RoomTiming.End(state.room, state.generation, state.GameId, "EnemyAI", stamp, alive);
+            RoomTiming.Sample?.Invoke(state.room, state.generation, state.GameId, "SightRays", 0, rays);
         }
     }
 }

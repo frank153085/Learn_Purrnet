@@ -65,6 +65,12 @@ namespace LearnPurrnet.Arena.Tests
             yield return new WaitUntil(() => Enumerable.Range(0, 5).All(i => Has("active" + i)));
             if (shooter) yield return CheckDuel();
             else yield return CheckTable();
+            if(ArenaBenchRun.Has("-arena-ack"))
+            {
+                Mark("measured"+id);
+                yield return new WaitUntil(()=>Has("done"));
+                FindFirstObjectByType<ArenaInputLatency>()?.Save();
+            }
             Mark("passed" + id);
             yield return new WaitUntil(() => Enumerable.Range(0, 5).All(i => Has("passed" + i)));
             if (tasks) yield return new WaitUntil(() => Has("server-stop-ok"));
@@ -118,10 +124,12 @@ namespace LearnPurrnet.Arena.Tests
             Check(Table.State.remaining == 9 && Table.State.turn == 0, "invalid move accepted");
             Mark("rejected" + id);
             yield return new WaitUntil(() => Enumerable.Range(2, 3).All(i => Has("rejected" + i)));
+            var latency = FindFirstObjectByType<ArenaInputLatency>();
+            long issued = System.Diagnostics.Stopwatch.GetTimestamp();
             if (slot == 0) { Table.Take(2); Table.Take(2); }
             yield return new WaitUntil(() => Table.State.revision == 1);
             Check(Table.State.remaining == 7 && Table.State.turn == 1, "duplicate move");
-            if (slot == 0) Mark("seven");
+            if (slot == 0) { latency?.ConfirmTurn(1, issued); Mark("seven"); }
             yield return new WaitUntil(() => Has("duel-reset0") && Has("duel-reset1") && (!tasks || Has("tasks-ok")));
             Check(lobby.Membership.generation == 1 && Table.State.remaining == 7 && Table.State.turn == 1,
                   "duel restart mutated table");
@@ -130,8 +138,11 @@ namespace LearnPurrnet.Arena.Tests
             while (Table.State.winner < 0)
             {
                 int revision = Table.State.revision;
-                if (slot == Table.State.turn) Table.Take(Math.Min(2, Table.State.remaining));
+                bool acting = slot == Table.State.turn;
+                issued = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (acting) Table.Take(Math.Min(2, Table.State.remaining));
                 yield return new WaitUntil(() => Table.State.revision > revision);
+                if (acting) latency?.ConfirmTurn(revision + 1, issued);
             }
             Check(Table.State.remaining == 0 && Table.State.winner == 1 && Table.State.revision == 5, "wrong winner");
             Mark("won" + id);

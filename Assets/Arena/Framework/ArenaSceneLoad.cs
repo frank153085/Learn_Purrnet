@@ -18,9 +18,18 @@ namespace LearnPurrnet.Arena
         public string LoadState(PlayerID? player) => !player.HasValue ? "" : Game == null ? "loading map" : pending.ContainsKey(player.Value) ? "loading client" : "loaded";
         public bool Ready => Game != null && pending.Count == 0;
 
-        public ArenaSceneLoad(SceneID scene)
+        public readonly int room, generation;
+        public readonly ushort game;
+        readonly double began;
+        public double AgeSeconds => Time.realtimeSinceStartupAsDouble - began;
+
+        public ArenaSceneLoad(SceneID scene, int room, int generation, ushort game, double began)
         {
             this.scene = scene;
+            this.room = room;
+            this.generation = generation;
+            this.game = game;
+            this.began = began;
             serverDeadline = Time.realtimeSinceStartupAsDouble + TimeoutSeconds;
         }
 

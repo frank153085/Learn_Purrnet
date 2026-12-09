@@ -18,8 +18,14 @@ namespace LearnPurrnet.Arena
         void BindDebugger(RoundContext round)
         {
             debugRound = round;
-            round.network.Subscribe<PredictionSample>(Observe, true);
-            round.Closing += () => round.network.Unsubscribe<PredictionSample>(Observe, true);
+            round.Subscribe<PredictionSample>(Observe);
+            if (RoomTiming.Sample != null)
+            {
+                var manager = map.match.predictionManager;
+                ushort game = mode == ArenaMode.Coop ? Coop : Duel;
+                manager.stageMeasured = (stage, ticks) => RoomTiming.Sample?.Invoke(round.room, round.generation, game, stage, ticks, 1);
+                round.Closing += () => manager.stageMeasured = null;
+            }
         }
 
         void Observe(PlayerID sender, PredictionSample sample, bool server)

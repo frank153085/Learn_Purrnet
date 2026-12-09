@@ -12,12 +12,23 @@ namespace LearnPurrnet.Arena
 
         public RoomSceneLoader(NetworkManager net) => this.net = net;
 
-        public ArenaSceneLoad Load(RoomGame game)
+        public ArenaSceneLoad Load(RoomGame game, int room, int generation)
         {
             int index = SceneUtility.GetBuildIndexByScenePath(game.scenePath);
             if (index < 0) return null;
             var settings = new PurrSceneSettings { isPublic = false, mode = LoadSceneMode.Additive, physicsMode = game.physics };
-            return net.sceneModule.LoadSceneAsync(index, settings) == null ? null : new ArenaSceneLoad(net.sceneModule.lastSceneId);
+            double began = UnityEngine.Time.realtimeSinceStartupAsDouble;
+            long stamp = RoomTiming.Start();
+            var operation = net.sceneModule.LoadSceneAsync(index, settings);
+            RoomTiming.End(room, generation, game.id, "LoadSubmit", stamp);
+            if (operation == null) return null;
+            var world = new ArenaSceneLoad(net.sceneModule.lastSceneId, room, generation, game.id, began);
+            if (RoomTiming.SceneEvent != null)
+            {
+                RoomTiming.SceneEvent(room, generation, game.id, "LoadBegin", 0);
+                operation.completed += _ => RoomTiming.SceneEvent?.Invoke(room, generation, game.id, "Loaded", world.AgeSeconds);
+            }
+            return world;
         }
 
         public void Retire(ArenaSceneLoad world)
@@ -32,7 +43,14 @@ namespace LearnPurrnet.Arena
             {
                 var scene = pendingUnloads[i].scene;
                 if (!net.sceneModule.TryGetSceneState(scene, out var state) || !state.scene.isLoaded) continue;
-                net.sceneModule.UnloadSceneAsync(scene);
+                var world = pendingUnloads[i];
+                double began = UnityEngine.Time.realtimeSinceStartupAsDouble;
+                long stamp = RoomTiming.Start();
+                var operation = net.sceneModule.UnloadSceneAsync(state.scene);
+                RoomTiming.End(world.room, world.generation, world.game, "UnloadSubmit", stamp);
+                if (operation != null && RoomTiming.SceneEvent != null)
+                    operation.completed += _ => RoomTiming.SceneEvent?.Invoke(world.room, world.generation, world.game,
+                        "Unloaded", UnityEngine.Time.realtimeSinceStartupAsDouble - began);
                 pendingUnloads.RemoveAt(i);
             }
         }
