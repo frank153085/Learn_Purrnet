@@ -27,7 +27,7 @@ namespace LearnPurrnet.Arena
     }
     public struct FighterInput : IPackedAuto, IPredictedData
     {
-        public int sequence, life;
+        public int sequence, life, room, generation;
         public float move;
         public Vector2 aim;
         public bool jump, fire;
@@ -40,7 +40,7 @@ namespace LearnPurrnet.Arena
         public float verticalSpeed;
         public bool grounded, moving, canMove;
         public Gun gun;
-        public int life;
+        public int life, sequence;
         public void Dispose() { }
     }
     // The HUD combines the confirmed match state with the two confirmed motor poses.
@@ -103,7 +103,8 @@ namespace LearnPurrnet.Arena
     public struct MatchState : IPredictedData<MatchState>, IDuplicate<MatchState>
     {
         public int room, generation, winner, effectSerial;
-        public bool gateOpen;
+        public bool gateOpen, debugPaused, tracing;
+        public int gameTick;
         public ArenaMode mode;
         public DisposableList<EnemyState> enemies;
         public int LivingEnemies

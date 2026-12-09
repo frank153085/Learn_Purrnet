@@ -8,11 +8,11 @@ using PurrNet.Transports;
 namespace LearnPurrnet.Arena
 {
     [RequireComponent(typeof(NetworkManager))]
-    public sealed class ArenaServer : MonoBehaviour
+    public sealed partial class ArenaServer : MonoBehaviour
     {
         sealed class Room
         {
-            public int number, generation = 1;
+            public int number, generation = 1, debugRevision;
             public PlayerID creator;
             public RoomGame game;
             public RoomRoster seats;
@@ -48,6 +48,7 @@ namespace LearnPurrnet.Arena
             directory = new ArenaLobbyDirectory(() => rooms.Values.Where(r => r.Count > 0)
                 .Select(r => new RoomListing { room = r.number, players = r.Count, stage = r.Stage, status = r.Status, game = r.game.id, capacity = r.seats.Capacity })
                 .ToArray());
+            net.Subscribe<RoomDebugRequest>(DebugRequest, true);
             net.Subscribe<RoomRequest>(Request, true);
             net.onPlayerLoadedScene += Loaded;
             net.onPlayerLeft += Disconnected;
@@ -56,6 +57,7 @@ namespace LearnPurrnet.Arena
         }
         void OnDestroy()
         {
+            net.Unsubscribe<RoomDebugRequest>(DebugRequest, true);
             net.Unsubscribe<RoomRequest>(Request, true);
             net.onPlayerLoadedScene -= Loaded;
             net.onPlayerLeft -= Disconnected;
@@ -249,6 +251,9 @@ namespace LearnPurrnet.Arena
         {
             if (!server)
                 return;
+#if UNITY_EDITOR || ARENA_DEV
+            PollFailureCapture();
+#endif
             foreach (var r in rooms.Values)
             {
                 if (r.Count == 0)

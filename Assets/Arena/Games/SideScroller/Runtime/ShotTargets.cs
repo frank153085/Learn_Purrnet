@@ -6,10 +6,19 @@ namespace LearnPurrnet.Arena
     sealed class ShotTargets
     {
         readonly ArenaMap map;
-        public ShotTargets(ArenaMap map) => this.map = map;
+        readonly BattleFrame frame;
+        public ShotTargets(ArenaMap map, BattleFrame frame) { this.map = map; this.frame = frame; }
         PurrNet.Prediction.PredictionManager predictionManager => map.match.predictionManager;
 
         bool HitFighter(int slot, FighterVitals target, Ray ray, float limit, out float distance)
+        {
+            if (frame.replay) { distance = frame.historicHit[slot]; return distance >= 0 && distance <= limit; }
+            bool hit = QueryHistory(slot, target, ray, limit, out distance);
+            frame.historicHit[slot] = hit ? distance : -1;
+            return hit;
+        }
+
+        bool QueryHistory(int slot, FighterVitals target, Ray ray, float limit, out float distance)
         {
             var motor = map.motors[slot];
             var history = predictionManager.lagCompensation;
@@ -26,7 +35,7 @@ namespace LearnPurrnet.Arena
             return HurtBounds(slot).IntersectRay(ray, out distance) && distance <= limit;
         }
 
-        public Bounds HurtBounds(int slot) => ArenaPredictedMotor.HurtBounds(map.motors[slot].currentState.position);
+        public Bounds HurtBounds(int slot) => ArenaPredictedMotor.HurtBounds(frame.motion[slot].position);
 
         public int FirstTarget(MatchState state, int shooter, Ray ray, float limit, float radius, out float distance)
         {

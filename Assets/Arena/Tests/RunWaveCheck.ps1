@@ -1,15 +1,16 @@
 param(
-    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks')][string]$Scenario='Coop',
+    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks','Diagnostics')][string]$Scenario='Coop',
     [ValidateSet(1,2,4,8)][int[]]$Rooms=@(1,2,4,8),
     [switch]$CaptureView,
     [string]$ReleaseBuild='Builds/Arena',
     [int]$Port=15320,
+    [string]$ProbeBuild='obj/ArenaQA/Client',
     [string]$DevelopmentBuild='Builds/ArenaDev'
 )
 $ErrorActionPreference='Stop'
 $project=(Resolve-Path "$PSScriptRoot/../../..").Path
 $serverExe=Join-Path $project "$DevelopmentBuild/Server/ArenaServer.exe"
-$clientExe=Join-Path $project 'obj/ArenaQA/Client/Probe.exe'
+$clientExe=Join-Path $project "$ProbeBuild/Probe.exe"
 if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks')){$serverExe=$clientExe}
 if($Scenario -eq 'Release'){$serverExe=Join-Path $project "$ReleaseBuild/Server/ArenaServer.exe"}
 foreach($exe in @($serverExe,$clientExe)){if(!(Test-Path -LiteralPath $exe)){throw "Missing $exe"}}
@@ -29,6 +30,8 @@ foreach($count in $Rooms){
     $common=@('-arena-port',$Port,'-batchmode','-nographics','-job-worker-count',1)
     try {
         $serverArgs=$common+@('-arena-server','-logFile',('"'+$folder+'/server.log"'))
+        $serverArgs+=@('-arena-trace-dir',$quotedFolder)
+        if($Scenario -notin @('Release','Capacity')){$serverArgs+=@('-arena-archive-failures',$quotedFolder)}
         if($Scenario -eq 'Capacity'){$serverArgs+=@('-arena-metrics',$quotedFolder)}
         if($Scenario -eq 'CoopTie'){$serverArgs+=@('-arena-same-tick',$quotedFolder)}
         if($Scenario -in @('Recovery','InitialLoad')){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
@@ -55,6 +58,7 @@ foreach($count in $Rooms){
                 $clientArgs=@($clientArgs | Where-Object {$_ -notin @('-nographics','-batchmode')})
                 $clientArgs+=@('-arena-capture','-screen-fullscreen',0,'-screen-width',1024,'-screen-height',600)
             }
+            if($Scenario -eq 'Diagnostics'){$clientArgs+='-arena-diagnostics'}
             if($Scenario -eq 'RoundTasks'){$clientArgs+='-arena-tasks'}
             if($Scenario -eq 'CoopTie'){$clientArgs+='-arena-tie-client'}
             if($Scenario -eq 'Release'){$clientArgs+='-arena-release-check'}
@@ -94,8 +98,11 @@ foreach($count in $Rooms){
             if($allPassed){break}
             Start-Sleep -Milliseconds 350
         }
+        if($Scenario -eq 'CoopTie' -and !(Test-Path "$folder/link-restored")){throw 'Co-op client failed to recover from packet blackout'}
         if($Scenario -eq 'CoopTie' -and !(Test-Path "$folder/same-tick")){throw 'Simultaneous impacts were not verified'}
         if(!$allPassed){throw "$Scenario timeout"}
+        $fault=Get-ChildItem -LiteralPath $folder -Filter '*.log' | Select-String -Pattern '^[A-Za-z0-9_.]+Exception:' | Select-Object -First 1
+        if($fault){throw ("Unhandled runtime exception in "+$fault.Path+": "+$fault.Line)}
         if($Scenario -eq 'Capacity'){
             [pscustomobject]@{baseline_bytes=$baselineBytes;mean_rss_bytes=[long](($rss | Measure-Object -Average).Average);samples=$rss.Count} | Export-Csv -NoTypeInformation -LiteralPath "$folder/memory.csv"
             $row=Import-Csv -LiteralPath "$folder/server.csv"
@@ -107,6 +114,14 @@ foreach($count in $Rooms){
             }
             Write-Output "$verdict $count rooms, $($row.hz) Hz, P99 $($row.p99_ms) ms"
         }else{Write-Output "PASS $Scenario"}
+    } catch {
+        [IO.File]::WriteAllText("$folder/failure.txt", $_.ToString())
+        [IO.File]::WriteAllText("$folder/capture-failure","export")
+        if($Scenario -notin @('Release','Capacity') -and $workers.Count -and !$workers[0].HasExited) {
+            $flushBy=(Get-Date).AddSeconds(3)
+            while((Get-Date) -lt $flushBy -and !(Test-Path "$folder/capture-finished")){Start-Sleep -Milliseconds 100}
+        }
+        throw
     } finally {
         if($observer -and !$observer.HasExited){Stop-Process -Id $observer.Id -Force}
         foreach($worker in $workers){if(!$worker.HasExited){Stop-Process -Id $worker.Id -Force}}

@@ -15,6 +15,7 @@ namespace LearnPurrnet.Arena
         public IRoomGame Game { get; private set; }
         public RoundContext Round { get; private set; }
         public void Begin(RoundContext round) { Round = round; Game.Begin(round); }
+        public string LoadState(PlayerID? player) => !player.HasValue ? "" : Game == null ? "loading map" : pending.ContainsKey(player.Value) ? "loading client" : "loaded";
         public bool Ready => Game != null && pending.Count == 0;
 
         public ArenaSceneLoad(SceneID scene)

@@ -42,6 +42,9 @@ namespace LearnPurrnet.Arena
             var gun = cue.kind == Cue.Rifle ? Gun.Rifle : Gun.Launcher;
             if (cue.slot < fighters.Length) fighters[cue.slot].Kick(gun);
             view.effects.Flash(cue.start, cue.end, gun);
+#if ARENA_SMOKE
+            if (cue.slot == slot) view.gameObject.SendMessage("ObserveLocalFlash", cue.sequence, UnityEngine.SendMessageOptions.DontRequireReceiver);
+#endif
         }
 
         void Present(CombatEffect cue)

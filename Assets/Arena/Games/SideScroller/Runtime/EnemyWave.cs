@@ -16,7 +16,7 @@ namespace LearnPurrnet.Arena
                 state.enemies.Add(new EnemyState { position = anchor.position, health = Rules.enemyHealth, target = -1,
                                                    direction = 1, cooldown = Rules.enemyInterval, aim = Vector2.left });
         }
-        public void UpdateWave(ref MatchState state, float dt)
+        public void UpdateWave(ref MatchState state, float dt, BattleFrame frame)
         {
             for (int i = 0; i < state.enemies.Count; i++)
             {
@@ -30,7 +30,7 @@ namespace LearnPurrnet.Arena
                 {
                     if (state.Get(slot).health <= 0)
                         continue;
-                    var to = map.motors[slot].currentState.position + Vector2.up * 1.28f - origin;
+                    var to = frame.motion[slot].position + Vector2.up * 1.28f - origin;
                     float length = to.magnitude;
                     if (length >= nearest ||
                         PhysicsWorld.Raycast(origin, to.normalized, out _, length, ArenaMap.WorldMask))

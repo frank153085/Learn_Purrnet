@@ -5,7 +5,7 @@ namespace LearnPurrnet.Arena
     static class DamageRules
     {
         internal const int FirstEnemy = 2;
-        public static void Apply(ArenaMap map, ref MatchState state, int attacker, int victim, int amount)
+        public static void Apply(ArenaMap map, ref MatchState state, int attacker, int victim, int amount, int sequence = 0)
         {
             if (state.mode == ArenaMode.Coop && !map.match.isServer)
                 return;
@@ -32,7 +32,7 @@ namespace LearnPurrnet.Arena
                 if (killed)
                     fighter.respawn = map.rules.respawnSeconds;
             }
-            var cue = new CombatEffect { kind = Cue.Hit, slot = attacker, id = victim, contact = true };
+            var cue = new CombatEffect { kind = Cue.Hit, slot = attacker, id = victim, sequence = sequence, contact = true };
             CombatEvents.Emit(ref state, cue);
             if (!killed)
                 return;

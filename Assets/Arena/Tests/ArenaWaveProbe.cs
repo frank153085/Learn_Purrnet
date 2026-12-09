@@ -9,7 +9,7 @@ using UnityEngine;
 
 namespace LearnPurrnet.Arena.Tests
 {
-    public sealed class ArenaWaveProbe : MonoBehaviour
+    public sealed partial class ArenaWaveProbe : MonoBehaviour
     {
         int id, pair, room, generation, finishes, observedGeneration;
         bool load, duel, tie, recovery, release, fight, fireRocket;
@@ -35,7 +35,8 @@ namespace LearnPurrnet.Arena.Tests
             p.tie = args.Contains("-arena-tie-client");
             p.recovery = args.Contains("-arena-recovery-client");
             p.release = args.Contains("-arena-release-check");
-            p.duel = p.release || p.recovery || args.Contains("-arena-restart-check");
+            p.diagnostics = args.Contains("-arena-diagnostics");
+            p.duel = p.diagnostics || p.release || p.recovery || args.Contains("-arena-restart-check");
         }
         string PathFor(string marker) => Path.Combine(folder, marker);
         bool Has(string marker) => File.Exists(PathFor(marker));
@@ -91,6 +92,7 @@ namespace LearnPurrnet.Arena.Tests
             lobby.Request(RoomAction.Ready, room);
             yield return new WaitUntil(() => Live);
             Mark("ready" + id);
+            if (tie && id == 1) StartCoroutine(DisruptFinalKill());
             if (Environment.GetCommandLineArgs().Contains("-arena-capture"))
                 CaptureView();
             if (load)
@@ -100,6 +102,8 @@ namespace LearnPurrnet.Arena.Tests
                 Check(finishes > 0, "no completed wave during load");
                 Mark("passed" + id, finishes.ToString());
             }
+            else if (diagnostics)
+                yield return DebugScenario();
             else if (release)
                 yield return ReleaseScenario();
             else if (recovery)
@@ -183,6 +187,9 @@ namespace LearnPurrnet.Arena.Tests
         }
         IEnumerator ReleaseScenario()
         {
+            lobby.net.Subscribe<RoomDebugInfo>(ReceiveDebug, false);
+            yield return Command(DebugAction.Pause);
+            Check(debugInfo.room == 0 && debugInfo.result == "unavailable", "release exposed room debugger");
             Check(!lobby.Membership.canRestart, "release offered development restart");
             yield return new WaitUntil(() => Has("ready0") && Has("ready1"));
             lobby.Request(RoomAction.Restart, room);
@@ -317,12 +324,30 @@ namespace LearnPurrnet.Arena.Tests
                 yield return new WaitUntil(() => lobby.Latest.first.motion.life > 1 &&
                                                  lobby.Latest.second.motion.life > 1);
                 fight = true;
+                if (!tie && id == 0)
+                {
+                    lobby.net.Subscribe<RoomDebugInfo>(ReceiveDebug, false);
+                    yield return new WaitUntil(() => lobby.Play.map.match.Confirmed.first.ammo < lobby.Play.map.rules.rocketsPerLife);
+                    yield return Command(DebugAction.Inspect);
+                    yield return Command(DebugAction.Export);
+                    Check(File.Exists(debugInfo.result), "missing co-op rocket capture");
+                    yield return Command(DebugAction.Replay);
+                    Check(debugInfo.result.StartsWith("replay ok"), debugInfo.result);
+                    yield return Command(DebugAction.Record);
+                }
                 yield return new WaitUntil(() => lobby.Latest.gateOpen);
                 Check(lobby.Latest.remaining == 0, "gate opened early");
                 yield return new WaitUntil(() => lobby.Latest.phase == Phase.Results);
                 Check(lobby.Latest.first.health > 0 && lobby.Latest.second.health > 0, "dead fighter at exit");
                 yield return new WaitUntil(() => defeatedMask == 7);
                 Check(lobby.Latest.first.score + lobby.Latest.second.score == 3, "duplicate kill score");
+                if (!tie && id == 0)
+                {
+                    yield return Command(DebugAction.Export);
+                    Check(File.Exists(debugInfo.result), "missing co-op results capture");
+                    yield return Command(DebugAction.Replay);
+                    Check(debugInfo.result.StartsWith("replay ok"), debugInfo.result);
+                }
                 Mark("won" + id);
                 yield return new WaitUntil(() => Has("won0") && Has("won1"));
                 if (id == 0)
@@ -358,6 +383,12 @@ namespace LearnPurrnet.Arena.Tests
                 var wallGun = wallRifle ? Gun.Launcher : Gun.Rifle;
                 Vector2 wallAim = (new Vector2(0, .49f) - ArenaMap.Shoulder(own.position, wallGun)).normalized;
                 return new FighterInput { gun = wallGun, aim = wallAim, fire = id == 2 && !wallBlast };
+            }
+            if (diagnostics)
+            {
+                var opponent = lobby.Latest.Get(1 - lobby.Membership.slot);
+                return new FighterInput { aim = (opponent.position + Vector2.up * 1.65f - ArenaMap.Shoulder(own.position, Gun.Rifle)).normalized,
+                    fire = pair == 1 ? id == 2 : debugFire, gun = Gun.Rifle };
             }
             if (duel)
                 return new FighterInput { gun = Gun.Launcher, aim = Vector2.up, fire = fireRocket && id % 2 == 0,

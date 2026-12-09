@@ -1,4 +1,4 @@
-param([int]$Port=5126, [string]$ServerBuild='Builds/Arena')
+param([int]$Port=5126, [string]$ServerBuild='Builds/Arena', [string]$ProbeBuild='obj/ArenaQA/Client')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../../..").Path
 $out=Join-Path "$root/obj" ('ArenaQA/Run-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -10,7 +10,7 @@ try {
   $spawned+=$server
   Start-Sleep -Seconds 2
   foreach($i in 0..3){
-    $client=Start-Process -FilePath "$root/obj/ArenaQA/Client/Probe.exe" -ArgumentList @('-arena-test',$i,('"{0}"' -f $out),'-arena-port',$Port,'-batchmode','-nographics','-job-worker-count',1,'-logFile',('"{0}/client{1}.log"' -f $out,$i)) -WindowStyle Hidden -PassThru
+    $client=Start-Process -FilePath "$root/$ProbeBuild/Probe.exe" -ArgumentList @('-arena-test',$i,('"{0}"' -f $out),'-arena-port',$Port,'-batchmode','-nographics','-job-worker-count',1,'-logFile',('"{0}/client{1}.log"' -f $out,$i)) -WindowStyle Hidden -PassThru
     $spawned+=$client
   }
   $until=(Get-Date).AddSeconds(235)

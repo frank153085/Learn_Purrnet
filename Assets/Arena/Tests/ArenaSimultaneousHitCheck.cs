@@ -51,7 +51,7 @@ namespace LearnPurrnet.Arena.Tests
                     return;
             }
             ref var state = ref match.currentState;
-            if (state.phase != Phase.Playing || state.LivingEnemies != 1)
+            if (state.phase != Phase.Playing || state.LivingEnemies != 1 || !File.Exists(Path.Combine(folder, "blackout")))
                 return;
             for (int i = 0; i < state.enemies.Count; i++)
             {

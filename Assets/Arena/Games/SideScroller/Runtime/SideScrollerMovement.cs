@@ -5,7 +5,7 @@ namespace LearnPurrnet.Arena
     static class SideScrollerMovement
     {
         // Called from the motor's prediction tick on every peer.
-        public static void Move(ArenaMap map, ref FighterMotion s, FighterInput input, float dt)
+        public static void Move(ArenaMap map, ref FighterMotion s, FighterInput input, float dt, bool gateOpen)
         {
             const float radius = .32f, height = 1.92f;
             var p = s.position;
@@ -13,7 +13,7 @@ namespace LearnPurrnet.Arena
                 s.verticalSpeed = map.rules.jumpSpeed;
             s.verticalSpeed -= map.rules.gravity * dt;
             float x = Mathf.Clamp(p.x + Mathf.Clamp(input.move, -1, 1) * map.rules.runSpeed * dt, -ArenaMap.Limit, ArenaMap.Limit);
-            if (map.exit && !map.match.currentState.gateOpen)
+            if (map.exit && !gateOpen)
                 x = Mathf.Min(x, map.exit.bounds.min.x - radius);
             foreach (var box in map.cover)
             {

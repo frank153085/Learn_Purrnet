@@ -5,7 +5,7 @@ namespace LearnPurrnet.Arena
 {
     public enum ArenaMode : byte { Duel, Coop }
 
-    public sealed class ShooterGame : IRoomGame
+    public sealed partial class ShooterGame : IRoomGame
     {
         public const ushort Duel = 1, Coop = 2;
         public const string DuelMap = "DuelMap";
@@ -36,6 +36,9 @@ namespace LearnPurrnet.Arena
         public void Begin(RoundContext round)
         {
             for (int i = 0; i < map.motors.Length; i++) map.motors[i].owner = round.seats[i].Value;
+#if UNITY_EDITOR || ARENA_DEV
+            BindDebugger(round);
+#endif
             map.match.Begin(round.room, round.generation, mode);
         }
         public bool ReturnToWaitingOnLeave(int vacantSlot)

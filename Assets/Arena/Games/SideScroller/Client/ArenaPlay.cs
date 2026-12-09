@@ -28,7 +28,7 @@ namespace LearnPurrnet.Arena
             LocalSlot = slot;
             map.motors[slot].readInput = ReadCommand;
             feedback = new ShotFeedback(View, fighters, hud, slot, map.match.Confirmed.effectSerial,
-                                        cue => ConfirmedEffect?.Invoke(cue));
+                                        PresentConfirmed);
             map.motors[slot].LocalShot.AddListener(feedback.Flash);
             var frame = Frame;
             for (int i = 0; i < 2; i++)
@@ -45,6 +45,14 @@ namespace LearnPurrnet.Arena
             hud.Bind(View.vista, slot, map.match.practice);
             if(frame.mode == ArenaMode.Coop) View.BindWave(map);
             initialized = true;
+        }
+
+        void PresentConfirmed(CombatEffect cue)
+        {
+#if UNITY_EDITOR || ARENA_DEV
+            map.motors[LocalSlot].samples.Presented(map.motors[LocalSlot], cue);
+#endif
+            ConfirmedEffect?.Invoke(cue);
         }
 
         void Update()

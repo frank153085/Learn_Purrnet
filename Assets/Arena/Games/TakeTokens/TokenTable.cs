@@ -17,12 +17,13 @@ namespace LearnPurrnet.Arena.Tokens
         public int room, generation, revision, remaining, turn, winner;
     }
 
-    public sealed class TokenTable : MonoBehaviour, IRoomGame
+    public sealed class TokenTable : MonoBehaviour, IRoomGame, IGameInspection
     {
         public const ushort GameId = 101;
         public const string Path = "Assets/Arena/Games/TakeTokens/TokenTable.unity";
         RoundContext round;
         TokenState state;
+        public string Describe() => $"Turn {state.revision + 1}   seat {state.turn}   remaining {state.remaining}";
         public string Status => state.winner >= 0 ? "已结束" : "进行中";
         public static TokenTable Find(Scene scene) =>
             scene.GetRootGameObjects().Select(root => root.GetComponent<TokenTable>()).FirstOrDefault(table => table);

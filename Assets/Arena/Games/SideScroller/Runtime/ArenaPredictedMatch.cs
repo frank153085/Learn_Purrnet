@@ -5,14 +5,15 @@ using UnityEngine;
 namespace LearnPurrnet.Arena
 {
     [RequireComponent(typeof(ArenaMap))]
-    public sealed class ArenaPredictedMatch : PredictedIdentity<MatchState>
+    public sealed partial class ArenaPredictedMatch : PredictedIdentity<MatchState>
     {
         ArenaMap arena;
         ArenaMap Map => arena ? arena : arena = GetComponent<ArenaMap>();
         ArenaRules Rules => Map.rules;
         WeaponSimulation weapons;
         EnemyWave wave;
-        WeaponSimulation Weapons => weapons ??= new WeaponSimulation(Map);
+        readonly BattleFrame live = new BattleFrame();
+        WeaponSimulation Weapons => weapons ??= new WeaponSimulation(Map, live);
         EnemyWave Wave => wave ??= new EnemyWave(Map);
         public bool practice;
 
@@ -24,11 +25,11 @@ namespace LearnPurrnet.Arena
             rockets = DisposableList<RocketState>.Create(4), effects = DisposableList<CombatEffect>.Create(16)
         };
 
-        FighterVitals Spawn(FighterVitals previous) => new FighterVitals
+        FighterVitals Spawn(FighterVitals previous, ulong tick = 0) => new FighterVitals
         {
             life = previous.life + 1, score = previous.score, lastShot = previous.lastShot,
             health = Rules.health, ammo = Rules.rocketsPerLife, protection = practice ? 0 : Rules.protectionSeconds,
-            born = predictionManager ? predictionManager.localTickInContext : 0
+            born = tick
         };
 
         internal void Begin(int room, int generation, ArenaMode mode)
@@ -46,6 +47,24 @@ namespace LearnPurrnet.Arena
         // Both motors have already consumed the inputs for this prediction tick.
         protected override void LateSimulate(ref MatchState state, float delta)
         {
+            if (state.phase == Phase.Waiting || !CanAdvance) return;
+            live.Read(Map);
+#if UNITY_EDITOR || ARENA_DEV
+            stepPending = false;
+            if (state.room != 0) state.gameTick++;
+            var capture = isServer && state.tracing ? Trace : null;
+            capture?.Begin(state, live, delta);
+#endif
+            SimulateBattle(ref state, delta, live, Weapons);
+#if UNITY_EDITOR || ARENA_DEV
+            capture?.End(state, live);
+#endif
+        }
+
+        internal bool CanAdvance => !currentState.debugPaused || (isServer && stepPending);
+        internal bool stepPending;
+        internal void SimulateBattle(ref MatchState state, float delta, BattleFrame frame, WeaponSimulation simulation)
+        {
             if (state.phase == Phase.Countdown)
             {
                 state.clock -= delta;
@@ -59,33 +78,33 @@ namespace LearnPurrnet.Arena
             if (state.phase != Phase.Playing)
                 return;
 
-            Advance(ref state.first, delta);
-            Advance(ref state.second, delta);
-            Weapons.Fire(ref state, ref state.first, 0);
+            Advance(ref state.first, delta, frame.tick);
+            Advance(ref state.second, delta, frame.tick);
+            simulation.Fire(ref state, ref state.first, 0);
             if (!practice)
-                Weapons.Fire(ref state, ref state.second, 1);
+                simulation.Fire(ref state, ref state.second, 1);
             for (int i = state.rockets.Count - 1; i >= 0; i--)
-                Weapons.Fly(ref state, i, delta);
+                simulation.Fly(ref state, i, delta);
 
             if (state.mode == ArenaMode.Coop)
             {
                 if (isServer)
                 {
-                    Wave.UpdateWave(ref state, delta);
-                    MatchOutcome.CheckCoop(Map, ref state);
+                    Wave.UpdateWave(ref state, delta, frame);
+                    MatchOutcome.CheckCoop(Map, ref state, frame);
                 }
             }
             else if (!practice)
                 MatchOutcome.AdvanceDuel(Rules, ref state, delta);
         }
 
-        void Advance(ref FighterVitals fighter, float delta)
+        void Advance(ref FighterVitals fighter, float delta, ulong tick)
         {
             if (fighter.health <= 0)
             {
                 fighter.respawn -= delta;
                 if (fighter.respawn <= 0)
-                    fighter = Spawn(fighter);
+                    fighter = Spawn(fighter, tick);
                 return;
             }
             fighter.cooldown = Mathf.Max(0, fighter.cooldown - delta);
