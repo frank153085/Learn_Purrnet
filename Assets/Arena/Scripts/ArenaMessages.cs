@@ -1,4 +1,5 @@
 using PurrNet.Packing;
+using PurrNet.Prediction;
 using UnityEngine;
 
 namespace LearnPurrnet.Arena
@@ -48,22 +49,34 @@ namespace LearnPurrnet.Arena
         public int room, players;
         public Phase phase;
     }
-    public struct FighterInput : IPackedAuto
+    public struct FighterInput : IPackedAuto, IPredictedData
     {
-        public int room, sequence;
+        public int room, sequence, life;
         public float move;
         public Vector2 aim;
         public bool jump, fire;
         public Gun gun;
-        public double shotTick;
+        public void Dispose() { }
+    }
+    public struct FighterMotion : IPredictedData<FighterMotion>
+    {
+        public Vector2 position, aim;
+        public float verticalSpeed;
+        public bool grounded, moving, canMove;
+        public Gun gun;
+        public int life;
+        public void Dispose() { }
     }
     public struct FighterState : IPackedAuto
     {
-        public Vector2 position, aim;
-        public float verticalSpeed, respawn, protection;
-        public bool grounded, moving;
+        public FighterMotion motion;
+        public float respawn, protection;
         public int health, score, ammo, ack;
-        public Gun gun;
+        public Vector2 position => motion.position;
+        public Vector2 aim => motion.aim;
+        public Gun gun => motion.gun;
+        public bool moving => motion.moving;
+        public bool grounded => motion.grounded;
     }
     public struct RoomFrame : IPackedAuto
     {

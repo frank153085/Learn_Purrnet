@@ -14,7 +14,7 @@ namespace LearnPurrnet.Arena.Tests
     {
         int id, pair, room, explosions, launches, hitEvents;
         float began, shootTime;
-        bool shooting, testingAmmo = true;
+        bool shooting, testingMotion, testingAmmo = true;
         string folder;
         ArenaLobby lobby;
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -95,13 +95,10 @@ namespace LearnPurrnet.Arena.Tests
             yield return new WaitUntil(() => lobby.Play && lobby.Latest.phase == Phase.Playing);
             Mark("started" + id);
             lobby.Play.inputOverride = Drive;
-            var transmit = lobby.Play.send;
-            lobby.Play.send = input =>
-            {
-                transmit(input);
-                if (input.sequence % 3 == 0)
-                    transmit(input);
-            };
+            var motor = lobby.Play.map.motors[lobby.Membership.slot];
+            yield return new WaitUntil(() => motor.isOwner && motor.currentState.canMove &&
+                                            motor.predictionManager.verifiedServerTick > 0);
+            Check(!lobby.Play.map.motors[1 - lobby.Membership.slot].isOwner, "remote seat ownership");
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(j => Exists("started" + j)));
             began = Time.realtimeSinceStartup;
             yield return new WaitUntil(() => explosions >= 2 && lobby.Latest.first.ammo == 0);
@@ -115,6 +112,33 @@ namespace LearnPurrnet.Arena.Tests
                   "wall blast damaged a player");
             Mark("wall" + id);
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(j => Exists("wall" + j)));
+            if (id == 1)
+            {
+                Vector2 start = motor.currentState.position;
+                testingMotion = true;
+                yield return new WaitUntil(() => motor.currentState.position.y > start.y + .1f);
+                Check(lobby.Latest.Get(1).position.y < start.y + .05f, "jump waited for server echo");
+                yield return new WaitUntil(() => lobby.Play.fighters[1].State.position.y > start.y + .1f);
+                Check(lobby.Latest.Get(1).position.y < start.y + .05f, "local view waited for server echo");
+                yield return new WaitUntil(() => Mathf.Abs(lobby.Latest.Get(1).position.x - start.x) > .05f);
+                testingMotion = false;
+                yield return new WaitUntil(() => motor.currentState.grounded && lobby.Latest.Get(1).grounded);
+                yield return new WaitForSecondsRealtime(.35f);
+                var authoritative = lobby.Latest.Get(1).position;
+                // Inject a local-only position error. A verified PurrDiction frame must remove it.
+                motor.currentState.position += Vector2.right * .6f;
+                yield return new WaitUntil(() => Vector2.Distance(motor.currentState.position, authoritative) < .05f);
+                Check(Vector2.Distance(lobby.Latest.Get(1).position, authoritative) < .05f, "client error reached server");
+                Mark("prediction-corrected");
+            }
+            else if (id == 0)
+            {
+                var remote = lobby.Play.fighters[1];
+                float floor = lobby.Play.map.spawns[1].position.y;
+                yield return new WaitUntil(() => remote.State.position.y > floor + .15f);
+                Mark("remote-jump");
+            }
+            yield return new WaitUntil(() => Exists("prediction-corrected") && Exists("remote-jump"));
             if (pair == 0)
             {
                 shooting = true;
@@ -203,6 +227,8 @@ namespace LearnPurrnet.Arena.Tests
         FighterInput Drive()
         {
             int slot = lobby.Membership.slot;
+            if (testingMotion)
+                return new FighterInput { move = -.5f, jump = true, aim = Vector2.left, gun = Gun.Launcher };
             var own = lobby.Latest.Get(slot);
             var target = lobby.Latest.Get(1 - slot);
             bool rifle = shooting && id == 0;

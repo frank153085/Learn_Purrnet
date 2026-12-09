@@ -1,10 +1,10 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 
 namespace LearnPurrnet.Arena
 {
     // Coordinates the local range or network match and presents the predicted and confirmed states.
+    [DefaultExecutionOrder(-1100)]
     public sealed class ArenaPlay : MonoBehaviour
     {
         public ArenaMap map;
@@ -12,16 +12,12 @@ namespace LearnPurrnet.Arena
         public int LocalSlot { get; private set; }
         public RoomFrame Frame { get; private set; }
         public ArenaFighterView[] fighters { get; } = new ArenaFighterView[2];
-        public Action<FighterInput> send;
-        public Func<double> rollbackTick;
         public Action leave;
         public Func<FighterInput> inputOverride;
-        readonly List<FighterInput> pending = new List<FighterInput>();
         readonly FighterState[] displayed = new FighterState[2];
         readonly ArenaPlayerInput playerInput = new ArenaPlayerInput();
         readonly ArenaHud hud = new ArenaHud();
         ArenaBattle localBattle;
-        FighterState predicted;
         bool initialized;
         float accumulator, nextFlash;
         int sequence;
@@ -40,7 +36,8 @@ namespace LearnPurrnet.Arena
         {
             LocalSlot = slot;
             Frame = frame;
-            predicted = frame.Get(slot);
+            if (!practice)
+                map.motors[slot].readInput = ReadCommand;
             for (int i = 0; i < 2; i++)
             {
                 fighters[i] = Instantiate(map.fighterPrefab, map.transform);
@@ -64,11 +61,6 @@ namespace LearnPurrnet.Arena
             Frame = frame;
             if (prior.phase != Phase.Results && frame.phase == Phase.Results)
                 map.effects.Clear();
-            predicted = frame.Get(LocalSlot);
-            pending.RemoveAll(f => f.sequence <= predicted.ack);
-            if (predicted.health > 0 && frame.phase == Phase.Playing)
-                foreach (var input in pending)
-                    map.Move(ref predicted, input, ArenaRules.Step);
             for (int i = 0; i < 2; i++)
                 if (prior.Get(i).health == 0 && frame.Get(i).health > 0)
                     fighters[i].Revive();
@@ -114,50 +106,53 @@ namespace LearnPurrnet.Arena
                 return;
             }
 
+            if (!practice)
+                return;
             accumulator = Mathf.Min(accumulator + Time.deltaTime, .18f);
             while (accumulator >= ArenaRules.Step)
             {
                 accumulator -= ArenaRules.Step;
-                if (Frame.phase != Phase.Playing)
-                {
-                    playerInput.ClearPresses();
-                    continue;
-                }
-                var input = inputOverride != null ? inputOverride() : playerInput.Read(map.vista, predicted);
-                playerInput.ClearPresses();
-                input.sequence = ++sequence;
-                input.room = Frame.room;
-                input.shotTick = rollbackTick?.Invoke() ?? 0;
-                if (input.fire && predicted.health > 0 &&
-                    (practice || input.gun == Gun.Rifle || predicted.ammo > 0) && Time.time >= nextFlash)
-                {
-                    fighters[LocalSlot].Kick(input.gun);
-                    map.effects.Flash(ArenaMap.Muzzle(predicted.position, input.aim, input.gun), input.aim,
-                                      input.gun);
-                    nextFlash =
-                        Time.time + (input.gun == Gun.Rifle ? map.rules.rifleInterval : map.rules.rocketInterval);
-                }
-                if (practice)
-                {
-                    localBattle.Step(input, default, sequence);
-                    Snapshot(localBattle.Frame(0, Phase.Playing, 0, -1));
-                }
-                else
-                {
-                    if (predicted.health > 0)
-                        map.Move(ref predicted, input, ArenaRules.Step);
-                    pending.Add(input);
-                    if (pending.Count > 90)
-                        pending.RemoveAt(0);
-                    send(input);
-                }
+                localBattle.Step(ReadCommand(), default, sequence);
+                Snapshot(localBattle.Frame(0, Phase.Playing, 0, -1));
             }
-            for (int i = 0; i < 2; i++)
+        }
+
+        FighterInput ReadCommand()
+        {
+            var state = Frame.Get(LocalSlot);
+            if (!isActiveAndEnabled || Frame.phase != Phase.Playing || state.health <= 0)
             {
-                var state = i == LocalSlot ? predicted : Frame.Get(i);
-                if (i != LocalSlot && displayed[i].health > 0 && state.health > 0)
-                    state.position =
-                        Vector2.Lerp(displayed[i].position, state.position, 1 - Mathf.Exp(-25 * Time.deltaTime));
+                playerInput.ClearPresses();
+                return default;
+            }
+            if (!practice)
+                state.motion = map.motors[LocalSlot].currentState;
+            var input = inputOverride != null ? inputOverride() : playerInput.Read(map.vista, state);
+            playerInput.ClearPresses();
+            input.sequence = ++sequence;
+            input.room = Frame.room;
+            if (input.fire && (practice || input.gun == Gun.Rifle || state.ammo > 0) && Time.time >= nextFlash)
+            {
+                fighters[LocalSlot].Kick(input.gun);
+                map.effects.Flash(ArenaMap.Muzzle(state.position, input.aim, input.gun), input.aim, input.gun);
+                nextFlash = Time.time + (input.gun == Gun.Rifle ? map.rules.rifleInterval : map.rules.rocketInterval);
+            }
+            return input;
+        }
+
+        void LateUpdate()
+        {
+            if (!initialized)
+                return;
+            for (int i = 0; i < fighters.Length; i++)
+            {
+                var state = Frame.Get(i);
+                if (!practice && state.health > 0)
+                {
+                    var view = map.motors[i].viewState;
+                    if (view.life == state.motion.life)
+                        state.motion = view;
+                }
                 displayed[i] = state;
                 fighters[i].Apply(state);
             }
@@ -171,6 +166,8 @@ namespace LearnPurrnet.Arena
 
         void OnDestroy()
         {
+            if (!practice && initialized && map && map.motors[LocalSlot])
+                map.motors[LocalSlot].readInput = null;
             localBattle?.Dispose();
             hud.Dispose();
         }

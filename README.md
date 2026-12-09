@@ -19,12 +19,13 @@
 
 ## 从哪里读横版对战代码
 
-- `ArenaMap`、`ArenaRules` 和 `MatchRules.asset` 定义共享移动、枪口位置和可调数值。`ArenaBattle` 在所属房间的物理场景内推进移动、火箭飞行、遮挡、伤害和复活，步枪使用该房间的 PurrNet 碰撞回溯模块。
+- `ArenaMap`、`ArenaRules` 和 `MatchRules.asset` 定义共享移动、枪口位置和可调数值。`ArenaBattle` 在房间物理场景内以权威位置更新受击盒，处理火箭飞行、遮挡、伤害和复活。步枪使用该房间的 PurrNet 碰撞回溯模块。
 - `ArenaServer` 负责房号、私有叠加场景、每房两席、准备和结算。战斗以 30 Hz 运行，移动快照以 15 Hz 分房发送。每 5 秒在服务端日志记录房间数、活动火箭数和战斗 tick 耗时。
-- `ArenaLobby` 处理大厅和房间消息。`ArenaPlayerInput` 采集键鼠输入，把短按保留到下一个战斗 tick。`ArenaPlay` 给输入编号，推进靶场或发送联网指令，并处理本地预测、快照校正和远端插值。
+- `ArenaPlayerInput` 采集键鼠输入，把短按保留到下一个战斗 tick。离线靶场由 `ArenaPlay` 直接推进。联网时，每间 `DuelMap` 有一个 PurrDiction `PredictionManager`，两名 `ArenaPredictedMotor` 各对应一个玩家席位。
+- 从 `ArenaPredictedMotor.GetFinalInput` 和 `Simulate` 开始读客户端预测。拥有者立即模拟移动和跳跃，PurrDiction 按服务器状态校正并重放输入。远端角色按已确认的位置插值。`ArenaPlay` 用预测视图绘制士兵，用战斗快照绘制血量和比分。
 - `ArenaHud` 绘制比分、血条和准星，由确认命中事件点亮命中标记。`ArenaFighterView` 在动画后校准枪口并解算双臂，`ArenaEffects` 显示曳光、弹体和爆炸。
 
-要复测多房间，先构建 Windows 客户端和服务端，再选 **Arena → Build acceptance client**，从项目根目录运行 `Assets/Arena/Tests/RunMatchCheck.ps1`。它在本机启动一个独立战斗服和四个后台客户端，使用 UDP 5126，两间房分别测试击杀结算与弃权，并重复开局、退房与回收。测试记录在 `obj/ArenaQA`。
+要复测多房间，先构建同一版本的 Windows 客户端和服务端，再选 **Arena → Build acceptance client**，从项目根目录运行 `Assets/Arena/Tests/RunMatchCheck.ps1`。它在本机启动一个独立战斗服和四个后台客户端，使用 UDP 5126，检查延迟下的本地起跳、对手视角和人为位置误差的自动校正，再验证计分、弃权及房间回收。测试记录在 `obj/ArenaQA`。
 
 ## 原双人移动示例
 

@@ -119,8 +119,6 @@ namespace LearnPurrnet.Arena
             lobbyCamera.gameObject.SetActive(false);
             Play = map.gameObject.AddComponent<ArenaPlay>();
             Play.map = map;
-            Play.send = f => net.SendToServer(f);
-            Play.rollbackTick = () => net.tickModule.rollbackTick;
             Play.leave = () => Request(RoomAction.Leave, Membership.room);
             Play.Bind(Membership.slot, frame);
         }

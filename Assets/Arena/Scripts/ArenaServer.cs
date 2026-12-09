@@ -17,8 +17,6 @@ namespace LearnPurrnet.Arena
         {
             public PlayerID player;
             public bool ready, loaded;
-            public int lastSeen;
-            public readonly Queue<FighterInput> inputs = new Queue<FighterInput>();
         }
         sealed class Room
         {
@@ -44,7 +42,7 @@ namespace LearnPurrnet.Arena
         {
             net = GetComponent<NetworkManager>();
             net.Subscribe<RoomRequest>(Request, true);
-            net.Subscribe<FighterInput>(Command, true);
+
             net.onPlayerLoadedScene += Loaded;
             net.onPlayerLeft += Disconnected;
             net.onTick += Tick;
@@ -52,7 +50,7 @@ namespace LearnPurrnet.Arena
         void OnDestroy()
         {
             net.Unsubscribe<RoomRequest>(Request, true);
-            net.Unsubscribe<FighterInput>(Command, true);
+
             net.onPlayerLoadedScene -= Loaded;
             net.onPlayerLeft -= Disconnected;
             net.onTick -= Tick;
@@ -132,6 +130,7 @@ namespace LearnPurrnet.Arena
             {
                 room.phase = Phase.Results;
                 room.winner = 1 - slot;
+                EnableMovement(room, false);
                 room.clock = 0;
             }
             if (!disconnected)
@@ -153,30 +152,23 @@ namespace LearnPurrnet.Arena
             foreach (var p in net.players)
                 Reply(p);
         }
-        void Command(PlayerID p, FighterInput input, bool server)
+        static FighterInput CombatInput(Room room, int slot)
         {
-            if (!membership.TryGetValue(p, out var room) || room.number != input.room ||
-                room.phase != Phase.Playing)
-                return;
-            var seat = room.seats[Slot(room, p)];
-            if (input.sequence <= seat.lastSeen || input.sequence - seat.lastSeen > 240 ||
-                seat.inputs.Count >= 15 || !Finite(input.move) || !Finite(input.aim.x) || !Finite(input.aim.y) ||
-                input.aim.sqrMagnitude < .5f || input.aim.sqrMagnitude > 1.6f ||
-                double.IsInfinity(input.shotTick) || double.IsNaN(input.shotTick) || (byte)input.gun > 1)
-                return;
-            seat.lastSeen = input.sequence;
-            input.aim.Normalize();
-            seat.inputs.Enqueue(input);
+            var motor = room.map.motors[slot];
+            var input = motor.currentInput;
+            var state = room.battle.Get(slot);
+            if (state.health <= 0 || input.room != room.number || input.sequence <= state.ack ||
+                input.life != state.motion.life)
+                return default;
+            return input;
         }
-        static bool Finite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
-        static FighterInput Next(Room room, int slot)
+
+        static void EnableMovement(Room room, bool enabled)
         {
-            var seat = room.seats[slot];
-            var s = room.battle.Get(slot);
-            return seat != null && seat.inputs.Count > 0
-                       ? seat.inputs.Dequeue()
-                       : new FighterInput { aim = s.aim, gun = s.gun, sequence = s.ack };
+            foreach (var motor in room.map.motors)
+                motor.currentState.canMove = enabled && room.battle.Get(motor.slot).health > 0;
         }
+
         void Tick(bool server)
         {
             if (!server)
@@ -198,12 +190,15 @@ namespace LearnPurrnet.Arena
                     var factory = net.GetModule<ColliderRollbackFactory>(true);
                     if (!factory.TryGetModule(r.scene, out var rollback))
                         continue;
+                    // The scene manager registers both authored identities before their seats are assigned.
+                    if (!r.map.motors[0].predictionManager || !r.map.motors[1].predictionManager)
+                        continue;
                     r.map.effects.enabled = false;
                     foreach (var light in r.map.GetComponentsInChildren<Light>())
                         light.enabled = false;
                     foreach (var visual in r.map.GetComponentsInChildren<Renderer>())
                         visual.enabled = false;
-                    r.battle = new ArenaBattle(r.map, false, rollback);
+                    r.battle = new ArenaBattle(r.map, false, rollback, r.map.motors);
                     r.battle.OnCue += cue =>
                     {
                         cue.room = r.number;
@@ -217,6 +212,8 @@ namespace LearnPurrnet.Arena
                 }
                 if (r.phase == Phase.Waiting && r.Count == 2 && r.seats.All(s => s.ready && s.loaded))
                 {
+                    for (int slot = 0; slot < r.seats.Length; slot++)
+                        r.map.motors[slot].owner = r.seats[slot].player;
                     r.phase = Phase.Countdown;
                     r.clock = 3;
                     RefreshLobby();
@@ -227,18 +224,20 @@ namespace LearnPurrnet.Arena
                     if (r.clock <= 0)
                     {
                         r.phase = Phase.Playing;
+                        EnableMovement(r, true);
                         r.clock = r.map.rules.roundSeconds;
                         RefreshLobby();
                     }
                 }
                 else if (r.phase == Phase.Playing)
                 {
-                    r.battle.Step(Next(r, 0), Next(r, 1), tick);
+                    r.battle.Step(CombatInput(r, 0), CombatInput(r, 1), tick);
                     r.clock -= ArenaRules.Step;
                     int a = r.battle.Get(0).score, b = r.battle.Get(1).score;
                     if (r.map.rules.IsFinished(r.clock, a, b, out int winner))
                     {
                         r.phase = Phase.Results;
+                        EnableMovement(r, false);
                         r.clock = 0;
                         r.winner = winner;
                         RefreshLobby();

@@ -21,6 +21,7 @@ namespace LearnPurrnet.Arena
         readonly PhysicsScene physics;
         readonly RollbackModule history;
         readonly bool practice;
+        readonly ArenaPredictedMotor[] motors;
         readonly FighterState[] states = new FighterState[2];
         readonly BoxCollider[] hurt = new BoxCollider[2];
         readonly float[] cooldown = new float[2];
@@ -31,11 +32,13 @@ namespace LearnPurrnet.Arena
         public int ActiveMissiles => missiles.Count;
         public FighterState Get(int slot) => states[slot];
 
-        public ArenaBattle(ArenaMap map, bool practice, RollbackModule history = null)
+        public ArenaBattle(ArenaMap map, bool practice, RollbackModule history = null,
+                           ArenaPredictedMotor[] motors = null)
         {
             this.map = map;
             this.practice = practice;
             this.history = history;
+            this.motors = motors;
             rules = map.rules;
             physics = map.gameObject.scene.GetPhysicsScene();
             for (int i = 0; i < 2; i++)
@@ -54,14 +57,16 @@ namespace LearnPurrnet.Arena
         {
             ref var s = ref states[slot];
             int score = s.score, ack = s.ack;
-            s = new FighterState { position = map.spawns[slot].position,
-                                   aim = slot == 0 ? Vector2.right : Vector2.left,
-                                   grounded = true,
+            var motion = map.SpawnMotion(slot, s.motion.life + 1);
+            motion.canMove = motors == null || tick > 0;
+            s = new FighterState { motion = motion,
                                    health = rules.health,
                                    score = score,
                                    ammo = rules.rocketsPerLife,
                                    ack = ack,
                                    protection = practice ? 0 : rules.protectionSeconds };
+            if (motors != null)
+                motors[slot].currentState = motion;
             born[slot] = now;
             cooldown[slot] = 0;
             hurt[slot].transform.position = s.position;
@@ -95,7 +100,10 @@ namespace LearnPurrnet.Arena
             s.protection = Mathf.Max(0, s.protection - ArenaRules.Step);
             if (practice && slot == 1)
                 return;
-            map.Move(ref s, input, ArenaRules.Step);
+            if (motors == null)
+                map.Move(ref s.motion, input, ArenaRules.Step);
+            else
+                s.motion = motors[slot].currentState;
             hurt[slot].transform.position = s.position;
         }
         void Fire(int slot, FighterInput input, double now)
@@ -114,7 +122,8 @@ namespace LearnPurrnet.Arena
             {
                 cooldown[slot] = rules.rifleInterval;
                 int mask = ArenaMap.WorldMask | (1 << (ArenaMap.FighterLayer + 1 - slot));
-                double rewind = Math.Max(born[1 - slot], Math.Max(now - 4.5, Math.Min(now, input.shotTick)));
+                double viewed = motors == null ? now : motors[slot].OpponentHistoryTick(now);
+                double rewind = Math.Max(born[1 - slot], Math.Max(now - .15 / ArenaRules.Step, Math.Min(now, viewed)));
                 bool contact =
                     blocked || (history != null ? history.Raycast(rewind, new Ray(tip, s.aim), out hit, 26, mask)
                                                 : physics.Raycast(tip, s.aim, out hit, 26, mask));
@@ -179,7 +188,10 @@ namespace LearnPurrnet.Arena
             Emit(Cue.Hit, attacker, victim, s.position, s.position, true);
             if (s.health != 0)
                 return;
-            s.moving = false;
+            s.motion.moving = false;
+            s.motion.canMove = false;
+            if (motors != null)
+                motors[victim].currentState = s.motion;
             s.respawn = rules.respawnSeconds;
             states[attacker].score++;
             hurt[victim].enabled = false;
