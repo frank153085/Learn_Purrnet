@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace LearnPurrnet.Arena
 {
-    // Client presentation and local input. Only ArenaBattle can change health or award a point.
+    // Coordinates the local range or network match and presents the predicted and confirmed states.
     public sealed class ArenaPlay : MonoBehaviour
     {
         public ArenaMap map;
@@ -18,11 +18,12 @@ namespace LearnPurrnet.Arena
         public Func<FighterInput> inputOverride;
         readonly List<FighterInput> pending = new List<FighterInput>();
         readonly FighterState[] displayed = new FighterState[2];
+        readonly ArenaPlayerInput playerInput = new ArenaPlayerInput();
+        readonly ArenaHud hud = new ArenaHud();
         ArenaBattle localBattle;
         FighterState predicted;
-        Gun selected;
-        bool initialized, jump, clicked;
-        float accumulator, nextFlash, markerUntil;
+        bool initialized;
+        float accumulator, nextFlash;
         int sequence;
         public int ConfirmedHits { get; private set; }
 
@@ -51,6 +52,7 @@ namespace LearnPurrnet.Arena
                     fighters[i].animator.transform.localRotation = Quaternion.Euler(0, -70, 0);
             }
             map.vista.gameObject.SetActive(true);
+            hud.Bind(map.vista, slot, practice);
             initialized = true;
         }
 
@@ -83,7 +85,7 @@ namespace LearnPurrnet.Arena
                 fighters[cue.id].React(cue.kind == Cue.Kill);
                 if (cue.kind == Cue.Hit && cue.slot == LocalSlot)
                 {
-                    markerUntil = Time.unscaledTime + .19f;
+                    hud.MarkHit();
                     ConfirmedHits++;
                 }
                 return;
@@ -102,14 +104,8 @@ namespace LearnPurrnet.Arena
             if (!initialized)
                 return;
             map.vista.orthographicSize = Mathf.Max(3.5f, 9.2f / map.vista.aspect);
-            bool hasInput = Application.isFocused;
-            if (hasInput && Input.GetKeyDown(KeyCode.Alpha1))
-                selected = Gun.Rifle;
-            if (hasInput && Input.GetKeyDown(KeyCode.Alpha2))
-                selected = Gun.Launcher;
-            jump |= hasInput && Input.GetKeyDown(KeyCode.Space);
-            clicked |= hasInput && Input.GetMouseButtonDown(0);
-            if (Input.GetKeyDown(KeyCode.Escape))
+            playerInput.CaptureFrame();
+            if (playerInput.LeavePressed)
             {
                 if (practice)
                     UnityEngine.SceneManagement.SceneManager.LoadScene("ArenaLobby");
@@ -124,16 +120,14 @@ namespace LearnPurrnet.Arena
                 accumulator -= ArenaRules.Step;
                 if (Frame.phase != Phase.Playing)
                 {
-                    jump = false;
-                    clicked = false;
+                    playerInput.ClearPresses();
                     continue;
                 }
-                var input = inputOverride != null ? inputOverride() : ReadInput(hasInput);
+                var input = inputOverride != null ? inputOverride() : playerInput.Read(map.vista, predicted);
+                playerInput.ClearPresses();
                 input.sequence = ++sequence;
                 input.room = Frame.room;
                 input.shotTick = rollbackTick?.Invoke() ?? 0;
-                jump = false;
-                clicked = false;
                 if (input.fire && predicted.health > 0 &&
                     (practice || input.gun == Gun.Rifle || predicted.ammo > 0) && Time.time >= nextFlash)
                 {
@@ -169,91 +163,16 @@ namespace LearnPurrnet.Arena
             }
         }
 
-        FighterInput ReadInput(bool focused)
-        {
-            Vector2 cursor = map.vista.ScreenToWorldPoint(Input.mousePosition);
-            Vector2 direction = cursor - ArenaMap.Shoulder(predicted.position, selected);
-            return new FighterInput { move = focused ? Input.GetAxisRaw("Horizontal") : 0,
-                                      aim = direction.sqrMagnitude > .001f ? direction.normalized : predicted.aim,
-                                      gun = selected, jump = jump,
-                                      fire = focused && (clicked || Input.GetMouseButton(0)) };
-        }
-
-        GUIStyle title, small;
-        Font font;
         void OnGUI()
         {
-            if (!initialized)
-                return;
-            if (title == null)
-            {
-                font = Font.CreateDynamicFontFromOSFont(new[] { "Microsoft YaHei", "SimHei", "Arial" }, 16);
-                title = new GUIStyle(GUI.skin.label) { font = font, fontSize = 17, fontStyle = FontStyle.Bold };
-                small = new GUIStyle(title) { fontSize = 13, fontStyle = FontStyle.Normal };
-            }
-            var own = Frame.Get(LocalSlot);
-            var enemy = Frame.Get(1 - LocalSlot);
-            var dark = new Color(.06f, .11f, .14f, .92f);
-            var mint = new Color(.27f, .89f, .79f);
-            RectFill(new Rect(14, 12, practice ? 285 : 338, 57), dark);
-            RectFill(new Rect(14, 12, 4, 57), mint);
-            string weapon = selected == Gun.Rifle ? "自动步枪" : "火箭筒";
-            string ammo = practice || selected == Gun.Rifle ? "∞" : own.ammo.ToString();
-            GUI.Label(
-                new Rect(27, 16, 320, 25),
-                practice
-                    ? "双武器靶场"
-                    : $"房间 {Frame.room}     {own.score}  :  {enemy.score}     {Mathf.CeilToInt(Frame.clock)} 秒",
-                title);
-            GUI.Label(new Rect(27, 42, 300, 22), $"{weapon}  ·  {ammo}      生命 {own.health} / {map.rules.health}",
-                      small);
-            RectFill(new Rect(14, Screen.height - 38, 500, 26), dark);
-            GUI.Label(new Rect(24, Screen.height - 36, 490, 22),
-                      "A/D 移动   空格 跳跃   鼠标 瞄准 / 开火   1/2 切枪   Esc 大厅", small);
-            for (int i = 0; i < 2; i++)
-            {
-                var s = Frame.Get(i);
-                var at = map.vista.WorldToScreenPoint((Vector3)displayed[i].position + Vector3.up * 2.28f);
-                var bar = new Rect(at.x - 31, Screen.height - at.y, 62, 5);
-                RectFill(bar, dark);
-                bar.width *= s.health / (float)map.rules.health;
-                RectFill(bar, i == LocalSlot ? mint : new Color(.98f, .42f, .24f));
-            }
-            if (!practice && (Frame.phase != Phase.Playing || own.health <= 0))
-            {
-                string status = Frame.phase == Phase.Waiting     ? "等待双方准备"
-                                : Frame.phase == Phase.Countdown ? $"准备  {Mathf.CeilToInt(Frame.clock)}"
-                                : Frame.phase == Phase.Results   ? (Frame.winner < 0            ? "平局"
-                                                                    : Frame.winner == LocalSlot ? "胜利"
-                                                                                                : "落败") +
-                                                                       "   ·   Esc 返回大厅"
-                                                                 : $"复活  {Mathf.CeilToInt(own.respawn)}";
-                var label = new Rect(Screen.width / 2f - 125, 20, 250, 32);
-                RectFill(label, dark);
-                GUI.Label(label, status, new GUIStyle(title) { alignment = TextAnchor.MiddleCenter });
-            }
-            var m = Input.mousePosition;
-            float x = m.x, y = Screen.height - m.y;
-            var c = Time.unscaledTime < markerUntil ? new Color(1, .4f, .22f) : Color.white;
-            RectFill(new Rect(x - 10, y, 6, 2), c);
-            RectFill(new Rect(x + 5, y, 6, 2), c);
-            RectFill(new Rect(x, y - 10, 2, 6), c);
-            RectFill(new Rect(x, y + 5, 2, 6), c);
-            if (Time.unscaledTime < markerUntil)
-                GUI.Label(new Rect(x + 12, y - 21, 68, 22), "命中", small);
+            if (initialized)
+                hud.Draw(Frame, displayed, map.rules.health, playerInput.SelectedGun, playerInput.CursorPosition);
         }
-        static void RectFill(Rect rect, Color c)
-        {
-            var old = GUI.color;
-            GUI.color = c;
-            GUI.DrawTexture(rect, Texture2D.whiteTexture);
-            GUI.color = old;
-        }
+
         void OnDestroy()
         {
             localBattle?.Dispose();
-            if (font)
-                Destroy(font);
+            hud.Dispose();
         }
     }
 }
