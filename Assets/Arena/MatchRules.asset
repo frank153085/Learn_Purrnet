@@ -1,0 +1,29 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: c99f2c9332c36bb45a50439ed70924ef, type: 3}
+  m_Name: MatchRules
+  m_EditorClassIdentifier: 
+  health: 100
+  winningScore: 5
+  rocketsPerLife: 2
+  roundSeconds: 180
+  respawnSeconds: 3
+  protectionSeconds: 1
+  runSpeed: 5.3
+  jumpSpeed: 10
+  gravity: 24
+  rifleInterval: 0.15
+  rocketInterval: 0.7
+  rocketSpeed: 8
+  blastRadius: 2.5
+  rifleDamage: 20
+  rocketDamage: 80

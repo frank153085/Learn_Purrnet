@@ -1,0 +1,9 @@
+namespace LearnPurrnet.Arena.Editor
+{
+    public static class ArenaSmokeBuild
+    {
+        [UnityEditor.MenuItem("Arena/Build acceptance client")]
+        public static void Build() => ArenaBuild.Build("obj/ArenaQA/Client/Probe.exe", "ARENA_SMOKE",
+                                                       "SIMULATE_NETWORK");
+    }
+}
