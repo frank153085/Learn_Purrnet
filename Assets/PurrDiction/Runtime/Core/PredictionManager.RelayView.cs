@@ -1,0 +1,287 @@
+using System;
+using System.Collections.Generic;
+using PurrNet.Packing;
+
+namespace PurrNet.Prediction
+{
+    public partial class PredictionManager
+    {
+        /// <summary>
+        /// Most ticks the relay clock may trail the newest relayed state. After a stall the clock
+        /// plays the backlog through rather than jumping it, so relayed objects trail their newest
+        /// state by up to the stall's length; this caps that at about 2 s at 30 Hz, and a longer
+        /// stall's excess is dropped at once. View buffers are sized from it
+        /// (<see cref="GetViewBufferCapacity"/>).
+        /// </summary>
+        internal const int RelayViewMaxExcessTicks = 64;
+
+        /// <summary>
+        /// Most pending samples a view buffer keeps. A relayed view is presented at most
+        /// <see cref="RelayViewMaxExcessTicks"/> behind its newest sample, so it needs that many, plus
+        /// the sample <c>Add</c> queues before the next <c>Sample</c>, plus one tick of slack.
+        /// </summary>
+        internal static int GetViewBufferCapacity(int tickRate)
+            => Math.Max(GetPredictedViewBufferSize(tickRate), RelayViewMaxExcessTicks + 2);
+
+        private RelayViewClock _relayViewClock;
+        private double _relayViewOffset;
+
+        // Made on first use; the inspector's settings are applied each time, so they can be tuned in play mode.
+        private RelayViewClock relayViewClock
+        {
+            get
+            {
+                _relayViewClock ??= new RelayViewClock(Math.Max(1, tickRate));
+                _relayViewClock.coverage = _relayViewCoverage;
+                _relayViewClock.maxCatchUp = _relayViewMaxCatchUp;
+                return _relayViewClock;
+            }
+        }
+
+        // A relayed identity on a client does not simulate: its state is the newest verified one.
+        // Stamping that state with the local tick it was latched on ties the view to when frames
+        // happened to arrive, so a burst of two frames then a gap moves it two ticks, then none.
+        // Relayed samples are instead stamped with the server tick they show and presented at
+        // relayViewTick, on a clock of their own (RelayViewClock) that runs in real time a cushion
+        // behind the newest verified state, so they move one tick per tick.
+
+        /// <summary>
+        /// Ticks the relayed timeline is presented behind <see cref="viewTick"/>: the relay clock
+        /// keeps a cushion behind the newest verified state that most recent frames landed within,
+        /// so they arrive before the view reaches them. Diagnostic only.
+        /// </summary>
+        public double relayViewOffset => _relayViewOffset;
+
+        /// <summary>
+        /// Server tick relayed identities present on this client, including the fraction.
+        /// </summary>
+        internal double relayViewTick => viewTick - _relayViewOffset;
+
+        // Runs once per render frame, after the view clock advanced and before identities sample.
+        private void AdvanceRelayViewOffset(float deltaTime)
+        {
+            if (cachedIsServer || _verifiedServerTick == 0)
+                return;
+
+            var clock = relayViewClock;
+            clock.Advance(deltaTime * (double)Math.Max(1, tickRate), RelayedStateTick(_verifiedServerTick), viewTick,
+                maxRelayLagCompensationTicks);
+            _relayViewOffset = viewTick - clock.presentedTick;
+        }
+
+        // A verified frame for serverTick was applied on this client: the relay clock measures how
+        // late frames land from it.
+        private void RecordRelayedFrameArrival(ulong serverTick)
+        {
+            if (cachedIsServer)
+                return;
+
+            relayViewClock.RecordArrival(RelayedStateTick(serverTick));
+        }
+
+        // Applying the verified frame for server tick S simulates S, so a relayed identity then
+        // holds the state entering S + 1: the tick a predicted latch of that state would carry.
+        private static ulong RelayedStateTick(ulong verifiedTick) => verifiedTick + 1;
+
+        /// <summary>
+        /// Stamp for a relayed identity's view sample: the tick of the verified state it shows,
+        /// on the same convention as predicted samples. Returns false when no verified state has
+        /// arrived since
+        /// <paramref name="lastVerifiedTick"/>: the identity has nothing new to show, and another
+        /// sample of the same state would only hold the view in place.
+        /// </summary>
+        internal bool TryStampRelayedView(ref ulong lastVerifiedTick, out ulong stamp)
+        {
+            ulong verified = _verifiedServerTick;
+            if (cachedIsServer || verified == 0 || verified == lastVerifiedTick)
+            {
+                stamp = 0;
+                return false;
+            }
+
+            lastVerifiedTick = verified;
+            stamp = RelayedStateTick(verified);
+            return true;
+        }
+
+        private void ResetRelayViewTimeline()
+        {
+            _relayViewClock?.Reset();
+            _relayViewOffset = 0;
+        }
+
+        // Lag compensation for relayed objects. A client sees predicted objects at viewTick and
+        // relayed ones relayViewOffset ticks earlier, on the server's timeline. A query made for
+        // that player rewinds colliders relayed to it further, by that offset: on the server with
+        // the offset uploaded with the input, on the client with its own. The client keeps a
+        // separate history of its relayed colliders, filled from applied frames and keyed by
+        // server tick (CaptureRelayedColliders), so both rewind the same server poses.
+
+        internal const int RelayOffsetBits = 12;
+        internal const double RelayOffsetQuantum = 1d / 16d;
+        internal const uint RelayOffsetMaxQuantized = (1u << RelayOffsetBits) - 1;
+
+        private History<ViewOffsetSample> _localRelayOffsets;
+        private readonly Dictionary<PlayerID, History<ViewOffsetSample>> _relayOffsets = new();
+        private PlayerID? _lagCompensationViewer;
+
+        internal static uint QuantizeRelayOffset(double offsetTicks)
+        {
+            if (double.IsNaN(offsetTicks) || offsetTicks <= 0d)
+                return 0;
+
+            double quantized = Math.Round(offsetTicks / RelayOffsetQuantum);
+            return quantized >= RelayOffsetMaxQuantized ? RelayOffsetMaxQuantized : (uint)quantized;
+        }
+
+        internal static double DequantizeRelayOffset(uint quantized) => quantized * RelayOffsetQuantum;
+
+        // The upload repeats the previous tick's offset with one bit; it changes rarely.
+        internal static void WriteRelayOffset(BitPacker packer, uint quantized, ref uint previous, bool first)
+        {
+            bool same = !first && quantized == previous;
+            packer.WriteBits(same ? 1UL : 0UL, 1);
+            if (!same)
+                packer.WriteBits(quantized, RelayOffsetBits);
+            previous = quantized;
+        }
+
+        internal static uint ReadRelayOffset(BitPacker packer, ref uint previous, bool first)
+        {
+            bool same = packer.ReadBits(1) != 0;
+            if (same && first)
+                throw new InvalidOperationException("The first relay offset of an upload cannot repeat a previous one.");
+            if (!same)
+                previous = (uint)packer.ReadBits(RelayOffsetBits);
+            return previous;
+        }
+
+        private void RecordLocalRelayOffset(ulong tick)
+            => RecordLocalRelayOffset(tick, QuantizeRelayOffset(_relayViewOffset));
+
+        internal void RecordLocalRelayOffset(ulong tick, uint quantized)
+        {
+            _localRelayOffsets ??= new History<ViewOffsetSample>(lagCompensationHistoryCapacity);
+            _localRelayOffsets.Write(tick, new ViewOffsetSample { quantized = quantized });
+        }
+
+        private uint GetUploadRelayOffset(ulong tick)
+            => _localRelayOffsets != null && _localRelayOffsets.TryGet(tick, out var sample) ? sample.quantized : 0;
+
+        internal void RecordRelayOffset(PlayerID player, ulong tick, uint quantized)
+        {
+            if (!_relayOffsets.TryGetValue(player, out var history))
+            {
+                history = new History<ViewOffsetSample>(lagCompensationHistoryCapacity);
+                _relayOffsets[player] = history;
+            }
+            history.Write(tick, new ViewOffsetSample { quantized = quantized });
+        }
+
+        /// <summary>
+        /// Ticks by which <paramref name="player"/> presented objects it does not predict
+        /// (<see cref="PredictionPolicy.ServerRelay"/>) behind <see cref="GetLagCompensationTick"/>
+        /// when it produced the input for <paramref name="tick"/>. The server knows it for every
+        /// client; a client knows only its own. Zero for the server's own view, bots and unknown
+        /// players. <see cref="lagCompensation"/> queries apply it on their own.
+        /// </summary>
+        public double GetLagCompensationRelayOffset(PlayerID? player, ulong tick)
+        {
+            if (!player.HasValue || player.Value.isBot)
+                return 0d;
+
+            if (cachedIsServer)
+                return Math.Min(GetRelayOffsetTicks(player.Value, tick), maxRelayLagCompensationTicks);
+
+            return player == localPlayer && _localRelayOffsets != null &&
+                   _localRelayOffsets.ReadOrPrevious(tick, out var sample)
+                ? DequantizeRelayOffset(sample.quantized)
+                : 0d;
+        }
+
+        internal double GetRelayOffsetTicks(PlayerID player, ulong tick)
+        {
+            return _relayOffsets.TryGetValue(player, out var history) && history.ReadOrPrevious(tick, out var sample)
+                ? DequantizeRelayOffset(sample.quantized)
+                : 0d;
+        }
+
+        internal struct LagCompensationViewerScope
+        {
+            internal PlayerID? viewer;
+        }
+
+        // Simulate and LateSimulate run inside the scope of the identity's owner, whose screen a
+        // lag-compensated query inside them describes.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal LagCompensationViewerScope EnterLagCompensationViewer(PlayerID? viewer)
+        {
+            var previous = new LagCompensationViewerScope { viewer = _lagCompensationViewer };
+            _lagCompensationViewer = viewer;
+            return previous;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal void ExitLagCompensationViewer(in LagCompensationViewerScope previous)
+            => _lagCompensationViewer = previous.viewer;
+
+        /// <summary>
+        /// On the server, inside Simulate of an identity owned by a client that presents some
+        /// objects relayed: the prediction tick colliders relayed to that client are rewound to
+        /// for a query at <paramref name="predictionTick"/>.
+        /// </summary>
+        internal bool TryGetRelayedLagCompensationTick(double predictionTick, out double relayTick, out PlayerID viewer)
+        {
+            relayTick = predictionTick;
+            viewer = default;
+            if (!_lagCompensationViewer.HasValue)
+                return false;
+
+            viewer = _lagCompensationViewer.Value;
+            if (viewer.isBot)
+                return false;
+
+            // A client knows only its own offset; other players' shots it predicts stay unsplit.
+            if (!cachedIsServer && viewer != localPlayer)
+                return false;
+
+            double offset = GetLagCompensationRelayOffset(viewer, localTickInContext);
+            if (offset <= 0d)
+                return false;
+
+            relayTick = Math.Max(0d, predictionTick - offset);
+            return relayTick < predictionTick;
+        }
+
+        private PurrNet.Modules.RollbackModule _relayedRollback;
+
+        /// <summary>
+        /// On a client, the collider history of the objects it shows relayed, keyed by server tick
+        /// and filled from applied frames. Null on the server, which rewinds its own history.
+        /// </summary>
+        internal PurrNet.Modules.RollbackModule relayedRollbackModule => _relayedRollback;
+
+        // Applying the frame for server tick S leaves every relayed identity in the state entering
+        // S + 1, which is also its pose in the server's collider history for that tick.
+        private void CaptureRelayedColliders(ulong stateTick)
+        {
+            if (cachedIsServer || !isClient || _tickManager == null)
+                return;
+
+            _relayedRollback ??= new PurrNet.Modules.RollbackModule(_tickManager, gameObject.scene);
+
+            for (var i = 0; i < _systemsCount; i++)
+            {
+                var identity = _systems[i];
+                identity.SyncRelayedColliderCapture(_relayedRollback, identity.PresentsRelayedView(this), stateTick);
+            }
+        }
+
+        private void ResetRelayLagCompensation()
+        {
+            _localRelayOffsets?.Clear();
+            _relayOffsets.Clear();
+            _lagCompensationViewer = null;
+        }
+    }
+}
