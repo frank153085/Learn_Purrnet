@@ -1,4 +1,5 @@
 using UnityEngine;
+using System;
 
 namespace LearnPurrnet.Arena
 {
@@ -46,5 +47,22 @@ namespace LearnPurrnet.Arena
             jumpPressed = false;
             firePressed = false;
         }
+        int sequence;
+        public FighterInput ReadCommand(ArenaMap map, int slot, Camera camera, bool active, Func<FighterInput> overrideInput)
+        {
+            var state = map.match.currentState;
+            var fighter = state.Get(slot);
+            if (!active || state.phase != Phase.Playing || fighter.health <= 0)
+            {
+                ClearPresses();
+                return default;
+            }
+            var input = overrideInput != null ? overrideInput() :
+                Read(camera, fighter.WithMotion(map.motors[slot].currentState));
+            ClearPresses();
+            input.sequence = ++sequence;
+            return input;
+        }
+
     }
 }

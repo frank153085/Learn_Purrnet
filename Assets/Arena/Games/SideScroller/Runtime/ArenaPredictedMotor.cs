@@ -61,7 +61,7 @@ namespace LearnPurrnet.Arena
             {
                 if (input.sequence <= 0 || input.life != state.life)
                     input = new FighterInput { aim = state.aim, gun = state.gun };
-                map.Move(ref state, input, delta);
+                SideScrollerMovement.Move(map, ref state, input, delta);
             }
             else
                 state.moving = false;

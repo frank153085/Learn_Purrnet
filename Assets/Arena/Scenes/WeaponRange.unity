@@ -371,6 +371,7 @@ GameObject:
   - component: {fileID: 1751190154}
   - component: {fileID: 1751190153}
   - component: {fileID: 1751190152}
+  - component: {fileID: 1751190156}
   m_Layer: 0
   m_Name: WeaponRange logic
   m_TagString: Untagged
@@ -392,7 +393,19 @@ MonoBehaviour:
   m_EditorClassIdentifier:
   viewPrefab: {fileID: 3285899719618515982, guid: 51df3ac92b492c9409b77fc11b99b63e, type: 3}
   map: {fileID: 1751190154}
-  rangeHost: {fileID: 1778261025}
+--- !u!114 &1751190156
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1751190151}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: bb5cf416d7934f0ca424b71ac2a55274, type: 3}
+  m_Name:
+  m_EditorClassIdentifier:
+  host: {fileID: 1778261025}
 --- !u!114 &1751190153
 MonoBehaviour:
   m_ObjectHideFlags: 0

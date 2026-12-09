@@ -69,7 +69,7 @@ namespace LearnPurrnet.Arena.Tests
                     for (int slot = 0; slot < 2; slot++)
                         state.rockets.Add(new RocketState { owner = slot, sequence = Sequence + slot, position = start,
                                                             direction = Vector2.down });
-                    victim = ArenaPredictedMatch.FirstEnemy + i;
+                    victim = DamageRules.FirstEnemy + i;
                     serial = state.effectSerial;
                     score = state.first.score + state.second.score;
                     tick = net.tickModule.localTick;
