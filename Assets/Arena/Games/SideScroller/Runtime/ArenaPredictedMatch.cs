@@ -47,7 +47,13 @@ namespace LearnPurrnet.Arena
         // Both motors have already consumed the inputs for this prediction tick.
         protected override void LateSimulate(ref MatchState state, float delta)
         {
-            if (state.phase == Phase.Waiting || !CanAdvance) return;
+            if (state.phase == Phase.Waiting || !CanAdvance || Map.RoundStopped) return;
+            try { AdvanceTick(ref state, delta); }
+            catch (System.Exception error) when (Map.round != null) { Map.round.ReportFailure(error); }
+        }
+
+        void AdvanceTick(ref MatchState state, float delta)
+        {
             live.Read(Map);
 #if UNITY_EDITOR || ARENA_DEV
             stepPending = false;
@@ -80,9 +86,7 @@ namespace LearnPurrnet.Arena
 
             Advance(ref state.first, delta, frame.tick);
             Advance(ref state.second, delta, frame.tick);
-            simulation.Fire(ref state, ref state.first, 0);
-            if (!practice)
-                simulation.Fire(ref state, ref state.second, 1);
+            simulation.FirePlayers(ref state);
             long stamp = RoomTiming.Start();
             int rockets = state.rockets.Count;
             for (int i = rockets - 1; i >= 0; i--)

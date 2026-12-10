@@ -10,6 +10,8 @@ namespace LearnPurrnet.Arena
         public BoxCollider exit;
         public Transform[] spawns;
         public ArenaPredictedMotor[] motors;
+        internal RoundContext round;
+        internal bool RoundStopped => round != null && (!round.Active || round.Failure != null);
         ArenaPredictedMatch cachedMatch;
         public ArenaPredictedMatch match => cachedMatch ? cachedMatch : cachedMatch = GetComponent<ArenaPredictedMatch>();
         public const int WorldLayer = 8, FighterLayer = 9;

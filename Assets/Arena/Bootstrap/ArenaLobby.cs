@@ -23,19 +23,21 @@ namespace LearnPurrnet.Arena
         public MatchView Latest => Play ? Play.Frame : default;
         public bool serverMode { get; private set; }
         string address = "127.0.0.1", number = "", notice = "";
-        bool connected, ready;
+        bool connected, ready, dialing;
         float noticeUntil;
         Vector2 scroll;
         GUIStyle label, heading;
         Font font;
         void Awake()
         {
-            serverMode = ArenaEndpoint.Configure(transport);
+            var server = GetComponent<ArenaServer>();
+            serverMode = ArenaEndpoint.Configure(transport, server.Capacity);
             games = ArenaCatalog.Create(ArenaEndpoint.Development);
-            GetComponent<ArenaServer>().Games = games;
+            server.Games = games;
             ArenaCatalog.RegisterViews(views, net);
             client = new RoomClient(net);
             client.Changed += OnMembership;
+            transport.onDisconnected += OnTransportDisconnected;
         }
         void Start()
         {
@@ -43,8 +45,18 @@ namespace LearnPurrnet.Arena
         }
         public void Connect(string ip)
         {
+            dialing = true;
+            notice = "";
             transport.address = ip.Trim();
             net.StartClient();
+        }
+        void OnTransportDisconnected(Connection connection, DisconnectReason reason, bool asServer)
+        {
+            if (asServer || !dialing) return;
+            dialing = false;
+            notice = reason == DisconnectReason.ServerRequest
+                ? "服务器拒绝连接，连接名额可能已满"
+                : "连接失败，请检查服务器地址或稍后重试";
         }
         public void Request(RoomAction action, int room = 0, ushort game = ShooterGame.Duel)
         {
@@ -67,7 +79,10 @@ namespace LearnPurrnet.Arena
             {
                 connected = net.isClient;
                 if (connected)
+                {
+                    dialing = false;
                     Request(RoomAction.List);
+                }
                 else
                 {
                     ResetView();
@@ -106,6 +121,7 @@ namespace LearnPurrnet.Arena
         }
         void OnDestroy()
         {
+            if (transport) transport.onDisconnected -= OnTransportDisconnected;
             client?.Dispose();
             if (font)
                 Destroy(font);

@@ -13,7 +13,7 @@ namespace LearnPurrnet.Arena.Tests
     public sealed class ArenaLobbyProbe : MonoBehaviour
     {
         // Hold one real client load so that PurrNet cannot acknowledge it until released.
-        sealed class DelayedActivation : SceneManagerAPI
+        internal sealed class DelayedActivation : SceneManagerAPI
         {
             public AsyncOperation operation;
             protected override AsyncOperation LoadSceneAsyncByNameOrIndex(string name, int index,

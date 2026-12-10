@@ -13,7 +13,7 @@ namespace LearnPurrnet.Arena
 #else
         public const bool Development = false;
 #endif
-        public static bool Configure(UDPTransport transport)
+        public static bool Configure(UDPTransport transport, RoomCapacity capacity)
         {
             var args = Environment.GetCommandLineArgs();
             bool serverMode =
@@ -22,6 +22,13 @@ namespace LearnPurrnet.Arena
 #if UNITY_SERVER
             serverMode = true;
 #endif
+            if (serverMode)
+            {
+                capacity.Configure(transport.maxConnections, args);
+                transport.maxConnections = capacity.Connections;
+                Debug.Log($"Arena capacity connections={capacity.Connections} playSeats={capacity.PlaySeats} rooms={capacity.Rooms} loads={capacity.Loads}");
+            }
+            else capacity.Configure(transport.maxConnections, Array.Empty<string>());
             int port = Array.IndexOf(args, "-arena-port");
             if (port >= 0 && port + 1 < args.Length && ushort.TryParse(args[port + 1], out ushort value))
                 transport.serverPort = value;

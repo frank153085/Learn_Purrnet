@@ -35,6 +35,7 @@ namespace LearnPurrnet.Arena
         }
         public void Begin(RoundContext round)
         {
+            map.round = round;
             for (int i = 0; i < map.motors.Length; i++) map.motors[i].owner = round.seats[i].Value;
 #if UNITY_EDITOR || ARENA_DEV
             BindDebugger(round);

@@ -60,6 +60,13 @@ namespace LearnPurrnet.Arena
 
         protected override void Simulate(FighterInput input, ref FighterMotion state, float delta)
         {
+            if (map.RoundStopped) return;
+            try { SimulateMotion(input, ref state, delta); }
+            catch (Exception error) when (map.round != null) { map.round.ReportFailure(error); }
+        }
+
+        void SimulateMotion(FighterInput input, ref FighterMotion state, float delta)
+        {
             var match = map.match.currentState;
             beforeMotion = state;
             if (!map.match.CanAdvance) return;

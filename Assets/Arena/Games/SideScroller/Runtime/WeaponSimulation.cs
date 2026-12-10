@@ -17,21 +17,39 @@ namespace LearnPurrnet.Arena
             targets = new ShotTargets(map, frame);
         }
 
-        public void Fire(ref MatchState state, ref FighterVitals shooter, int slot)
+        public void FirePlayers(ref MatchState state)
         {
-            var motor = map.motors[slot];
+            // Both players commit against the same tick before either shot deals damage.
+            bool first = CommitShot(state, ref state.first, 0);
+            bool second = !map.match.practice && CommitShot(state, ref state.second, 1);
+            if (first) ResolveShot(ref state, 0);
+            if (second) ResolveShot(ref state, 1);
+        }
+
+        bool CommitShot(in MatchState state, ref FighterVitals shooter, int slot)
+        {
             var input = frame.input[slot];
             var motion = frame.motion[slot];
             if (!input.fire || input.room != state.room || input.generation != state.generation || input.life != shooter.life || motion.life != shooter.life || shooter.health <= 0 ||
                 input.sequence <= shooter.lastShot || shooter.cooldown > 0)
-                return;
+                return false;
             bool rifle = motion.gun == Gun.Rifle;
             if (!rifle && !map.match.practice && shooter.ammo <= 0)
-                return;
+                return false;
 
             shooter.lastShot = input.sequence;
             shooter.cooldown = rifle ? Rules.rifleInterval : Rules.rocketInterval;
             shooter.protection = 0;
+            if (!rifle && !map.match.practice) shooter.ammo--;
+            return true;
+        }
+
+        void ResolveShot(ref MatchState state, int slot)
+        {
+            var motor = map.motors[slot];
+            var input = frame.input[slot];
+            var motion = frame.motion[slot];
+            bool rifle = motion.gun == Gun.Rifle;
             var aim = motion.aim;
             var tip = ArenaMap.Muzzle(motion.position, aim, motion.gun);
             var shoulder = ArenaMap.Shoulder(motion.position, motion.gun);
@@ -43,8 +61,6 @@ namespace LearnPurrnet.Arena
 
             if (!rifle)
             {
-                if (!map.match.practice)
-                    shooter.ammo--;
                 CombatEvents.Emit(ref state, shot);
                 var rocket = new RocketState { owner = slot, sequence = input.sequence, position = shot.start, direction = aim };
                 if (blocked)

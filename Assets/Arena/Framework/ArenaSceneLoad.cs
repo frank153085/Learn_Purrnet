@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using PurrNet;
 using PurrNet.Modules;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace LearnPurrnet.Arena
 {
@@ -9,32 +10,48 @@ namespace LearnPurrnet.Arena
     sealed class ArenaSceneLoad
     {
         const double TimeoutSeconds = 30;
-        readonly double serverDeadline;
+        double serverDeadline;
         readonly Dictionary<PlayerID, double> pending = new Dictionary<PlayerID, double>();
-        public readonly SceneID scene;
+        public SceneID scene { get; private set; }
+        public AsyncOperation Operation { get; private set; }
+        public bool Failed { get; set; }
+        public bool Retired { get; set; }
+        public double RetryUnloadAfter { get; set; }
+        public bool Queued => Operation == null && !Failed && !Retired;
+        public readonly int buildIndex;
+        public readonly LocalPhysicsMode physics;
         public IRoomGame Game { get; private set; }
         public RoundContext Round { get; private set; }
         public void Begin(RoundContext round) { Round = round; Game.Begin(round); }
-        public string LoadState(PlayerID? player) => !player.HasValue ? "" : Game == null ? "loading map" : pending.ContainsKey(player.Value) ? "loading client" : "loaded";
+        public string LoadState(PlayerID? player) => !player.HasValue ? "" : Queued ? "queued" : Game == null ? "loading map" : pending.ContainsKey(player.Value) ? "loading client" : "loaded";
         public bool Ready => Game != null && pending.Count == 0;
 
         public readonly int room, generation;
         public readonly ushort game;
-        readonly double began;
+        double began;
         public double AgeSeconds => Time.realtimeSinceStartupAsDouble - began;
 
-        public ArenaSceneLoad(SceneID scene, int room, int generation, ushort game, double began)
+        public ArenaSceneLoad(int buildIndex, int room, int generation, RoomGame definition)
         {
-            this.scene = scene;
+            this.buildIndex = buildIndex;
+            physics = definition.physics;
             this.room = room;
             this.generation = generation;
-            this.game = game;
-            this.began = began;
-            serverDeadline = Time.realtimeSinceStartupAsDouble + TimeoutSeconds;
+            game = definition.id;
+        }
+
+        public void Submitted(SceneID id, AsyncOperation operation, double started)
+        {
+            scene = id;
+            Operation = operation;
+            began = started;
+            serverDeadline = started + TimeoutSeconds;
         }
 
         public bool Expired(double now)
         {
+            if (Failed) return true;
+            if (Operation == null) return false;
             if (Game == null)
                 return now >= serverDeadline;
             foreach (var deadline in pending.Values)
@@ -45,7 +62,7 @@ namespace LearnPurrnet.Arena
 
         public bool TryBind(NetworkManager net, RoomGame definition)
         {
-            if (!net.sceneModule.TryGetSceneState(scene, out var state) || !state.scene.isLoaded)
+            if (Operation == null || !net.sceneModule.TryGetSceneState(scene, out var state) || !state.scene.isLoaded)
                 return false;
             Game = definition.bind(state.scene);
             return Game != null;

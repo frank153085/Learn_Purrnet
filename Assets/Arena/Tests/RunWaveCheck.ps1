@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks','Diagnostics')][string]$Scenario='Coop',
+    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks','Diagnostics','RoomLimits')][string]$Scenario='Coop',
     [ValidateSet(1,2,4,8)][int[]]$Rooms=@(1,2,4,8),
     [switch]$CaptureView,
     [ValidateSet('Capacity','Heavy','Storm','Soak')][string]$LoadProfile='Capacity',
@@ -19,7 +19,7 @@ $ErrorActionPreference='Stop'
 $project=(Resolve-Path "$PSScriptRoot/../../..").Path
 $serverExe=Join-Path $project "$DevelopmentBuild/Server/ArenaServer.exe"
 $clientExe=Join-Path $project "$ProbeBuild/Probe.exe"
-if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks')){$serverExe=$clientExe}
+if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks','RoomLimits')){$serverExe=$clientExe}
 if($Scenario -eq 'Release'){$serverExe=Join-Path $project "$ReleaseBuild/Server/ArenaServer.exe"}
 foreach($exe in @($serverExe,$clientExe)){if(!(Test-Path -LiteralPath $exe)){throw "Missing $exe"}}
 $series=if($Scenario -eq 'Capacity'){"$LoadProfile-e$Enemies-r$Rockets-detail$([int]$Detailed.IsPresent)"}else{$Scenario}
@@ -37,7 +37,7 @@ foreach($count in $Rooms){
     $folder=Join-Path $run "$count-rooms"
     New-Item -Type Directory -Path $folder | Out-Null
     $mixed=$Scenario -in @('Mixed','RoundTasks')
-    $clients=if($mixed){5}else{2*$count}
+    $clients=if($Scenario -eq 'RoomLimits'){6}elseif($mixed){5}else{2*$count}
     $workers=@()
     $observer=$null
     $quotedFolder='"'+$folder+'"'
@@ -54,6 +54,11 @@ foreach($count in $Rooms){
         if($Scenario -eq 'CoopTie'){$serverArgs+=@('-arena-same-tick',$quotedFolder)}
         if($Scenario -in @('Recovery','InitialLoad')){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
         if($Scenario -eq 'RoundTasks'){$serverArgs+=@('-arena-task-server',$quotedFolder)}
+        if($Scenario -eq 'RoomLimits'){
+            $serverArgs+=@('-arena-limits-dir',$quotedFolder,'-arena-max-connections',5,'-arena-lobby-reserve',1,'-arena-max-rooms',3,'-arena-max-loads',1)
+        }
+        # The M4 storm deliberately exercises eight concurrent loads.
+        if($LoadProfile -eq 'Storm'){$serverArgs+=@('-arena-max-loads',8)}
         $workers+=Start-Process -FilePath $serverExe -ArgumentList $serverArgs -WindowStyle Hidden -PassThru
         Start-Sleep -Seconds 2
         $workers[0].Refresh()
@@ -72,6 +77,9 @@ foreach($count in $Rooms){
         foreach($i in 0..($clients-1)){
             $probe=if($mixed){'-arena-mixed'}elseif($Scenario -eq 'InitialLoad'){'-arena-lobby-probe'}else{'-arena-wave'}
             $clientArgs=$common+@($probe,$i,$quotedFolder,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
+            if($Scenario -eq 'RoomLimits'){
+                $clientArgs=$common+@('-arena-limits-dir',$quotedFolder,'-arena-limits-seat',$i,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
+            }
             if($CaptureView -and $i -eq 0 -and $Scenario -in @('Coop','CoopTie')){
                 $clientArgs=@($clientArgs | Where-Object {$_ -notin @('-nographics','-batchmode')})
                 $clientArgs+=@('-arena-capture','-screen-fullscreen',0,'-screen-width',1024,'-screen-height',600)
@@ -127,6 +135,7 @@ foreach($count in $Rooms){
         if($Scenario -eq 'CoopTie' -and !(Test-Path "$folder/link-restored")){throw 'Co-op client failed to recover from packet blackout'}
         if($Scenario -eq 'CoopTie' -and !(Test-Path "$folder/same-tick")){throw 'Simultaneous impacts were not verified'}
         if(!$allPassed){throw "$Scenario timeout"}
+        if($Scenario -eq 'RoomLimits' -and !(Test-Path "$folder/limits-clean")){throw 'Room isolation or admission check incomplete'}
         $fault=Get-ChildItem -LiteralPath $folder -Filter '*.log' | Select-String -Pattern '^[A-Za-z0-9_.]+Exception:' | Select-Object -First 1
         if($fault){throw ("Unhandled runtime exception in "+$fault.Path+": "+$fault.Line)}
         if($soak -and !(Test-Path "$folder/soak-done")){throw 'Missing final empty-room checkpoint'}

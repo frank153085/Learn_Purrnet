@@ -211,7 +211,7 @@ MonoBehaviour:
   _automaticCloudSetups:
     _adaptToEdgegap: 1
   _serverPort: 5000
-  _maxConnections: 16
+  _maxConnections: 20
   _address: 127.0.0.1
   _timeoutInSeconds: 5
   _useNativeSockets: 1

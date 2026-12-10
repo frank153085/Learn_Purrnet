@@ -29,16 +29,17 @@ namespace LearnPurrnet.Arena
             {
                 var round = room.live.Round;
                 if (round == null || !round.Active || room.live.Game is not IGameDebugControl game) continue;
-                if (armed.Add(round))
+                try
                 {
-                    round.Closing += () => armed.Remove(round);
-                    if (!game.Recording) game.Execute(DebugAction.Record);
+                    if (armed.Add(round))
+                    {
+                        round.Closing += () => armed.Remove(round);
+                        if (!game.Recording) game.Execute(DebugAction.Record);
+                    }
+                    if (flush && game.Recording)
+                        Debug.Log("Failure capture " + game.Execute(DebugAction.Export));
                 }
-                if (flush && game.Recording)
-                {
-                    try { Debug.Log("Failure capture " + game.Execute(DebugAction.Export)); }
-                    catch (Exception e) { Debug.LogWarning(e.Message); }
-                }
+                catch (Exception error) { Debug.LogWarning($"Arena capture room={room.number} generation={room.generation}: {error}"); }
             }
             if (flush)
             {
