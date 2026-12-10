@@ -4,6 +4,7 @@ namespace LearnPurrnet.Arena
 {
     public sealed class ArenaMap : MonoBehaviour
     {
+        public ArenaMode authoredMode;
         public ArenaRules rules;
         public BoxCollider[] cover;
         public Transform[] patrols;

@@ -6,6 +6,9 @@ namespace LearnPurrnet.Arena
 {
     public sealed class ArenaEffects : MonoBehaviour
     {
+#if ARENA_SMOKE
+        public System.Action<string> instanceCreated;
+#endif
         public ParticleSystem muzzleFlash, sparks, explosion;
         public LineRenderer tracer;
         public GameObject rocketPrefab;
@@ -24,6 +27,9 @@ namespace LearnPurrnet.Arena
                 prefab, point,
                 Quaternion.LookRotation(direction.sqrMagnitude > .001f ? (Vector3)direction : Vector3.up),
                 transform);
+#if ARENA_SMOKE
+            instanceCreated?.Invoke(prefab == muzzleFlash ? "muzzle" : prefab == explosion ? "explosion" : "sparks");
+#endif
             fx.Play(true);
             Destroy(fx.gameObject, 2f);
         }
@@ -33,6 +39,9 @@ namespace LearnPurrnet.Arena
             {
             case Cue.Rifle:
                 var line = Instantiate(tracer, transform);
+#if ARENA_SMOKE
+                instanceCreated?.Invoke("tracer");
+#endif
                 line.SetPosition(0, cue.start);
                 line.SetPosition(1, cue.end);
                 Destroy(line.gameObject, .055f);
@@ -63,6 +72,9 @@ namespace LearnPurrnet.Arena
                 if (!rockets.TryGetValue(key, out var model))
                 {
                     model = Instantiate(rocketPrefab, rocket.position, Quaternion.LookRotation(rocket.direction), transform);
+#if ARENA_SMOKE
+                    instanceCreated?.Invoke("rocket");
+#endif
                     rockets.Add(key, model);
                 }
                 model.transform.position = rocket.position;

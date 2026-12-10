@@ -362,6 +362,7 @@ namespace LearnPurrnet.Arena.Tests
                     yield return Command(DebugAction.Replay);
                     Check(debugInfo.result.StartsWith("replay ok"), debugInfo.result);
                 }
+                if (ArenaBenchRun.Has("-arena-rebind")) yield return CheckRebind();
                 Mark("won" + id);
                 yield return new WaitUntil(() => Has("won0") && Has("won1"));
                 if (id == 0)

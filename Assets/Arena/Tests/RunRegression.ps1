@@ -24,7 +24,7 @@ try {
     & "$PSScriptRoot/RunMatchCheck.ps1" -Port $Port -ProbeBuild $ProbeBuild -ServerBuild $ReleaseBuild
     if ($LASTEXITCODE) {throw 'Match smoke failed'}
     if ($Tier -ne 'Combat') {
-        foreach ($case in @('Diagnostics','Coop','CoopTie','Restart','InitialLoad','Recovery','Mixed','RoundTasks','RoomLimits')) {
+        foreach ($case in @('Diagnostics','Coop','CoopTie','Restart','InitialLoad','Recovery','Mixed','RoundTasks','RoomLimits','CommandRoutes','ViewRecovery')) {
             & "$PSScriptRoot/RunWaveCheck.ps1" -Scenario $case -ProbeBuild $ProbeBuild -DevelopmentBuild $DevelopmentBuild -Port (++$Port)
         }
     }

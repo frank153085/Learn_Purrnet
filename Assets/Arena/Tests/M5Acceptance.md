@@ -33,3 +33,19 @@ Windows 10、i5-14600K、20 个逻辑处理器、32,509 MiB 内存、Unity 2022.
 
 游戏回归已通过 `RoomLimits-20261210-112319` 的同 tick 互杀与故障隔离、`Diagnostics-20261210-112319` 的确认与回放、`CoopTie-20261210-112339` 的弱网最后一敌同 tick 命中、`Coop-20261210-112405` 的双人复活与通关，以及 `Restart-20261210-112332` 的双房隔离和连续 20 次重开。
 首场未加载、迟到确认及重新入房通过 `InitialLoad-20261210-112318`，暂存场景加载失败后保留原局并再次重开通过 `Recovery-20261210-112529`。
+
+## M5.4 视图恢复、构建预检与图形客户端
+
+在 `ViewRecovery-20261210-112420`，两席完成通关并等到确认缓冲里的 32 条记录全部换成后续射击。销毁并重新绑定显示后，两席在事件序号 103 都恢复了三个敌兵的死亡终态，出口开启，补播事件数为 0，新的枪声、命中标记与特效实例数为 0。另一房持续运行。复测用 `RunWaveCheck.ps1 -Scenario ViewRecovery -CaptureView`。
+
+构建预检经 Unity 的 `BuildPlayerProcessor` 执行。大厅玩法必须有视图、场景资源和随包场景。射击地图校验规则、双席出生点与 motor、掩体碰撞层；合作地图另校验巡逻点与出口触发器。运行 `ArenaInvalidMapCheck.Run` 将合作图复制到临时路径，移除出口，实际调用 BuildPipeline，得到 `Assets/Arena/Scenes/ValidationCopy.unity: invalid or missing ArenaMap.exit` 后回收副本。Windows 开发包及正式包均通过正常地图的预检，正式服清单包含大厅、对战图和合作图。
+
+图形客户端用 `ArenaSmokeBuild.BuildGraphicsProbe` 构建。复测命令为 `./Assets/Arena/Tests/RunGraphicsCheck.ps1 -ProbeBuild Builds/M54/Graphics -EditorProject obj/ArenaM1Work`。真实射击阶段按同一段输入重复切枪并朝掩体开火，`combat.csv` 逐帧记录各类实例数、帧耗时和全帧 GC。随后在同一房间按固定时序单独触发各类真实特效，预热 120 帧、采样 600 帧，再独立抓取 40 帧 Unity Profiler 原始记录。用 Unity 统计各特效标记下的 GC.Alloc 字节，`SummarizeEffects.py` 可汇总两轮结果。切换到大厅前显式保持在飞火箭、尾焰与枪声，切换后检查这些实例和音源都已销毁。
+
+五分钟快速循环跑满 312.02 秒，完成 22 次建房、通关、重开、再次通关与离房。每个空房检查点均为大厅场景 1、房间 0、角色 0、火箭 0、对局命令处理器 0。进程工作集从启动的 140.3 MiB 到最后空房的 173.5 MiB；长时内存趋势留到外测候选包的两小时验收。记录在 `Soak-e3-r4-detail0-20261210-112454/1-rooms/soak.csv`。最终正式包通过 `Release-20261210-112810` 的正式入口回归。
+
+最终两轮图形数据位于 `obj/ArenaQA/Graphics-20261210-113009`。RTX 3060、Direct3D 11、1024×600、目标 120 FPS。每轮实战输入阶段均记录 825 帧、20 次枪火、14 条曳光、6 枚火箭和 6 次爆炸，整帧 P99 分别为 8.846 和 8.792 ms。
+
+分项测量每轮分别实例化枪火 120、曳光 120、火箭 60、爆炸 60。两轮单次特效调用的 CPU P99 分别为枪火 0.479/0.375 ms、曳光 0.173/0.148 ms、火箭 0.538/0.696 ms、爆炸 0.881/0.829 ms。Profiler 标记下每次调用的平均托管分配分别为 520、520、48、520 B，空对照为 0 B。带特效的整帧 P99 落在 8.69–8.83 ms，对照帧为 8.73/8.85 ms。当前负载未出现可重复归因于这些特效的整帧尖峰，保留现有实例生命周期。两次切回大厅后，旧房的特效、在飞弹体、尾焰和音源均已销毁。
+
+最终包位于 `Builds/M54/Development` 和 `Builds/M54/Release`。运行各目录的 `StartServer.cmd` 与 `StartClient.cmd` 可在本机试玩。开发包同时注册射击与筹码玩法。

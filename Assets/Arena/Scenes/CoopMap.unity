@@ -572,6 +572,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: f9ca3d7394b893e40b5bf3566971a2e9, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  authoredMode: 1
   rules: {fileID: 11400000, guid: ba180e1ff3435e84090f2919225afa63, type: 2}
   cover:
   - {fileID: 1966166221}

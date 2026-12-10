@@ -72,7 +72,9 @@ namespace LearnPurrnet.Arena.Editor
                 throw new BuildFailedException("Unexpected lobby dependencies: " + string.Join(", ", dependencies));
             Debug.Log("Arena.Lobby assembly references: " + string.Join(", ", dependencies));
             bool server = Path.GetFileName(path) == "ArenaServer.exe";
-            var scenes = ArenaCatalog.Create(defines.Contains("ARENA_DEV")).Games.Select(g => g.scenePath)
+            bool development = defines.Contains("ARENA_DEV");
+            var games = ArenaCatalog.Create(development);
+            var scenes = games.Games.Select(g => g.scenePath)
                 .Prepend(Scenes + "ArenaLobby.unity").Distinct().ToArray();
             if (!server)
                 scenes = scenes.Append(RangeSession.Path).ToArray();

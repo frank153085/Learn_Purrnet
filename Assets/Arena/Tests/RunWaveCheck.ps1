@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks','Diagnostics','RoomLimits','CommandRoutes')][string]$Scenario='Coop',
+    [ValidateSet('Coop','CoopTie','Restart','Recovery','InitialLoad','Release','Capacity','Mixed','RoundTasks','Diagnostics','RoomLimits','CommandRoutes','ViewRecovery')][string]$Scenario='Coop',
     [ValidateSet(1,2,4,8)][int[]]$Rooms=@(1,2,4,8),
     [switch]$CaptureView,
     [ValidateSet('Capacity','Heavy','Storm','Soak')][string]$LoadProfile='Capacity',
@@ -20,7 +20,7 @@ $ErrorActionPreference='Stop'
 $project=(Resolve-Path "$PSScriptRoot/../../..").Path
 $serverExe=Join-Path $project "$DevelopmentBuild/Server/ArenaServer.exe"
 $clientExe=Join-Path $project "$ProbeBuild/Probe.exe"
-if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks','RoomLimits','CommandRoutes')){$serverExe=$clientExe}
+if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks','RoomLimits','CommandRoutes','ViewRecovery')){$serverExe=$clientExe}
 if($Scenario -eq 'Release'){$serverExe=Join-Path $project "$ReleaseBuild/Server/ArenaServer.exe"}
 foreach($exe in @($serverExe,$clientExe)){if(!(Test-Path -LiteralPath $exe)){throw "Missing $exe"}}
 $series=if($Scenario -eq 'Capacity'){"$LoadProfile-e$Enemies-r$Rockets-detail$([int]$Detailed.IsPresent)"}else{$Scenario}
@@ -57,6 +57,7 @@ foreach($count in $Rooms){
         if($Scenario -eq 'CoopTie'){$serverArgs+=@('-arena-same-tick',$quotedFolder)}
         if($Scenario -in @('Recovery','InitialLoad')){$serverArgs+=@('-arena-recovery-server',$quotedFolder)}
         if($Scenario -eq 'RoundTasks'){$serverArgs+=@('-arena-task-server',$quotedFolder)}
+        if($Scenario -eq 'ViewRecovery'){$serverArgs+=@('-arena-view-recovery',$quotedFolder)}
         if($Scenario -eq 'CommandRoutes'){$serverArgs+=@('-arena-route',$quotedFolder)}
         if($Scenario -eq 'RoomLimits'){
             $serverArgs+=@('-arena-limits-dir',$quotedFolder,'-arena-max-connections',5,'-arena-lobby-reserve',1,'-arena-max-rooms',3,'-arena-max-loads',1)
@@ -87,10 +88,11 @@ foreach($count in $Rooms){
             if($Scenario -eq 'RoomLimits'){
                 $clientArgs=$common+@('-arena-limits-dir',$quotedFolder,'-arena-limits-seat',$i,'-logFile',('"'+$folder+'/client'+$i+'.log"'))
             }
-            if($CaptureView -and $i -eq 0 -and $Scenario -in @('Coop','CoopTie')){
+            if($CaptureView -and $i -eq 0 -and $Scenario -in @('Coop','CoopTie','ViewRecovery')){
                 $clientArgs=@($clientArgs | Where-Object {$_ -notin @('-nographics','-batchmode')})
                 $clientArgs+=@('-arena-capture','-screen-fullscreen',0,'-screen-width',1024,'-screen-height',600)
             }
+            if($Scenario -eq 'ViewRecovery'){$clientArgs+='-arena-rebind'}
             if($Scenario -eq 'Diagnostics'){$clientArgs+='-arena-diagnostics'}
             if($Scenario -eq 'RoundTasks'){$clientArgs+='-arena-tasks'}
             if($Scenario -eq 'CoopTie'){$clientArgs+='-arena-tie-client'}

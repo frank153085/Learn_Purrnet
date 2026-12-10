@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace LearnPurrnet.Arena
@@ -9,40 +10,61 @@ namespace LearnPurrnet.Arena
         public ArenaFighterView fighterPrefab;
         public GameObject enemyPrefab;
         public Transform gate;
-        Animator[] enemies;
-        static readonly int Moving = Animator.StringToHash("Moving");
 
-        public void BindWave(ArenaMap map)
+        sealed class EnemyView
         {
-            gate.gameObject.SetActive(true);
+            public GameObject root;
+            public Animator animator;
+            public bool dead;
+        }
+        readonly List<EnemyView> enemies = new();
+        static readonly int Moving = Animator.StringToHash("Moving");
+        static readonly int Death = Animator.StringToHash("Death");
+        static readonly int Idle = Animator.StringToHash("Idle");
+
+        public void BindWave(ArenaMap map, MatchState confirmed)
+        {
             gate.position = new Vector3(map.exit.bounds.min.x, 0, 0);
-            enemies = new Animator[map.patrols.Length];
-            for (int i = 0; i < enemies.Length; i++)
-            {
-                var actor = Instantiate(enemyPrefab, map.patrols[i].position, Quaternion.identity, transform);
-                enemies[i] = actor.GetComponentInChildren<Animator>();
-            }
+            ShowWave(confirmed);
         }
 
         public void ShowWave(MatchState state)
         {
-            if (enemies == null)
-                return;
             gate.gameObject.SetActive(!state.gateOpen);
-            for (int i = 0; i < enemies.Length && i < state.enemies.Count; i++)
+            if (state.enemies.isDisposed) return;
+            for (int i=enemies.Count-1; i>=state.enemies.Count; i--)
             {
-                var e = state.enemies[i];
-                var actor = enemies[i];
-                actor.transform.position = e.position;
-                actor.transform.rotation = Quaternion.Euler(0, e.aim.x >= 0 ? 90 : -90, 0);
-                actor.SetBool(Moving, e.health > 0 && e.target < 0);
+                Destroy(enemies[i].root);
+                enemies.RemoveAt(i);
+            }
+            for (int i=0; i<state.enemies.Count; i++)
+            {
+                var enemy = state.enemies[i];
+                if (i == enemies.Count)
+                {
+                    var root = Instantiate(enemyPrefab, transform);
+                    enemies.Add(new EnemyView { root = root, animator = root.GetComponentInChildren<Animator>() });
+                }
+                var view = enemies[i];
+                view.root.transform.SetPositionAndRotation(enemy.position, Quaternion.Euler(0, enemy.aim.x >= 0 ? 90 : -90, 0));
+                bool dead = enemy.health <= 0;
+                if (view.dead != dead)
+                {
+                    view.dead = dead;
+                    view.animator.Play(dead ? Death : Idle, 0, dead ? 1f : 0f);
+                    view.animator.Update(0);
+                }
+                view.animator.SetBool(Moving, !dead && enemy.target < 0);
             }
         }
 
         public void React(int index, bool killed)
         {
-            if (enemies != null && index >= 0 && index < enemies.Length)
-                enemies[index].Play(killed ? "Death" : "HitReact", 0, 0);
+            if (index < 0 || index >= enemies.Count) return;
+            var view = enemies[index];
+            if (view.dead) return;
+            view.dead = killed;
+            view.animator.Play(killed ? "Death" : "HitReact", 0, 0);
         }
     }
 }

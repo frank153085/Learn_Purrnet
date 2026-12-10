@@ -43,7 +43,7 @@ namespace LearnPurrnet.Arena
             }
             View.vista.gameObject.SetActive(true);
             hud.Bind(View.vista, slot, map.match.practice);
-            if(frame.mode == ArenaMode.Coop) View.BindWave(map);
+            if(frame.mode == ArenaMode.Coop) View.BindWave(map, map.match.Confirmed);
             initialized = true;
         }
 
