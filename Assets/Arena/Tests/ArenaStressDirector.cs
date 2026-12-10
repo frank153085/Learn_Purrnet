@@ -15,7 +15,7 @@ namespace LearnPurrnet.Arena.Tests
         NetworkManager net;
         string folder, profile;
         int heavyRoom, enemies, rockets, serial, wave;
-        bool switching;
+        bool switching, stopReinforcements;
         ulong primed;
         readonly List<ArenaPredictedMatch> worlds=new();
         readonly Dictionary<int,int> expected=new();
@@ -52,6 +52,9 @@ namespace LearnPurrnet.Arena.Tests
             }
             if(profile=="Heavy")
             {
+                if (!stopReinforcements && net.tickModule.localTick % 15 == 0)
+                    stopReinforcements = File.Exists(Path.Combine(folder,"done"));
+                if (stopReinforcements) return;
                 foreach(var m in worlds)
                 {
                     if(!m.predictionManager || m.currentState.room!=heavyRoom || m.currentState.phase!=Phase.Playing) continue;
@@ -63,6 +66,9 @@ namespace LearnPurrnet.Arena.Tests
             if(switching)
             {
                 int ready=0;
+                if (!stopReinforcements && net.tickModule.localTick % 15 == 0)
+                    stopReinforcements = File.Exists(Path.Combine(folder,"done"));
+                if (stopReinforcements) return;
                 foreach(var m in worlds)
                     if(m.predictionManager && expected.TryGetValue(m.currentState.room,out int g) &&
                         m.currentState.generation==g && m.currentState.phase==Phase.Playing) ready++;

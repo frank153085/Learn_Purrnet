@@ -29,6 +29,7 @@ namespace LearnPurrnet.Arena.Tests
         NetworkManager net;
         bool bound, active, finished;
         ArenaRoomSamples rooms;
+        ArenaSnapshotSamples snapshot;
         ArenaFrameSamples frames;
         readonly List<(ulong tick,long elapsed,long bytes)> raw = new(4096);
         long allocated;
@@ -68,6 +69,7 @@ namespace LearnPurrnet.Arena.Tests
                 if (!File.Exists(Path.Combine(folder, "sample")))
                     return;
                 frames = new ArenaFrameSamples(()=>net.tickModule.localTick,ArenaBenchRun.Profile=="Storm");
+                if (ArenaBenchRun.Has("-arena-detail")) snapshot = new ArenaSnapshotSamples();
                 rooms.active = active = true;
                 started = now;
             }
@@ -77,6 +79,8 @@ namespace LearnPurrnet.Arena.Tests
                 return;
             active = false;
             finished = true;
+            snapshot?.Dispose();
+            snapshot = null;
             frames.Dispose();
             frames.Write(folder);
             frames=null;
@@ -141,6 +145,7 @@ namespace LearnPurrnet.Arena.Tests
         }
         void OnDestroy()
         {
+            snapshot?.Dispose();
             frames?.Dispose();
             rooms?.Dispose();
             if (bound && net)

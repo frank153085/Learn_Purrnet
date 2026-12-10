@@ -24,7 +24,8 @@ namespace LearnPurrnet.Arena
                 var manager = map.match.predictionManager;
                 ushort game = mode == ArenaMode.Coop ? Coop : Duel;
                 manager.stageMeasured = (stage, ticks) => RoomTiming.Sample?.Invoke(round.room, round.generation, game, stage, ticks, 1);
-                round.Closing += () => manager.stageMeasured = null;
+                manager.onSnapshotPrepared = start => RoomTiming.SnapshotPrepared?.Invoke(round.room, round.generation, game, start);
+                round.Closing += () => { manager.stageMeasured = null; manager.onSnapshotPrepared = null; };
             }
         }
 

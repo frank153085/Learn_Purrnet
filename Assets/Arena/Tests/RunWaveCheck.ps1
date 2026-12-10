@@ -4,6 +4,7 @@ param(
     [switch]$CaptureView,
     [ValidateSet('Capacity','Heavy','Storm','Soak')][string]$LoadProfile='Capacity',
     [switch]$Detailed,
+    [switch]$RocketRuns,
     [ValidateRange(1,120)][int]$SampleSeconds=120,
     [ValidateRange(0,30)][int]$WarmupSeconds=30,
     [switch]$MeasureMixed,
@@ -43,6 +44,7 @@ foreach($count in $Rooms){
     $observer=$null
     $quotedFolder='"'+$folder+'"'
     $common=@('-arena-port',$Port,'-batchmode','-nographics','-job-worker-count',1)
+    if($RocketRuns){$common+='-arena-rocket-runs'}
     try {
         $serverArgs=$common+@('-arena-server','-logFile',('"'+$folder+'/server.log"'))
         $serverArgs+=@('-arena-trace-dir',$quotedFolder)
@@ -174,8 +176,12 @@ foreach($count in $Rooms){
         }
         throw
     } finally {
-        if($observer -and !$observer.HasExited){Stop-Process -Id $observer.Id -Force}
-        foreach($worker in $workers){if(!$worker.HasExited){Stop-Process -Id $worker.Id -Force}}
+        foreach($owned in @($observer)+$workers){
+            if(!$owned){continue}
+            try {if(!$owned.HasExited){$owned.Kill()}}
+            catch [System.InvalidOperationException] {if(!$owned.HasExited){throw}}
+            finally {$owned.Dispose()}
+        }
     }
 }
 if($overBudget.Count){throw "Tick budget or frequency failed at room counts: $($overBudget -join ', ')"}

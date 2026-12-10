@@ -25,7 +25,7 @@ def latency(folder, normal_only=False):
     peers = []
     heavy_room = (folder / "room7").read_text().strip() if normal_only else None
     for path in sorted(folder.glob("ack-*.csv")):
-        samples = [float(r["latency_ms"]) for r in read(path) if r["room"] != heavy_room]
+        samples = [float(r["latency_ms"]) for r in read(path) if r["room"] != heavy_room and r.get("basis","input_sequence") in ("input_sequence","turn_revision")]
         if samples:
             peers.append({"client": path.stem, "samples": len(samples), "p99_ms": percentile(samples)})
             values.extend(samples)

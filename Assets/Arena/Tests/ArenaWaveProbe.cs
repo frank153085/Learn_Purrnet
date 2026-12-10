@@ -104,7 +104,13 @@ namespace LearnPurrnet.Arena.Tests
                 if (profile == "Storm") yield return new WaitUntil(() => Has("storm-complete"));
                 fight = true;
                 yield return new WaitUntil(() => Has("done"));
-                if (profile != "Heavy" || pair != 7) Check(finishes > 0, "no completed wave during load");
+                if (profile == "Heavy" && pair == 7)
+                {
+                    yield return new WaitUntil(() => finishes > 0);
+                    Mark("heavy-cleared"+id);
+                    yield return new WaitUntil(() => Has("heavy-cleared14") && Has("heavy-cleared15"));
+                }
+                Check(finishes > 0, "no completed wave");
                 if (profile == "Storm") Check(lobby.Membership.generation >= 4, "missed coordinated restart");
                 FindFirstObjectByType<ArenaInputLatency>()?.Save();
                 Mark("passed" + id, finishes.ToString());
