@@ -8,6 +8,13 @@ using UnityEngine.SceneManagement;
 
 namespace LearnPurrnet.Arena.Tests
 {
+    public struct FaultCommand : PurrNet.Packing.IPackedAuto, IRoomCommand
+    {
+        public int room, generation;
+        public int Room => room;
+        public int Generation => generation;
+    }
+
     public sealed partial class RoomLimitsProbe
     {
         IEnumerator CheckServer()
@@ -38,7 +45,8 @@ namespace LearnPurrnet.Arena.Tests
             bool cleaned = false, progressed = false;
             a.Closing += () => throw new InvalidOperationException("QA cleanup fault");
             a.Closing += () => cleaned = true;
-            a.Schedule(0, () => throw new InvalidOperationException("QA scheduled fault"));
+            a.Listen<FaultCommand>((slot, sender, command) => throw new InvalidOperationException("QA command fault"));
+            Mark("fault-bound");
             b.Schedule(0, () => progressed = true);
             yield return new WaitUntil(() => host.RoomCount == 1 && SceneManager.sceneCount == 2);
             if (a.Active || !b.Active || !cleaned || !progressed || host.FindRound(first) != null)
@@ -52,7 +60,7 @@ namespace LearnPurrnet.Arena.Tests
             Mark("fault-clean");
             yield return new WaitUntil(() => Has("continued1") && Has("continued3") && Has("slot-reused") &&
                 host.RoomCount == 0 && host.LoadingScenes == 0 && host.QueuedScenes == 0 && SceneManager.sceneCount == 1);
-            if (RoundContext.ActiveNetworkSubscriptions != 0) throw new InvalidOperationException("Leaked round subscriptions");
+            if (RoundContext.ActiveCommandHandlers != 0) throw new InvalidOperationException("Leaked round subscriptions");
             RoomTiming.SceneEvent -= OnScene;
             if (submitted.Contains(Room("cancelled-load"))) throw new InvalidOperationException("Cancelled scene was submitted");
             Mark("limits-clean", "rooms=0 scenes=1 loading=0 queued=0 roundSubscriptions=0");

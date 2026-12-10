@@ -18,7 +18,7 @@ namespace LearnPurrnet.Arena
         void BindDebugger(RoundContext round)
         {
             debugRound = round;
-            round.Subscribe<PredictionSample>(Observe);
+            round.Listen<PredictionSample>(Observe);
             if (RoomTiming.Sample != null)
             {
                 var manager = map.match.predictionManager;
@@ -28,11 +28,9 @@ namespace LearnPurrnet.Arena
             }
         }
 
-        void Observe(PlayerID sender, PredictionSample sample, bool server)
+        void Observe(int slot, PlayerID sender, PredictionSample sample)
         {
-            int slot = debugRound.seats.Find(sender);
-            if (!server || !debugRound.Active || sample.room != debugRound.room || sample.generation != debugRound.generation ||
-                slot < 0 || sample.slot != slot) return;
+            if (sample.slot != slot) return;
             if (!sample.presented)
             {
                 if (sample.tick <= peers[slot].tick) return;

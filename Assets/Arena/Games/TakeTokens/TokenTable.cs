@@ -6,10 +6,12 @@ using UnityEngine.SceneManagement;
 
 namespace LearnPurrnet.Arena.Tokens
 {
-    public struct TokenRequest : IPackedAuto
+    public struct TokenRequest : IPackedAuto, IRoomCommand
     {
         public int room, generation, revision, take;
         public bool read;
+        public int Room => room;
+        public int Generation => generation;
     }
 
     public struct TokenState : IPackedAuto
@@ -34,7 +36,7 @@ namespace LearnPurrnet.Arena.Tokens
         {
             round = context;
             state = new TokenState { room = round.room, generation = round.generation, remaining = 9, winner = -1 };
-            round.Subscribe<TokenRequest>(Receive);
+            round.Listen<TokenRequest>(Receive);
             round.Closing += Unbind;
         }
         public bool ReturnToWaitingOnLeave(int vacantSlot) => true;
@@ -44,18 +46,15 @@ namespace LearnPurrnet.Arena.Tokens
             round = null;
         }
 
-        void Receive(PlayerID sender, TokenRequest request, bool server)
+        void Receive(int slot, PlayerID sender, TokenRequest request)
         {
-            if (round == null || request.room != round.room || request.generation != round.generation) return;
             long started = RoomTiming.Start();
-            try { HandleTurn(sender, request); }
+            try { HandleTurn(slot, sender, request); }
             finally { RoomTiming.End(round.room, round.generation, GameId, "TurnRequest", started); }
         }
 
-        void HandleTurn(PlayerID sender, TokenRequest request)
+        void HandleTurn(int slot, PlayerID sender, TokenRequest request)
         {
-            int slot = round.seats.Find(sender);
-            if (slot < 0) return;
             if (request.read)
             {
                 round.network.Send(sender, state);

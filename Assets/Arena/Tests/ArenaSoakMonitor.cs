@@ -33,7 +33,7 @@ namespace LearnPurrnet.Arena.Tests
             baselineScenes = SceneManager.sceneCount;
             baselineActors = Actors();
             baselineRockets = Rockets();
-            baselineSubs = RoundContext.ActiveNetworkSubscriptions;
+            baselineSubs = RoundContext.ActiveCommandHandlers;
             began = cycleStarted = Time.realtimeSinceStartupAsDouble;
             Row("baseline");
         }
@@ -42,7 +42,7 @@ namespace LearnPurrnet.Arena.Tests
             .Where(m=>m.predictionManager && m.currentState.room != 0).Sum(m=>m.currentState.rockets.Count);
         void Row(string state)
         {
-            log.WriteLine(FormattableString.Invariant($"{Time.realtimeSinceStartupAsDouble-began:F2},{cycle},{state},{server.RoomCount},{SceneManager.sceneCount},{Actors()},{Rockets()},{RoundContext.ActiveNetworkSubscriptions},{ArenaProcessMemory.WorkingSet()},{GC.GetTotalMemory(false)}"));
+            log.WriteLine(FormattableString.Invariant($"{Time.realtimeSinceStartupAsDouble-began:F2},{cycle},{state},{server.RoomCount},{SceneManager.sceneCount},{Actors()},{Rockets()},{RoundContext.ActiveCommandHandlers},{ArenaProcessMemory.WorkingSet()},{GC.GetTotalMemory(false)}"));
             log.Flush();
         }
         void Update()
@@ -57,7 +57,7 @@ namespace LearnPurrnet.Arena.Tests
             if(!occupied || server.RoomCount!=0 || !File.Exists(PathFor($"left-{cycle}-0")) ||
                 !File.Exists(PathFor($"left-{cycle}-1")) || SceneManager.sceneCount!=baselineScenes) return;
             Row("empty");
-            if(Actors()!=baselineActors || Rockets()!=baselineRockets || RoundContext.ActiveNetworkSubscriptions!=baselineSubs)
+            if(Actors()!=baselineActors || Rockets()!=baselineRockets || RoundContext.ActiveCommandHandlers!=baselineSubs)
             { Application.Quit(4); return; }
             if(now-began >= seconds){File.WriteAllText(PathFor("soak-done"),(cycle+1).ToString()); enabled=false; }
             File.WriteAllText(PathFor("empty-"+cycle),"ok");

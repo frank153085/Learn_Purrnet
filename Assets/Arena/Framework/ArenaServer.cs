@@ -37,6 +37,7 @@ namespace LearnPurrnet.Arena
         readonly HashSet<int> retired = new();
         RoomSceneLoader scenes;
         ArenaLobbyDirectory directory;
+        RoomCommandRouter commands;
         public int RoomCount => rooms.Count;
         [SerializeField] RoomCapacity capacity = new();
         public RoomCapacity Capacity => capacity;
@@ -50,6 +51,7 @@ namespace LearnPurrnet.Arena
         void Awake()
         {
             net = GetComponent<NetworkManager>();
+            commands = new RoomCommandRouter(net, player => membership.TryGetValue(player, out var room) ? room.live.Round : null);
             scenes = new RoomSceneLoader(net, capacity);
             directory = new ArenaLobbyDirectory(() => rooms.Values.Where(r => r.Count > 0)
                 .Select(r => new RoomListing { room = r.number, players = r.Count, stage = r.Stage, status = r.Status, game = r.game.id, capacity = r.seats.Capacity })
@@ -340,7 +342,7 @@ namespace LearnPurrnet.Arena
             }
             Prepare(r.live, r);
             if (r.live.Ready && r.live.Round == null && r.seats.CanStart(r.game.minimum))
-                r.live.Begin(new RoundContext(net, r.seats, r.number, r.generation));
+                r.live.Begin(new RoundContext(net, commands, r.seats, r.number, r.generation));
             r.live.Round?.Tick(Time.realtimeSinceStartupAsDouble);
             if (r.Stage == RoomStage.Running) r.runningStatus = r.live.Game.Status;
             if (r.announced != r.Stage || r.announcedStatus != r.Status)

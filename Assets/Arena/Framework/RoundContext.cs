@@ -20,27 +20,24 @@ namespace LearnPurrnet.Arena
             if (Active) Failure ??= error;
         }
 
-        internal RoundContext(NetworkManager network, RoomRoster seats, int room, int generation)
+        readonly RoomCommandRouter commands;
+
+        internal RoundContext(NetworkManager network, RoomCommandRouter commands, RoomRoster seats, int room, int generation)
         {
             this.network = network;
+            this.commands = commands;
             this.seats = seats;
             this.room = room;
             this.generation = generation;
         }
 
-        public static int ActiveNetworkSubscriptions { get; private set; }
-        public void Subscribe<T>(PlayerBroadcastDelegate<T> handler) where T : new()
+        public static int ActiveCommandHandlers { get; private set; }
+        public void Listen<T>(Action<int, PlayerID, T> handler) where T : IRoomCommand, new()
         {
             if (!Active) throw new ObjectDisposedException(nameof(RoundContext));
-            void Receive(PlayerID player, T message, bool server)
-            {
-                if (!Active || Failure != null) return;
-                try { handler(player, message, server); }
-                catch (Exception error) { ReportFailure(error); }
-            }
-            network.Subscribe<T>(Receive, true);
-            ActiveNetworkSubscriptions++;
-            Closing += () => { network.Unsubscribe<T>(Receive, true); ActiveNetworkSubscriptions--; };
+            commands.Bind(this, handler);
+            ActiveCommandHandlers++;
+            Closing += () => ActiveCommandHandlers--;
         }
 
         public void Schedule(double seconds, Action action)

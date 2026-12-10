@@ -111,6 +111,11 @@ namespace LearnPurrnet.Arena.Tests
             }
             yield return new WaitUntil(() => lobby.Membership.generation == 2 && lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing);
             Mark("restarted" + id);
+            if (id == 0)
+            {
+                yield return new WaitUntil(() => Has("fault-bound"));
+                lobby.net.SendToServer(new FaultCommand { room = lobby.Membership.room, generation = 2 });
+            }
             if (id % 2 == 0)
             {
                 yield return new WaitUntil(() => lobby.Membership.room == 0 && lobby.Membership.notice == RoomNotice.RoomFault);

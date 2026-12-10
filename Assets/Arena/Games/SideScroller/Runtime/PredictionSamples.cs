@@ -5,9 +5,11 @@ using UnityEngine;
 namespace LearnPurrnet.Arena
 {
     [Serializable]
-    public struct PredictionSample : IPackedAuto
+    public struct PredictionSample : IPackedAuto, IRoomCommand
     {
         public int room, generation, slot, sequence, life, confirmedShot;
+        public int Room => room;
+        public int Generation => generation;
         public ulong tick;
         public Vector2 predicted, confirmed;
         public bool matched, presented;
