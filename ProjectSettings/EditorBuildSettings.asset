@@ -6,21 +6,21 @@ EditorBuildSettings:
   serializedVersion: 2
   m_Scenes:
   - enabled: 1
-    path: Assets/Scenes/SampleScene.unity
+    path: Assets/Demos/Simple/SampleScene.unity
     guid: 9fc0d4010bbf28b4594072e72b8655ab
   - enabled: 1
-    path: Assets/Arena/Scenes/ArenaLobby.unity
+    path: Assets/Demos/Arena/Scenes/ArenaLobby.unity
     guid: accc5c857b1a77c47845f90b4bc05452
   - enabled: 1
-    path: Assets/Arena/Scenes/DuelMap.unity
+    path: Assets/Demos/Arena/Scenes/DuelMap.unity
     guid: 4c6a7c970ab82db49b974b25e957d18c
   - enabled: 1
-    path: Assets/Arena/Scenes/WeaponRange.unity
+    path: Assets/Demos/Arena/Scenes/WeaponRange.unity
     guid: 37702106d3916ce45a73a9b559a82593
   - enabled: 1
-    path: Assets/Arena/Scenes/CoopMap.unity
+    path: Assets/Demos/Arena/Scenes/CoopMap.unity
     guid: 368fcda502a7fe84aa3f63bfb353528c
   - enabled: 1
-    path: Assets/Arena/Games/TakeTokens/TokenTable.unity
+    path: Assets/Demos/Arena/Scripts/Runtime/Games/TakeTokens/TokenTable.unity
     guid: 6174017e20314c18b180690ada43dc50
   m_configObjects: {}
