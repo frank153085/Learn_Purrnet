@@ -4,7 +4,7 @@
         "Arena.SideScroller",
         "Arena.SideScroller.Client",
         "PurrNet.Runtime",
-        "PurrNet.Prediction",
+        "Arena.Lobby",
         "Arena.Rooms",
         "Arena.TakeTokens"
     ]

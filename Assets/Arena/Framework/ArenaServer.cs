@@ -97,8 +97,9 @@ namespace LearnPurrnet.Arena
                 return;
             case RoomAction.Ready:
                 if (room != null && msg.room == room.number && msg.generation == room.generation &&
-                    room.Stage != RoomStage.Running)
+                    room.Stage != RoomStage.Running && !room.waiting)
                     room.seats.Ready(room.seats.Find(p));
+                Reply(p, readyReply: true);
                 return;
             case RoomAction.Restart:
                 TryRestart(p, msg.room, msg.generation);
@@ -148,7 +149,7 @@ namespace LearnPurrnet.Arena
         {
             if (!DevelopmentRoom || !membership.TryGetValue(p, out var room) || room.creator != p ||
                 number != room.number || generation != room.generation || room.Count < room.game.minimum ||
-                room.next != null || room.Stage != RoomStage.Running) return false;
+                room.next != null || room.Stage != RoomStage.Running && !room.waiting) return false;
             room.next = scenes.Load(room.game, room.number, room.generation + 1);
             if (room.next != null)
             {
@@ -202,14 +203,15 @@ namespace LearnPurrnet.Arena
             }
             RoomChanged(r);
         }
-        void Reply(PlayerID p, string notice = null)
+        void Reply(PlayerID p, string notice = null, bool readyReply = false)
         {
             membership.TryGetValue(p, out var r);
-            net.Send(p, new RoomMembership { notice = notice, room = r?.number ?? 0,
+            int slot = r == null ? -1 : r.seats.Find(p);
+            net.Send(p, new RoomMembership { readyReply = readyReply, notice = notice, room = r?.number ?? 0,
                                          players = r?.Count ?? 0, stage = r?.Stage ?? RoomStage.Waiting,
                                          status = r?.Status, capacity = r?.seats.Capacity ?? 0,
                                          generation = r?.generation ?? 0, game = r?.game.id ?? 0,
-                                         slot = r == null ? -1 : r.seats.Find(p),
+                                         slot = slot, selfReady = slot >= 0 && r.seats.IsReady(slot),
                                          canRestart = DevelopmentRoom && r != null && r.creator == p,
                                          scene = r == null || r.waiting ? (ushort)0 : (ushort)r.live.scene.id.value });
         }

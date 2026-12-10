@@ -73,14 +73,14 @@ namespace LearnPurrnet.Arena.Tests
             if (id <= 2)
             {
                 if (id == 2) yield return new WaitUntil(() => Has("duel0") && Has("duel1"));
-                lobby.Request(RoomAction.Create);
+                lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
                 yield return new WaitUntil(() => lobby.Membership.room != 0);
                 Mark(id == 2 ? "temporary" : key, lobby.Membership.room.ToString());
             }
             if (id == 3)
             {
                 yield return new WaitUntil(() => Has("temporary"));
-                lobby.Request(RoomAction.Create);
+                lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
                 yield return new WaitUntil(() => lobby.Membership.notice == RoomNotice.RoomsFull);
                 Mark("rooms-full");
             }
@@ -98,18 +98,18 @@ namespace LearnPurrnet.Arena.Tests
                 yield return new WaitUntil(() => lobby.Membership.room == Room(key));
             }
             lobby.Request(RoomAction.Ready, Room(key));
-            yield return new WaitUntil(() => lobby.Play && lobby.Latest.phase == Phase.Playing);
+            yield return new WaitUntil(() => lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing);
             Mark("playing" + id);
             if (id % 2 == 0)
             {
-                yield return new WaitUntil(() => lobby.Latest.phase == Phase.Results);
-                var result = lobby.Latest;
+                yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Results);
+                var result = lobby.ShooterFrame();
                 if (result.winner != -1 || result.first.health != 0 || result.second.health != 0 ||
-                    result.first.score != lobby.Play.map.rules.winningScore || result.second.score != result.first.score)
+                    result.first.score != lobby.Shooter().map.rules.winningScore || result.second.score != result.first.score)
                     throw new InvalidOperationException("Client did not confirm the mutual kill and tie score");
                 Mark("trade-view" + id);
             }
-            yield return new WaitUntil(() => lobby.Membership.generation == 2 && lobby.Play && lobby.Latest.phase == Phase.Playing);
+            yield return new WaitUntil(() => lobby.Membership.generation == 2 && lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing);
             Mark("restarted" + id);
             if (id % 2 == 0)
             {
@@ -118,7 +118,7 @@ namespace LearnPurrnet.Arena.Tests
                 if (id == 0)
                 {
                     yield return new WaitUntil(() => Has("held-load"));
-                    lobby.Request(RoomAction.Create);
+                    lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
                     yield return new WaitUntil(() => lobby.Membership.notice == RoomNotice.LoadQueued);
                     if (lobby.Membership.scene != 0) throw new InvalidOperationException("Queued room received a scene");
                     int cancelledRoom = lobby.Membership.room;
@@ -130,8 +130,8 @@ namespace LearnPurrnet.Arena.Tests
             }
             yield return new WaitUntil(() => Has("fault-clean"));
             if (id == 1)
-                lobby.Play.inputOverride = () => new FighterInput { aim = Vector2.up, gun = Gun.Launcher, fire = lobby.Latest.first.ammo == 2 };
-            yield return new WaitUntil(() => lobby.Latest.first.ammo < 2 && lobby.Latest.generation == 2);
+                lobby.Shooter().inputOverride = () => new FighterInput { aim = Vector2.up, gun = Gun.Launcher, fire = lobby.ShooterFrame().first.ammo == 2 };
+            yield return new WaitUntil(() => lobby.ShooterFrame().first.ammo < 2 && lobby.ShooterFrame().generation == 2);
             Mark("continued" + id);
             yield return new WaitUntil(() => Has("continued1") && Has("continued3"));
             lobby.Request(RoomAction.Leave, lobby.Membership.room);
@@ -140,13 +140,13 @@ namespace LearnPurrnet.Arena.Tests
         IEnumerator LobbyVisitor()
         {
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(i => Has("playing" + i)));
-            lobby.Request(RoomAction.Create);
+            lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
             yield return new WaitUntil(() => lobby.Membership.room == 0 && lobby.Membership.notice == RoomNotice.PlaySeatsFull);
             Mark("seats-full");
             yield return new WaitUntil(() => Has("returned0") && Has("returned2") && Has("fault-clean"));
             var hold = new ArenaLobbyProbe.DelayedActivation();
             SceneManagerAPI.overrideAPI = hold;
-            lobby.Request(RoomAction.Create);
+            lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
             yield return new WaitUntil(() => lobby.Membership.room != 0 && hold.operation != null);
             Mark("held-load");
             yield return new WaitUntil(() => Has("cancelled-load"));

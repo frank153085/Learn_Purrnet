@@ -43,7 +43,7 @@ namespace LearnPurrnet.Arena.Tests
                 if(File.Exists(Path.Combine(folder,"done"))){Save(); return;}
                 active=File.Exists(Path.Combine(folder,"sample"));
             }
-            var play=lobby.Play;
+            var play=lobby.Shooter();
             if(!play)return;
             var local=play.map.motors[play.LocalSlot];
             if(local!=motor)

@@ -64,11 +64,18 @@ namespace LearnPurrnet.Arena.Editor
         }
         public static void Build(string path, params string[] defines)
         {
+            var allowed = new[] { "Arena.Rooms", "PurrNet.Runtime" };
+            var lobbyAssembly = typeof(ArenaLobby).Assembly;
+            var dependencies = lobbyAssembly.GetReferencedAssemblies().Select(reference => reference.Name).ToArray();
+            if (lobbyAssembly.GetName().Name != "Arena.Lobby" ||
+                dependencies.Any(name => (name.StartsWith("Arena.") || name.StartsWith("PurrNet")) && !allowed.Contains(name)))
+                throw new BuildFailedException("Unexpected lobby dependencies: " + string.Join(", ", dependencies));
+            Debug.Log("Arena.Lobby assembly references: " + string.Join(", ", dependencies));
             bool server = Path.GetFileName(path) == "ArenaServer.exe";
             var scenes = ArenaCatalog.Create(defines.Contains("ARENA_DEV")).Games.Select(g => g.scenePath)
                 .Prepend(Scenes + "ArenaLobby.unity").Distinct().ToArray();
             if (!server)
-                scenes = scenes.Append(Scenes + "WeaponRange.unity").ToArray();
+                scenes = scenes.Append(RangeSession.Path).ToArray();
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             generatedResources = server ? TestResources.Where(p => !File.Exists(p)).ToArray() : Array.Empty<string>();
             var options = BuildOptions.DetailedBuildReport | BuildOptions.CleanBuildCache;

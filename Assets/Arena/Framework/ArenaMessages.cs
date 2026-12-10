@@ -55,7 +55,7 @@ namespace LearnPurrnet.Arena
         public string status;
         public int capacity;
         public ushort game;
-        public bool canRestart;
+        public bool canRestart, selfReady, readyReply;
         public ushort scene;
         public string notice;
     }

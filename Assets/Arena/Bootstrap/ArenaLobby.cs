@@ -13,17 +13,17 @@ namespace LearnPurrnet.Arena
         public UDPTransport transport;
         public Camera lobbyCamera;
         IRoomView view;
-        public ArenaPlay Play => ActiveView as ArenaPlay;
+        ILobbyContent content;
         public IRoomView ActiveView => view is UnityEngine.Object obj && !obj ? null : view;
         GameRegistry games;
         RoomClient client;
         readonly System.Collections.Generic.Dictionary<ushort, Func<Scene, RoomMembership, Action, IRoomView>> views = new();
 
         public RoomMembership Membership => client.Membership;
-        public MatchView Latest => Play ? Play.Frame : default;
+        public bool ReadyPending => client.ReadyPending;
         public bool serverMode { get; private set; }
         string address = "127.0.0.1", number = "", notice = "";
-        bool connected, ready, dialing;
+        bool connected, dialing;
         float noticeUntil;
         Vector2 scroll;
         GUIStyle label, heading;
@@ -32,9 +32,9 @@ namespace LearnPurrnet.Arena
         {
             var server = GetComponent<ArenaServer>();
             serverMode = ArenaEndpoint.Configure(transport, server.Capacity);
-            games = ArenaCatalog.Create(ArenaEndpoint.Development);
+            content = GetComponent<ILobbyContent>();
+            games = content.Configure(ArenaEndpoint.Development, net, views);
             server.Games = games;
-            ArenaCatalog.RegisterViews(views, net);
             client = new RoomClient(net);
             client.Changed += OnMembership;
             transport.onDisconnected += OnTransportDisconnected;
@@ -58,11 +58,14 @@ namespace LearnPurrnet.Arena
                 ? "服务器拒绝连接，连接名额可能已满"
                 : "连接失败，请检查服务器地址或稍后重试";
         }
-        public void Request(RoomAction action, int room = 0, ushort game = ShooterGame.Duel)
+        public void Request(RoomAction action, int room = 0, ushort game = 0)
         {
             client.Send(action, room, game);
-            if (action == RoomAction.Ready)
-                ready = true;
+
+        }
+        public void OpenOffline()
+        {
+            if (!connected && !string.IsNullOrEmpty(content.OfflineLabel)) content.OpenOffline();
         }
         void Update()
         {
@@ -99,7 +102,7 @@ namespace LearnPurrnet.Arena
                 view = null;
             }
             lobbyCamera.gameObject.SetActive(true);
-            ready = false;
+
         }
         void OnMembership(RoomMembership previous, RoomMembership reply)
         {
@@ -158,8 +161,8 @@ namespace LearnPurrnet.Arena
                 GUI.enabled = net.clientState == ConnectionState.Disconnected;
                 if (GUILayout.Button("连接战斗服", GUILayout.Height(32)))
                     Connect(address);
-                if (GUILayout.Button("进入离线双武器靶场", GUILayout.Height(30)))
-                    SceneManager.LoadScene("WeaponRange");
+                if (!string.IsNullOrEmpty(content.OfflineLabel) && GUILayout.Button(content.OfflineLabel, GUILayout.Height(30)))
+                    OpenOffline();
                 GUI.enabled = true;
                 GUILayout.Label(net.clientState.ToString(), label);
             }
@@ -189,8 +192,8 @@ namespace LearnPurrnet.Arena
             else
             {
                 GUILayout.Label($"房间 {Membership.room}    {Membership.players}/{Membership.capacity} 人　等待准备", label);
-                GUI.enabled = !ready;
-                if (GUILayout.Button(ready ? "已准备" : "准备", GUILayout.Height(32)))
+                GUI.enabled = !ReadyPending && !Membership.selfReady && Membership.stage != RoomStage.Running;
+                if (GUILayout.Button(Membership.selfReady ? "已准备" : ReadyPending ? "准备中" : "准备", GUILayout.Height(32)))
                     Request(RoomAction.Ready, Membership.room);
                 GUI.enabled = true;
                 if (GUILayout.Button("离开房间"))

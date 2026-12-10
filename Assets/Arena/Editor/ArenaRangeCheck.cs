@@ -11,6 +11,7 @@ namespace LearnPurrnet.Arena.Editor
     public static class ArenaRangeCheck
     {
         const string Active = "ArenaRangeCheckActive";
+        static bool entered;
         static ArenaPlay play;
         static float begin;
         static int stage = -1;
@@ -23,7 +24,7 @@ namespace LearnPurrnet.Arena.Editor
         }
         public static void Run()
         {
-            EditorSceneManager.OpenScene("Assets/Arena/Scenes/WeaponRange.unity");
+            EditorSceneManager.OpenScene("Assets/Arena/Scenes/ArenaLobby.unity");
             SessionState.SetBool(Active, true);
             SessionState.SetFloat("ArenaRangeDeadline", (float)EditorApplication.timeSinceStartup + 85);
             EditorApplication.EnterPlaymode();
@@ -48,6 +49,15 @@ namespace LearnPurrnet.Arena.Editor
                     throw new Exception("Range timed out");
                 if (!EditorApplication.isPlaying)
                     return;
+                if (!entered || stage == 5)
+                {
+                    var lobby = Object.FindFirstObjectByType<ArenaLobby>();
+                    if (!lobby) return;
+                    if (stage == 5) { Debug.Log("RANGE PASS returned to lobby"); End(0); return; }
+                    entered = true;
+                    lobby.OpenOffline();
+                    return;
+                }
                 if (!play)
                     play = Object.FindFirstObjectByType<ArenaPlay>();
                 if (!play || !play.fighters[0])
@@ -111,7 +121,8 @@ namespace LearnPurrnet.Arena.Editor
                     Capture(play.View.vista);
                     Debug.Log("RANGE PASS backpedal, muzzle axis, left-hand grip, wall tracer, rocket flight, " +
                               "three-part explosion, hit reaction and health");
-                    End(0);
+                    stage = 5;
+                    play.leave();
                     return;
                 }
                 if (stage < 3 && elapsed > (stage == 0 ? .42f : stage == 1 ? .48f : 1.6f))

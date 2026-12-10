@@ -30,6 +30,7 @@ namespace LearnPurrnet.Arena
             ready[slot] = false;
             Count--;
         }
+        internal bool IsReady(int slot) => ready[slot];
         internal void Ready(int slot) => ready[slot] = true;
         internal void ResetReady() => Array.Clear(ready, 0, ready.Length);
         internal bool CanStart(int minimum)

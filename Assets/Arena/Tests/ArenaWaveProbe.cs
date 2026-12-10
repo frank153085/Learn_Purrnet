@@ -123,7 +123,7 @@ namespace LearnPurrnet.Arena.Tests
         }
         void CaptureView()
         {
-            var camera = lobby.Play.View.vista;
+            var camera = lobby.Shooter().View.vista;
             var rt = RenderTexture.GetTemporary(1024, 600, 24);
             var active = RenderTexture.active;
             var previous = camera.targetTexture;
@@ -146,24 +146,24 @@ namespace LearnPurrnet.Arena.Tests
             }
         }
 
-        bool Live => lobby.Play && lobby.Latest.phase == Phase.Playing;
+        bool Live => lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing;
         void Update()
         {
             if (!lobby)
                 return;
             if (profile != "Soak" && Time.realtimeSinceStartup > 300)
                 Check(false, "timeout");
-            if (!lobby.Play)
+            if (!lobby.Shooter())
                 return;
-            if (bound != lobby.Play)
+            if (bound != lobby.Shooter())
             {
-                bound = lobby.Play;
+                bound = lobby.Shooter();
                 bound.inputOverride = Drive;
                 defeatedMask = 0;
                 bound.ConfirmedEffect += Observe;
                 generation = lobby.Membership.generation;
             }
-            if (!duel && lobby.Latest.phase == Phase.Results && observedGeneration != generation)
+            if (!duel && lobby.ShooterFrame().phase == Phase.Results && observedGeneration != generation)
             {
                 observedGeneration = generation;
                 finishes++;
@@ -212,13 +212,13 @@ namespace LearnPurrnet.Arena.Tests
             if (id == 0)
             {
                 fireRocket = true;
-                yield return new WaitUntil(() => lobby.Play.map.match.currentState.first.ammo == 1);
+                yield return new WaitUntil(() => lobby.Shooter().map.match.currentState.first.ammo == 1);
                 fireRocket = false;
                 Mark("fail-load");
                 lobby.Request(RoomAction.Restart, room);
             }
             yield return new WaitUntil(() => Has("staging-failure") && lobby.Membership.notice == RoomNotice.LoadTimeout);
-            Check(Live && lobby.Membership.generation == 1 && lobby.Latest.first.ammo == 1,
+            Check(Live && lobby.Membership.generation == 1 && lobby.ShooterFrame().first.ammo == 1,
                   "failed load changed live duel");
             Mark("retained" + id);
             yield return new WaitUntil(() => Has("retained0") && Has("retained1"));
@@ -226,7 +226,7 @@ namespace LearnPurrnet.Arena.Tests
             {
                 Mark("disconnect-during-load");
                 lobby.Request(RoomAction.Restart, room);
-                yield return new WaitUntil(() => lobby.Membership.generation == 2 && !lobby.Play);
+                yield return new WaitUntil(() => lobby.Membership.generation == 2 && !lobby.Shooter());
                 Check(lobby.Membership.stage == RoomStage.Waiting && lobby.Membership.players == 1,
                       "remaining seat not waiting");
                 lobby.Request(RoomAction.Leave, room);
@@ -254,7 +254,7 @@ namespace LearnPurrnet.Arena.Tests
                 yield return CompareWall();
                 fireRocket = true;
                 yield return new WaitUntil(() => Has("restarts-done"));
-                Check(Live && lobby.Membership.generation == initial && lobby.Latest.first.ammo == 0,
+                Check(Live && lobby.Membership.generation == initial && lobby.ShooterFrame().first.ammo == 0,
                       "other duel interrupted");
             }
             else
@@ -273,9 +273,9 @@ namespace LearnPurrnet.Arena.Tests
                 for (int n = 1; n <= 20; n++)
                 {
                     yield return new WaitUntil(() => Live && lobby.Membership.generation == n);
-                    var map = lobby.Play.map;
-                    Check(lobby.Membership.room == room && lobby.Latest.first.health == 100 &&
-                              lobby.Latest.first.ammo == 2,
+                    var map = lobby.Shooter().map;
+                    Check(lobby.Membership.room == room && lobby.ShooterFrame().first.health == 100 &&
+                              lobby.ShooterFrame().first.ammo == 2,
                           "dirty new duel");
                     Check(FindObjectsByType<ArenaFighterView>(FindObjectsSortMode.None).Length == 2,
                           "duplicate fighters");
@@ -327,15 +327,15 @@ namespace LearnPurrnet.Arena.Tests
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(i => Has("ready" + i)));
             if (pair == 0)
             {
-                yield return new WaitUntil(() => lobby.Latest.first.health == 0 && lobby.Latest.second.health == 0);
+                yield return new WaitUntil(() => lobby.ShooterFrame().first.health == 0 && lobby.ShooterFrame().second.health == 0);
                 Mark("both-down" + id);
-                yield return new WaitUntil(() => lobby.Latest.first.motion.life > 1 &&
-                                                 lobby.Latest.second.motion.life > 1);
+                yield return new WaitUntil(() => lobby.ShooterFrame().first.motion.life > 1 &&
+                                                 lobby.ShooterFrame().second.motion.life > 1);
                 fight = true;
                 if (!tie && id == 0)
                 {
                     lobby.net.Subscribe<RoomDebugInfo>(ReceiveDebug, false);
-                    yield return new WaitUntil(() => lobby.Play.map.match.Confirmed.first.ammo < lobby.Play.map.rules.rocketsPerLife);
+                    yield return new WaitUntil(() => lobby.Shooter().map.match.Confirmed.first.ammo < lobby.Shooter().map.rules.rocketsPerLife);
                     yield return Command(DebugAction.Inspect);
                     yield return Command(DebugAction.Export);
                     Check(File.Exists(debugInfo.result), "missing co-op rocket capture");
@@ -343,12 +343,12 @@ namespace LearnPurrnet.Arena.Tests
                     Check(debugInfo.result.StartsWith("replay ok"), debugInfo.result);
                     yield return Command(DebugAction.Record);
                 }
-                yield return new WaitUntil(() => lobby.Latest.gateOpen);
-                Check(lobby.Latest.remaining == 0, "gate opened early");
-                yield return new WaitUntil(() => lobby.Latest.phase == Phase.Results);
-                Check(lobby.Latest.first.health > 0 && lobby.Latest.second.health > 0, "dead fighter at exit");
+                yield return new WaitUntil(() => lobby.ShooterFrame().gateOpen);
+                Check(lobby.ShooterFrame().remaining == 0, "gate opened early");
+                yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Results);
+                Check(lobby.ShooterFrame().first.health > 0 && lobby.ShooterFrame().second.health > 0, "dead fighter at exit");
                 yield return new WaitUntil(() => defeatedMask == 7);
-                Check(lobby.Latest.first.score + lobby.Latest.second.score == 3, "duplicate kill score");
+                Check(lobby.ShooterFrame().first.score + lobby.ShooterFrame().second.score == 3, "duplicate kill score");
                 if (!tie && id == 0)
                 {
                     yield return Command(DebugAction.Export);
@@ -361,30 +361,30 @@ namespace LearnPurrnet.Arena.Tests
                 if (id == 0)
                     lobby.Request(RoomAction.Restart, room);
                 yield return new WaitUntil(() => Live && lobby.Membership.generation == 2);
-                Check(!lobby.Latest.gateOpen && lobby.Latest.remaining == 3, "new generation kept old wave");
+                Check(!lobby.ShooterFrame().gateOpen && lobby.ShooterFrame().remaining == 3, "new generation kept old wave");
                 Mark("reset" + id);
                 yield return new WaitUntil(() => Has("reset0") && Has("reset1"));
                 if (id == 1)
                     lobby.Request(RoomAction.Leave, room);
                 else
-                    yield return new WaitUntil(() => !lobby.Play && lobby.Membership.room == room &&
+                    yield return new WaitUntil(() => !lobby.Shooter() && lobby.Membership.room == room &&
                                                      lobby.Membership.scene != 0);
             }
             else
             {
                 yield return new WaitUntil(() => Has("reset0"));
-                Check(Live && lobby.Membership.generation == 1 && lobby.Latest.remaining == 3 && !lobby.Latest.gateOpen,
+                Check(Live && lobby.Membership.generation == 1 && lobby.ShooterFrame().remaining == 3 && !lobby.ShooterFrame().gateOpen,
                       "foreign wave mutation");
-                var state = lobby.Play.map.match.Confirmed;
+                var state = lobby.Shooter().map.match.Confirmed;
                 for (int i = 0; i < state.enemies.Count; i++)
-                    Check(state.enemies[i].health == lobby.Play.map.rules.enemyHealth, "foreign damage");
+                    Check(state.enemies[i].health == lobby.Shooter().map.rules.enemyHealth, "foreign damage");
             }
             Mark("passed" + id);
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(i => Has("passed" + i)));
         }
         FighterInput Drive()
         {
-            var play = lobby.Play;
+            var play = lobby.Shooter();
             var own = play.map.motors[lobby.Membership.slot].currentState;
             if (wallProbe)
             {
@@ -394,7 +394,7 @@ namespace LearnPurrnet.Arena.Tests
             }
             if (diagnostics)
             {
-                var opponent = lobby.Latest.Get(1 - lobby.Membership.slot);
+                var opponent = lobby.ShooterFrame().Get(1 - lobby.Membership.slot);
                 return new FighterInput { aim = (opponent.position + Vector2.up * 1.65f - ArenaMap.Shoulder(own.position, Gun.Rifle)).normalized,
                     fire = pair == 1 ? id == 2 : debugFire, gun = Gun.Rifle };
             }

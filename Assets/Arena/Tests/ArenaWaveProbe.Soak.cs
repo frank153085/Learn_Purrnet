@@ -13,8 +13,8 @@ namespace LearnPurrnet.Arena.Tests
             {
                 for(int round=1;round<=2;round++)
                 {
-                    yield return new WaitUntil(()=>lobby.Membership.generation==round && lobby.Latest.phase==Phase.Results);
-                    Check(lobby.Latest.gateOpen && lobby.Latest.remaining==0,"incomplete co-op cycle");
+                    yield return new WaitUntil(()=>lobby.Membership.generation==round && lobby.ShooterFrame().phase==Phase.Results);
+                    Check(lobby.ShooterFrame().gateOpen && lobby.ShooterFrame().remaining==0,"incomplete co-op cycle");
                     Mark($"clear-{cycle}-{round}-{id}");
                     yield return new WaitUntil(()=>Has($"clear-{cycle}-{round}-{1-id}"));
                     if(round==1 && id==0) lobby.Request(RoomAction.Restart,room);

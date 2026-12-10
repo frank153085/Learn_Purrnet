@@ -70,7 +70,7 @@ namespace LearnPurrnet.Arena.Tests
             if (Time.realtimeSinceStartup > 210)
             {
                 Debug.LogError("QA TIMEOUT " + id + " room=" + room +
-                               " state=" + (lobby ? lobby.Latest.phase.ToString() : "none"));
+                               " state=" + (lobby ? lobby.ShooterFrame().phase.ToString() : "none"));
                 Application.Quit(3);
             }
         }
@@ -90,7 +90,7 @@ namespace LearnPurrnet.Arena.Tests
             yield return new WaitUntil(() => lobby.net.isClient);
             var mapping = Path.Combine(folder, "room-" + pair);
             if (id % 2 == 0)
-                lobby.Request(RoomAction.Create);
+                lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
             else
             {
                 int next = 0;
@@ -106,18 +106,18 @@ namespace LearnPurrnet.Arena.Tests
             }
             Debug.Log("QA room " + id + " " + room);
             lobby.Request(RoomAction.Ready, room);
-            yield return new WaitUntil(() => lobby.Play && lobby.Latest.phase == Phase.Playing);
-            lobby.Play.ConfirmedEffect += AuditCue;
+            yield return new WaitUntil(() => lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing);
+            lobby.Shooter().ConfirmedEffect += AuditCue;
             Mark("started" + id);
-            lobby.Play.inputOverride = Drive;
-            var motor = lobby.Play.map.motors[lobby.Membership.slot];
+            lobby.Shooter().inputOverride = Drive;
+            var motor = lobby.Shooter().map.motors[lobby.Membership.slot];
             yield return new WaitUntil(() => motor.isOwner && motor.currentState.canMove &&
                                             motor.predictionManager.verifiedServerTick > 0);
-            Check(!lobby.Play.map.motors[1 - lobby.Membership.slot].isOwner, "remote seat ownership");
+            Check(!lobby.Shooter().map.motors[1 - lobby.Membership.slot].isOwner, "remote seat ownership");
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(j => Exists("started" + j)));
             CheckRoomCharacters();
             began = Time.realtimeSinceStartup;
-            yield return new WaitUntil(() => explosions >= 2 && lobby.Latest.first.ammo == 0);
+            yield return new WaitUntil(() => explosions >= 2 && lobby.ShooterFrame().first.ammo == 0);
             yield return new WaitForSecondsRealtime(1);
             int rtt = lobby.transport.GetRoundTripTime(default, false);
             Check(rtt >= 75, "latency simulation inactive: " + rtt + " ms");
@@ -126,7 +126,7 @@ namespace LearnPurrnet.Arena.Tests
             if (id % 2 == 0)
                 Check(predictedAmmo, "launcher ammo waited for the server echo");
             testingAmmo = false;
-            Check(lobby.Latest.first.health == 100 && lobby.Latest.second.health == 100,
+            Check(lobby.ShooterFrame().first.health == 100 && lobby.ShooterFrame().second.health == 100,
                   "wall blast damaged a player");
             Mark("wall" + id);
             yield return new WaitUntil(() => Enumerable.Range(0, 4).All(j => Exists("wall" + j)));
@@ -135,24 +135,24 @@ namespace LearnPurrnet.Arena.Tests
                 Vector2 start = motor.currentState.position;
                 testingMotion = true;
                 yield return new WaitUntil(() => motor.currentState.position.y > start.y + .1f);
-                Check(lobby.Latest.Get(1).position.y < start.y + .05f, "jump waited for server echo");
-                yield return new WaitUntil(() => lobby.Play.fighters[1].State.position.y > start.y + .1f);
-                Check(lobby.Latest.Get(1).position.y < start.y + .05f, "local view waited for server echo");
-                yield return new WaitUntil(() => Mathf.Abs(lobby.Latest.Get(1).position.x - start.x) > .05f);
+                Check(lobby.ShooterFrame().Get(1).position.y < start.y + .05f, "jump waited for server echo");
+                yield return new WaitUntil(() => lobby.Shooter().fighters[1].State.position.y > start.y + .1f);
+                Check(lobby.ShooterFrame().Get(1).position.y < start.y + .05f, "local view waited for server echo");
+                yield return new WaitUntil(() => Mathf.Abs(lobby.ShooterFrame().Get(1).position.x - start.x) > .05f);
                 testingMotion = false;
-                yield return new WaitUntil(() => motor.currentState.grounded && lobby.Latest.Get(1).grounded);
+                yield return new WaitUntil(() => motor.currentState.grounded && lobby.ShooterFrame().Get(1).grounded);
                 yield return new WaitForSecondsRealtime(.35f);
-                var authoritative = lobby.Latest.Get(1).position;
+                var authoritative = lobby.ShooterFrame().Get(1).position;
                 // Inject a local-only position error. A verified PurrDiction frame must remove it.
                 motor.currentState.position += Vector2.right * .6f;
                 yield return new WaitUntil(() => Vector2.Distance(motor.currentState.position, authoritative) < .05f);
-                Check(Vector2.Distance(lobby.Latest.Get(1).position, authoritative) < .05f, "client error reached server");
+                Check(Vector2.Distance(lobby.ShooterFrame().Get(1).position, authoritative) < .05f, "client error reached server");
                 Mark("prediction-corrected");
             }
             else if (id == 0)
             {
-                var remote = lobby.Play.fighters[1];
-                float floor = lobby.Play.map.spawns[1].position.y;
+                var remote = lobby.Shooter().fighters[1];
+                float floor = lobby.Shooter().map.spawns[1].position.y;
                 yield return new WaitUntil(() => remote.State.position.y > floor + .15f);
                 Mark("remote-jump");
             }
@@ -161,8 +161,8 @@ namespace LearnPurrnet.Arena.Tests
             {
                 shooting = true;
                 shootTime = Time.realtimeSinceStartup;
-                yield return new WaitUntil(() => lobby.Latest.phase == Phase.Results);
-                Check(lobby.Latest.winner == 0 && lobby.Latest.first.score == 5 && hitEvents >= 5,
+                yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Results);
+                Check(lobby.ShooterFrame().winner == 0 && lobby.ShooterFrame().first.score == 5 && hitEvents >= 5,
                       "win/score/hits");
                 Mark("won" + id);
                 yield return new WaitUntil(() => Exists("won0") && Exists("won1"));
@@ -172,7 +172,7 @@ namespace LearnPurrnet.Arena.Tests
                 {
                     string tag = "cycle" + n;
                     if (id == 0)
-                        lobby.Request(RoomAction.Create);
+                        lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
                     else
                     {
                         int next = 0;
@@ -187,14 +187,14 @@ namespace LearnPurrnet.Arena.Tests
                         File.Move(Path.Combine(folder, tag + "-tmp"), Path.Combine(folder, tag + "-room"));
                     }
                     lobby.Request(RoomAction.Ready, room);
-                    yield return new WaitUntil(() => lobby.Latest.phase == Phase.Playing);
+                    yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Playing);
                     CheckRoomCharacters();
                     Mark(tag + "-live" + id);
                     yield return new WaitUntil(() => Exists(tag + "-live0") && Exists(tag + "-live1"));
                     if (id == 0)
                     {
-                        yield return new WaitUntil(() => lobby.Latest.phase == Phase.Results);
-                        Check(lobby.Latest.winner == 0, "recycled match forfeit");
+                        yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Results);
+                        Check(lobby.ShooterFrame().winner == 0, "recycled match forfeit");
                     }
                     lobby.Request(RoomAction.Leave, room);
                     yield return new WaitUntil(() => lobby.Membership.room == 0);
@@ -205,8 +205,8 @@ namespace LearnPurrnet.Arena.Tests
             else
             {
                 yield return new WaitUntil(() => Exists("recycled20"));
-                Check(lobby.Latest.first.score == 0 && lobby.Latest.second.score == 0 &&
-                          lobby.Latest.phase == Phase.Playing,
+                Check(lobby.ShooterFrame().first.score == 0 && lobby.ShooterFrame().second.score == 0 &&
+                          lobby.ShooterFrame().phase == Phase.Playing,
                       "other room affected B");
                 Mark("isolated" + id);
                 yield return new WaitUntil(() => Exists("isolated2") && Exists("isolated3"));
@@ -217,8 +217,8 @@ namespace LearnPurrnet.Arena.Tests
                 }
                 else
                 {
-                    yield return new WaitUntil(() => lobby.Latest.phase == Phase.Results);
-                    Check(lobby.Latest.winner == 0, "forfeit winner");
+                    yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Results);
+                    Check(lobby.ShooterFrame().winner == 0, "forfeit winner");
                     lobby.Request(RoomAction.Leave, room);
                     yield return new WaitUntil(() => lobby.Membership.room == 0);
                 }
@@ -233,14 +233,14 @@ namespace LearnPurrnet.Arena.Tests
             // Include the persistent lobby and other loaded scenes: their models share the match camera.
             var demoPlayers = FindObjectsByType<DemoPlayer>(FindObjectsSortMode.None);
             var fighters = FindObjectsByType<ArenaFighterView>(FindObjectsSortMode.None);
-            var seats = lobby.Play.fighters;
+            var seats = lobby.Shooter().fighters;
             Check(demoPlayers.Length == 0 && fighters.Length == 2 && seats[0] != seats[1] &&
                   fighters.Contains(seats[0]) && fighters.Contains(seats[1]),
                   $"room {lobby.Membership.room} has {fighters.Length} Arena fighters and {demoPlayers.Length} Demo players");
         }
         void AuditCue(CombatEffect cue)
         {
-            Check(lobby.Latest.room == room, "foreign room combat event");
+            Check(lobby.ShooterFrame().room == room, "foreign room combat event");
             if (cue.kind == Cue.Launch)
                 launches++;
             if (cue.kind == Cue.Explosion && cue.contact && Mathf.Abs(Mathf.Abs(cue.end.x) - .7f) < .21f)
@@ -253,10 +253,10 @@ namespace LearnPurrnet.Arena.Tests
             int slot = lobby.Membership.slot;
             if (testingMotion)
                 return new FighterInput { move = -.5f, jump = true, aim = Vector2.left, gun = Gun.Launcher };
-            var own = lobby.Latest.Get(slot);
-            if (testingAmmo && slot == 0 && lobby.Play.map.match.currentState.first.ammo < own.ammo)
+            var own = lobby.ShooterFrame().Get(slot);
+            if (testingAmmo && slot == 0 && lobby.Shooter().map.match.currentState.first.ammo < own.ammo)
                 predictedAmmo = true;
-            var target = lobby.Latest.Get(1 - slot);
+            var target = lobby.ShooterFrame().Get(1 - slot);
             bool rifle = shooting && id == 0;
             var gun = rifle ? Gun.Rifle : Gun.Launcher;
             Vector2 dest = rifle ? target.position + Vector2.up * 1.65f : new Vector2(0, .49f);

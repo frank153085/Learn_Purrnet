@@ -1,0 +1,4 @@
+{
+    "name": "Arena.Lobby",
+    "references": ["Arena.Rooms", "PurrNet.Runtime"]
+}

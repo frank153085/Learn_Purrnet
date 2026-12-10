@@ -97,7 +97,7 @@ namespace LearnPurrnet.Arena.Tests
         IEnumerator Enter(string stage)
         {
             if (Host)
-                lobby.Request(RoomAction.Create);
+                lobby.Request(RoomAction.Create, 0, ShooterGame.Duel);
             else
             {
                 yield return new WaitUntil(() => ArenaSessionProbe.TryReadRoom(FileFor(stage + "-room"), out room));
@@ -160,9 +160,9 @@ namespace LearnPurrnet.Arena.Tests
             }
             yield return new WaitUntil(() => lobby.Membership.players == 2);
             yield return new WaitForSecondsRealtime(32);
-            Require(lobby.Membership.room == room && !lobby.Play, "waiting for ready expired");
+            Require(lobby.Membership.room == room && !lobby.Shooter(), "waiting for ready expired");
             lobby.Request(RoomAction.Ready, room);
-            yield return new WaitUntil(() => lobby.Play && lobby.Latest.phase == Phase.Playing);
+            yield return new WaitUntil(() => lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing);
             Mark("healthy-playing" + role);
             yield return new WaitUntil(() => Has("healthy-playing0") && Has("healthy-playing1"));
             lobby.Request(RoomAction.Leave, room);

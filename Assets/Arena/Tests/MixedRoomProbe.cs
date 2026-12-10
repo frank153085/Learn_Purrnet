@@ -15,7 +15,7 @@ namespace LearnPurrnet.Arena.Tests
         int id, room;
         bool tasks;
         TokenView Table => lobby.ActiveView as TokenView;
-        bool ShooterLive => lobby.Play && lobby.Latest.phase == Phase.Playing;
+        bool ShooterLive => lobby.Shooter() && lobby.ShooterFrame().phase == Phase.Playing;
         bool Has(string tag) => File.Exists(Path.Combine(folder, tag));
         void Mark(string tag, string value = "ok") => File.WriteAllText(Path.Combine(folder, tag), value);
         void Check(bool ok, string reason)
@@ -59,6 +59,9 @@ namespace LearnPurrnet.Arena.Tests
             if (creator) Mark(key, room.ToString());
             Check(lobby.Membership.capacity == (shooter ? 2 : 3) && lobby.Membership.game == game, "wrong registration");
             lobby.Request(RoomAction.Ready, room);
+            Check(lobby.ReadyPending && !lobby.Membership.selfReady, "missing pending readiness");
+            lobby.Request(RoomAction.Ready, room);
+            yield return new WaitUntil(() => lobby.Membership.selfReady && !lobby.ReadyPending);
             yield return new WaitUntil(() => shooter ? ShooterLive : Table && Table.Synchronized);
             Check(lobby.Membership.players == lobby.Membership.capacity, "incomplete room");
             Mark("active" + id);
@@ -71,9 +74,37 @@ namespace LearnPurrnet.Arena.Tests
                 yield return new WaitUntil(()=>Has("done"));
                 FindFirstObjectByType<ArenaInputLatency>()?.Save();
             }
-            Mark("passed" + id);
-            yield return new WaitUntil(() => Enumerable.Range(0, 5).All(i => Has("passed" + i)));
-            if (tasks) yield return new WaitUntil(() => Has("server-stop-ok"));
+            Mark("finished" + id);
+            yield return new WaitUntil(() => Enumerable.Range(0, 5).All(i => Has("finished" + i)));
+            if (tasks)
+            {
+                Mark("passed" + id);
+                yield return new WaitUntil(() => Has("server-stop-ok"));
+            }
+            else
+            {
+                if (id == 0)
+                {
+                    yield return new WaitUntil(() => lobby.ShooterFrame().phase == Phase.Results);
+                    Check(lobby.ShooterFrame().winner == 0, "wrong duel forfeit winner");
+                }
+                if (id >= 3)
+                {
+                    yield return new WaitUntil(() => lobby.Membership.generation == 3);
+                    Check(!lobby.Membership.selfReady && !lobby.ReadyPending, "server reset retained readiness");
+                    lobby.net.SendToServer(new RoomRequest { room = room, generation = 2, action = RoomAction.Ready });
+                    yield return new WaitUntil(() => lobby.Membership.readyReply);
+                    Check(!lobby.Membership.selfReady, "old ready crossed restart");
+                    lobby.Request(RoomAction.Ready, room);
+                    yield return new WaitUntil(() => lobby.Membership.selfReady && !lobby.ReadyPending);
+                    Mark("ready-again" + id);
+                    yield return new WaitUntil(() => Has("ready-again3") && Has("ready-again4"));
+                }
+                lobby.Request(RoomAction.Leave, room);
+                yield return new WaitUntil(() => lobby.Membership.room == 0);
+                Check(!lobby.Membership.selfReady && !lobby.ReadyPending && lobby.ActiveView == null, "leave kept player state");
+                Mark("passed" + id);
+            }
             Application.Quit(0);
         }
 
@@ -91,12 +122,12 @@ namespace LearnPurrnet.Arena.Tests
                 lobby.Request(RoomAction.Restart, room);
             }
             yield return new WaitUntil(() => lobby.Membership.generation == 2 && ShooterLive);
-            Check(lobby.Latest.first.ammo == 2 && lobby.Latest.first.score == 0, "dirty duel restart");
+            Check(lobby.ShooterFrame().first.ammo == 2 && lobby.ShooterFrame().first.score == 0, "dirty duel restart");
             Mark("duel-reset" + id);
             yield return new WaitUntil(() => Has("won-table"));
             int launched = -1;
             bool exploded = false;
-            lobby.Play.ConfirmedEffect += e =>
+            lobby.Shooter().ConfirmedEffect += e =>
             {
                 if (e.kind == Cue.Launch && e.slot == 0) launched = e.sequence;
                 if (e.kind == Cue.Explosion && launched >= 0 && e.sequence == launched && e.slot == 0) exploded = true;
@@ -104,13 +135,13 @@ namespace LearnPurrnet.Arena.Tests
             Mark("watch-rocket" + id);
             yield return new WaitUntil(() => Has("watch-rocket0") && Has("watch-rocket1"));
             if (id == 0)
-                lobby.Play.inputOverride = () => new FighterInput { aim = new Vector2(.96f, .28f), gun = Gun.Launcher,
-                    fire = lobby.Play.map.match.currentState.first.ammo == 2 };
+                lobby.Shooter().inputOverride = () => new FighterInput { aim = new Vector2(.96f, .28f), gun = Gun.Launcher,
+                    fire = lobby.Shooter().map.match.currentState.first.ammo == 2 };
             yield return new WaitUntil(() => launched >= 0);
             Mark("rocket" + id);
             yield return new WaitUntil(() => Has("table-reset") && exploded);
-            Check(ShooterLive && lobby.Membership.generation == 2 && lobby.Latest.first.ammo == 1 &&
-                  lobby.Latest.first.score == 0 && lobby.Latest.second.score == 0, "table restart mutated duel");
+            Check(ShooterLive && lobby.Membership.generation == 2 && lobby.ShooterFrame().first.ammo == 1 &&
+                  lobby.ShooterFrame().first.score == 0 && lobby.ShooterFrame().second.score == 0, "table restart mutated duel");
         }
 
         IEnumerator CheckTable()
