@@ -105,31 +105,20 @@ namespace PurrNet
             }
         }
 
-        // The player left, and the migration has not finished stopping yet. It does not keep the old session for
-        // another attempt, and a start asked for meanwhile waits, or the migration would stop that one as well.
-        private bool _isLeavingHostMigration;
-        private bool _startClientAfterLeaving;
-        private bool _startServerAfterLeaving;
-
         private void LeaveHostMigration()
         {
-            _isLeavingHostMigration = true;
-            CancelHostMigration();
+            _migration.Leave();
         }
 
         private void FinishLeavingHostMigration()
         {
-            _isLeavingHostMigration = false;
-            bool startServer = _startServerAfterLeaving;
-            bool startClient = _startClientAfterLeaving;
-            _startServerAfterLeaving = false;
-            _startClientAfterLeaving = false;
-
+            // Take both requests before either start can cause a reentrant callback.
+            var starts = _migration.FinishLeaving();
             if (!isActiveAndEnabled)
                 return;
-            if (startServer)
+            if ((starts & DeferredStart.Server) != 0)
                 StartServer();
-            if (startClient)
+            if ((starts & DeferredStart.Client) != 0)
                 StartClient();
         }
 
@@ -143,7 +132,7 @@ namespace PurrNet
         public bool keepClientStateOnFailedHostMigration { get; set; }
 
         /// <summary>True while client state is kept for a host migration that has not started or completed.</summary>
-        public bool isClientStatePreservedForHostMigration => _preserveClientStateForHostMigration;
+        public bool isClientStatePreservedForHostMigration => _migration.preserveClient;
 
         // ---- Roster of the players a promoted host waits for ----
 

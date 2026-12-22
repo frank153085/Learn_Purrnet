@@ -1,5 +1,6 @@
 using System;
 using PurrNet.Modules;
+using PurrNet.Transports;
 
 namespace PurrNet
 {
@@ -72,7 +73,43 @@ namespace PurrNet
                 scenePlayers.onPlayerLeftScene += manager.OnPlayerLeftScene;
             }
 
-            public void ClearAfterDisconnect(NetworkManager manager)
+            public bool cleanupPending;
+
+            public ConnectionState GetConnectionState(ConnectionState transportState) =>
+                cleanupPending && transportState == ConnectionState.Disconnected
+                    ? ConnectionState.Disconnecting
+                    : transportState;
+
+            public void RunPendingCleanup(NetworkManager manager, in ModulesCollection modules)
+            {
+                if (!cleanupPending)
+                    return;
+
+                if (_asServer ? manager.isPromotingToServer : manager.keepClientModules)
+                {
+                    cleanupPending = false;
+                    return;
+                }
+
+                if (!modules.Cleanup())
+                    return;
+
+                if (_asServer)
+                    manager._isServerTicking = false;
+
+                modules.UnregisterModules();
+                ClearAfterDisconnect(manager);
+                if (_asServer)
+                    manager._serverDeltaModule = null;
+                else
+                    manager._clientDeltaModule = null;
+
+                // Shutdown listeners still see Disconnecting until all cleanup has finished.
+                manager.TriggerUnsubscribeEvents(_asServer);
+                cleanupPending = false;
+            }
+
+            private void ClearAfterDisconnect(NetworkManager manager)
             {
                 BindTicks(manager, null);
                 BindPlayers(manager, null);
