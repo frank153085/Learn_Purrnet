@@ -9,7 +9,7 @@ namespace PurrNet
         private bool TryStampAndCacheServerAuthorityAnchor(ref RigidbodyStateData data, string source)
         {
             _ordering.StampAnchor(ref data);
-            if (!ValidateOutgoingSnapshot(in data, source))
+            if (!_validator.ValidateSnapshot(this, in data, source, incoming: false))
                 return false;
 
             _ordering.CacheLatest(in data);
@@ -26,7 +26,7 @@ namespace PurrNet
 
         private bool TryRelayControllerState(ref RigidbodyStateData data, in RPCInfo info, string source)
         {
-            if (!ValidateIncomingSnapshot(in data, source) || !IsCurrentControllerSender(info))
+            if (!_validator.ValidateSnapshot(this, in data, source, incoming: true) || !IsCurrentControllerSender(info))
                 return false;
 
             // Even a stale packet contributes to the clock estimate. Unstamped packets use arrival time.

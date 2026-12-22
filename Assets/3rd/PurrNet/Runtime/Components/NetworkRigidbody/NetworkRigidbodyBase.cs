@@ -421,7 +421,7 @@ namespace PurrNet
                 validatedServerAnchor = true;
             }
 
-            if (!validatedServerAnchor && !ValidateOutgoingSnapshot(in stateData, "initial observer state"))
+            if (!validatedServerAnchor && !_validator.ValidateSnapshot(this, in stateData, "initial observer state", incoming: false))
                 return;
 
             SendInitialStateToObserver(target, stateData, GetCurrentSettings());
@@ -561,7 +561,7 @@ namespace PurrNet
                 sequence = _ordering.NextSourceSequence()
             };
 
-            if (ValidateOutgoingSnapshot(in stateData, "controller adoption"))
+            if (_validator.ValidateSnapshot(this, in stateData, "controller adoption", incoming: false))
                 SendStateToServer(stateData);
         }
 
@@ -613,7 +613,7 @@ namespace PurrNet
 
             if (!IsCurrentRigidbodyStateFinite())
             {
-                ValidateLocalStateForSync("controller tick");
+                _validator.ValidateLocal(this, "controller tick", out _);
                 return;
             }
 
@@ -633,7 +633,7 @@ namespace PurrNet
             if (!hasBody)
                 return;
 
-            if (!ValidateLocalStateForSync("state send", out bool kinematicTeleport))
+            if (!_validator.ValidateLocal(this, "state send", out bool kinematicTeleport))
                 return;
 
             zeroVelocities |= kinematicTeleport;
@@ -662,7 +662,7 @@ namespace PurrNet
                 sequence = _ordering.NextSourceSequence()
             };
 
-            if (!ValidateOutgoingSnapshot(in stateData, reliable ? "reliable state" : "unreliable state"))
+            if (!_validator.ValidateSnapshot(this, in stateData, reliable ? "reliable state" : "unreliable state", incoming: false))
                 return;
 
             if (isServer)
@@ -1117,7 +1117,7 @@ namespace PurrNet
 
         private void PushSnapshot(RigidbodyStateData data, bool orderAlreadyAccepted = false)
         {
-            if (!ValidateIncomingSnapshot(in data, "snapshot"))
+            if (!_validator.ValidateSnapshot(this, in data, "snapshot", incoming: true))
                 return;
 
             if (!TryResolveReceivedParent(data.parent, data.positionFrame, out var parentTrs))
@@ -1647,7 +1647,7 @@ namespace PurrNet
         /// purely on the encoded <paramref name="frame"/> so it never depends on
         /// the parent reference resolving or on receiver-side state.
         /// </summary>
-        private double3 ExtractSyncPosition(RigidbodyPositionFrame frame, CompressedVector3 wirePos, double3 wireAbs)
+        internal double3 ExtractSyncPosition(RigidbodyPositionFrame frame, CompressedVector3 wirePos, double3 wireAbs)
         {
             return frame == RigidbodyPositionFrame.Absolute ? wireAbs : ToD3(wirePos);
         }
@@ -2207,7 +2207,7 @@ namespace PurrNet
             if (!hasBody)
                 return;
 
-            if (!ValidateIncomingSnapshot(in data, "initial observer state"))
+            if (!_validator.ValidateSnapshot(this, in data, "initial observer state", incoming: true))
                 return;
 
             ApplySettings(in settings);
@@ -2241,7 +2241,7 @@ namespace PurrNet
             if (!hasBody)
                 return;
 
-            if (!ValidateIncomingSnapshot(in data, "ownership handoff"))
+            if (!_validator.ValidateSnapshot(this, in data, "ownership handoff", incoming: true))
                 return;
 
             if (!TryResolveReceivedParent(data.parent, data.positionFrame, out var parentTrs))
