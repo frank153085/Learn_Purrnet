@@ -295,7 +295,7 @@ namespace PurrNet.Transports
         [SerializeField, HideInInspector] private string _roomName;
         [SerializeField, HideInInspector] private string _region;
         [SerializeField, HideInInspector] private string _host;
-        private string _relayRoomName;
+        private readonly RelayRoom _relay = new();
         [NonSerialized] private string _projectKeyOverride;
 
         [Header("Shared Settings")]
@@ -366,7 +366,7 @@ namespace PurrNet.Transports
         public bool hasProjectKey => !string.IsNullOrWhiteSpace(projectKey);
 
         /// <summary>The relay-side name of the current room (namespaced when a project key is set).</summary>
-        public string relayRoomName => string.IsNullOrEmpty(_relayRoomName) ? _roomName : _relayRoomName;
+        public string relayRoomName => _relay.NameOr(_roomName);
 
         /// <summary>
         /// The linked project's player count, relay traffic and any configured limits as the
@@ -387,9 +387,6 @@ namespace PurrNet.Transports
             else if (players.allowed > 0 && players.used >= players.allowed * 0.8)
                 PurrLogger.LogWarning($"[PurrTransport] Relay players near the project's limit: {usage}.");
         }
-
-        private static string RelayNameOf(string returned, string requested) =>
-            string.IsNullOrEmpty(returned) ? requested : returned;
 
         /// <summary>Attempt a direct connection when both players enable it. Configure before connecting.</summary>
         public bool attemptDirectConnection
@@ -482,48 +479,30 @@ namespace PurrNet.Transports
             _host = server.host;
         }
 
-        private bool _hasPreparedHostMigration;
-        private string _lastListenFailure;
-        private RelayServer _preparedHostMigrationServer;
-        private HostJoinInfo _preparedHostMigrationJoinInfo;
-        private string _preparedHostMigrationRoomName;
-
         public void PrepareHostMigration(RelayServer server, HostJoinInfo joinInfo, string roomName = null)
         {
-            _preparedHostMigrationServer = server;
-            _preparedHostMigrationJoinInfo = joinInfo;
-            _preparedHostMigrationRoomName = string.IsNullOrWhiteSpace(roomName) ? _roomName : roomName;
-            _hasPreparedHostMigration = true;
+            _relay.Prepare(server, joinInfo, string.IsNullOrWhiteSpace(roomName) ? _roomName : roomName);
         }
 
         /// <summary>True when a host migration claim is waiting for the next StartServer.</summary>
-        public bool hasPreparedHostMigration => _hasPreparedHostMigration;
+        public bool hasPreparedHostMigration => _relay.hasPreparedMigration;
 
         /// <summary>Drops a prepared host migration that will not be used.</summary>
-        public void CancelPreparedHostMigration()
-        {
-            _hasPreparedHostMigration = false;
-        }
-
-        // The secret this peer joined the room with; the relay accepts it as proof of membership for a claim.
-        private string currentRoomSecret =>
-            !string.IsNullOrEmpty(_clientJoinInfo.secret) ? _clientJoinInfo.secret : _hostJoinInfo.secret;
-
-        private int? _migrationGeneration;
+        public void CancelPreparedHostMigration() => _relay.CancelPreparation();
 
         /// <summary>
         /// The room's host migration generation as last seen when joining or claiming, or null when the relay does
         /// not report one. <see cref="ClaimHostMigrationAsync"/> passes it on by default, so a claim fails if
         /// someone else claimed the room in between.
         /// </summary>
-        public int? migrationGeneration => _migrationGeneration;
+        public int? migrationGeneration => _relay.generation;
 
         /// <summary>
         /// True once the relay of this room reported a migration generation, which relays with the host-connected
         /// claim guard and /migration/authorize do. Older relays still allow a lost-host claim but cannot
         /// authorize a handoff.
         /// </summary>
-        public bool relaySupportsHandoffAuthorization => _migrationGeneration.HasValue;
+        public bool relaySupportsHandoffAuthorization => _relay.generation.HasValue;
 
         /// <summary>Formats a player for the relay's promoted player field: the raw numeric id.</summary>
         public static string RelayPlayerId(PlayerID player) => player.id.value.ToString();
@@ -537,19 +516,19 @@ namespace PurrNet.Transports
             CancellationToken cancellationToken = default)
         {
             if (consensus) throw new InvalidOperationException("Consensus rooms have no player host to transfer.");
-            if (string.IsNullOrEmpty(_hostJoinInfo.secret))
+            if (string.IsNullOrEmpty(_relay.host.secret))
                 throw new InvalidOperationException("Only the host of a relay room can authorize a handoff.");
 
             try
             {
                 var authorized = await PurrTransportUtils.AuthorizeMigration(_masterServer, relayRoomName,
-                    _hostJoinInfo.secret, RelayPlayerId(nominatedPlayer), cancellationToken, projectKey);
-                _migrationGeneration = authorized.generation;
+                    _relay.host.secret, RelayPlayerId(nominatedPlayer), cancellationToken, projectKey);
+                _relay.RecordGeneration(authorized.generation);
                 return authorized.authorization;
             }
             catch (RelayMigrationRejectedException rejected) when (rejected.generation.HasValue)
             {
-                _migrationGeneration = rejected.generation;
+                _relay.RecordGeneration(rejected.generation.Value);
                 throw;
             }
         }
@@ -576,9 +555,7 @@ namespace PurrNet.Transports
             var joined = await PurrTransportUtils.Join(_masterServer, _roomName, cancellation, projectKey);
             cancellationToken.ThrowIfCancellationRequested();
 
-            _clientJoinInfo = joined;
-            _migrationGeneration = joined.hasMigrationGeneration ? joined.migrationGeneration : null;
-            _relayRoomName = RelayNameOf(joined.roomName, _roomName);
+            _relay.RememberJoin(joined, _roomName);
         }
 
         /// <summary>
@@ -595,7 +572,7 @@ namespace PurrNet.Transports
             string authorization = null, CancellationToken cancellationToken = default)
         {
             if (consensus) throw new InvalidOperationException("Consensus rooms have no player host to transfer.");
-            var secret = string.IsNullOrEmpty(authorization) ? currentRoomSecret : authorization;
+            var secret = _relay.ClaimSecret(authorization);
             if (string.IsNullOrEmpty(secret))
                 throw new InvalidOperationException("This PurrTransport never joined a relay room, so it cannot claim one.");
 
@@ -604,15 +581,15 @@ namespace PurrNet.Transports
             try
             {
                 claimed = await PurrTransportUtils.ClaimMigration(_masterServer, relayRoomName, secret,
-                    RelayPlayerId(promotedPlayer), expectedGeneration ?? _migrationGeneration, cancellationToken, projectKey);
+                    RelayPlayerId(promotedPlayer), expectedGeneration ?? _relay.generation, cancellationToken, projectKey);
             }
             catch (RelayMigrationRejectedException rejected) when (rejected.generation.HasValue)
             {
                 // A refusal still tells the current generation, so a retry fences against the right one.
-                _migrationGeneration = rejected.generation;
+                _relay.RecordGeneration(rejected.generation.Value);
                 throw;
             }
-            _migrationGeneration = claimed.generation;
+            _relay.RecordGeneration(claimed.generation);
 
             PrepareHostMigration(
                 new RelayServer { host = string.IsNullOrEmpty(claimed.host) ? _host : claimed.host, region = _region },
@@ -889,31 +866,11 @@ namespace PurrNet.Transports
         }
 #endif
 
-        readonly List<CancellationTokenSource> _cancellationTokenSourcesServer = new List<CancellationTokenSource>();
-        readonly List<CancellationTokenSource> _cancellationTokenSourcesClient = new List<CancellationTokenSource>();
-
-        private void CancelAll(bool asServer)
-        {
-            var sources = asServer ? _cancellationTokenSourcesServer : _cancellationTokenSourcesClient;
-            for (var i = 0; i < sources.Count; i++)
-                sources[i].Cancel();
-            sources.Clear();
-        }
-
-        private void AddCancellation(CancellationTokenSource token, bool asServer)
-        {
-            if (asServer)
-                _cancellationTokenSourcesServer.Add(token);
-            else _cancellationTokenSourcesClient.Add(token);
-        }
-
         protected override void StartClientInternal()
         {
             Connect(null, 0);
         }
 
-        private EventBasedNetListener _serverListener;
-        private EventBasedNetListener _clientListener;
         private NetManager _udpClient;
         private NetManager _udpServer;
 
@@ -922,8 +879,6 @@ namespace PurrNet.Transports
         private NetPeer _relayServerPeer;
         private NetPeer _relayClientPeer;
 
-        private EventBasedNatPunchListener _clientNatListener;
-        private EventBasedNatPunchListener _serverNatListener;
         private IPEndPoint _relayUdpEndPoint;
 
         private readonly HostNatState _hostNat = new();
@@ -964,76 +919,62 @@ namespace PurrNet.Transports
         private void OnEnable()
         {
             InitializeHostingMode();
-            _serverListener = new EventBasedNetListener();
-            _clientListener = new EventBasedNetListener();
+            var serverListener = new EventBasedNetListener();
+            var clientListener = new EventBasedNetListener();
+            _udpClient = CreateUdpManager(clientListener);
+            _udpServer = CreateUdpManager(serverListener);
 
-            _udpClient = new NetManager(_clientListener)
-            {
-                UnconnectedMessagesEnabled = true,
-                PingInterval = 900,
-                AutoRecycle = true,
-                EnableStatistics = false,
-                IPv6Enabled = false,
-                ReliableRepairs = true,
-                UseNativeSockets = true,
-                DisconnectTimeout = Mathf.RoundToInt(_timeoutInSeconds * 1000)
-            };
+            clientListener.PeerConnectedEvent += OnClientOrPipeConnectedUDP;
+            clientListener.PeerDisconnectedEvent += OnClientOrPipeDisconnectedUDP;
+            clientListener.NetworkReceiveEvent += OnClientOrPipeDataUDP;
 
-            _udpServer = new NetManager(_serverListener)
-            {
-                UnconnectedMessagesEnabled = true,
-                PingInterval = 900,
-                AutoRecycle = true,
-                EnableStatistics = false,
-                IPv6Enabled = false,
-                ReliableRepairs = true,
-                UseNativeSockets = true,
-                DisconnectTimeout = Mathf.RoundToInt(_timeoutInSeconds * 1000)
-            };
+            serverListener.PeerConnectedEvent += OnHostConnectedUDP;
+            serverListener.PeerDisconnectedEvent += OnHostDisconnectedUDP;
+            serverListener.NetworkReceiveEvent += OnHostDataUDP;
+            serverListener.ConnectionRequestEvent += OnServerConnectionRequestUDP;
 
-            _clientListener.PeerConnectedEvent += OnClientOrPipeConnectedUDP;
-            _clientListener.PeerDisconnectedEvent += OnClientOrPipeDisconnectedUDP;
-            _clientListener.NetworkReceiveEvent += OnClientOrPipeDataUDP;
-
-            _serverListener.PeerConnectedEvent += OnHostConnectedUDP;
-            _serverListener.PeerDisconnectedEvent += OnHostDisconnectedUDP;
-            _serverListener.NetworkReceiveEvent += OnHostDataUDP;
-            _serverListener.ConnectionRequestEvent += OnServerConnectionRequestUDP;
-
-            _clientNatListener = new EventBasedNatPunchListener();
-            _clientNatListener.NatIntroductionSuccess += OnClientNatPunchSuccess;
+            var clientNatListener = new EventBasedNatPunchListener();
+            clientNatListener.NatIntroductionSuccess += OnClientNatPunchSuccess;
             _udpClient.NatPunchModule.UnsyncedEvents = false;
-            _udpClient.NatPunchModule.Init(_clientNatListener);
+            _udpClient.NatPunchModule.Init(clientNatListener);
 
-            _serverNatListener = new EventBasedNatPunchListener();
-            _serverNatListener.NatIntroductionSuccess += OnServerNatPunchSuccess;
+            var serverNatListener = new EventBasedNatPunchListener();
+            serverNatListener.NatIntroductionSuccess += OnServerNatPunchSuccess;
             _udpServer.NatPunchModule.UnsyncedEvents = false;
-            _udpServer.NatPunchModule.Init(_serverNatListener);
+            _udpServer.NatPunchModule.Init(serverNatListener);
 
             ApplySimulationSettings();
         }
 
+        private NetManager CreateUdpManager(EventBasedNetListener listener) => new NetManager(listener)
+        {
+            UnconnectedMessagesEnabled = true,
+            PingInterval = 900,
+            AutoRecycle = true,
+            EnableStatistics = false,
+            IPv6Enabled = false,
+            ReliableRepairs = true,
+            UseNativeSockets = true,
+            DisconnectTimeout = Mathf.RoundToInt(_timeoutInSeconds * 1000)
+        };
+
         private void ApplySimulationSettings()
         {
             bool apply = _networkSimulation.ShouldApply();
+            ApplySimulationSettings(_udpClient, apply);
+            ApplySimulationSettings(_udpServer, apply);
+        }
 
-            if (_udpClient != null)
-            {
-                _udpClient.SimulateLatency = apply && _networkSimulation.simulateLatency;
-                _udpClient.SimulationMinLatency = _networkSimulation.minLatency;
-                _udpClient.SimulationMaxLatency = _networkSimulation.maxLatency;
-                _udpClient.SimulatePacketLoss = apply && _networkSimulation.simulatePacketLoss;
-                _udpClient.SimulationPacketLossChance = _networkSimulation.packetLossChance;
-            }
+        private void ApplySimulationSettings(NetManager manager, bool apply)
+        {
+            if (manager == null)
+                return;
 
-            if (_udpServer != null)
-            {
-                _udpServer.SimulateLatency = apply && _networkSimulation.simulateLatency;
-                _udpServer.SimulationMinLatency = _networkSimulation.minLatency;
-                _udpServer.SimulationMaxLatency = _networkSimulation.maxLatency;
-                _udpServer.SimulatePacketLoss = apply && _networkSimulation.simulatePacketLoss;
-                _udpServer.SimulationPacketLossChance = _networkSimulation.packetLossChance;
-            }
+            manager.SimulateLatency = apply && _networkSimulation.simulateLatency;
+            manager.SimulationMinLatency = _networkSimulation.minLatency;
+            manager.SimulationMaxLatency = _networkSimulation.maxLatency;
+            manager.SimulatePacketLoss = apply && _networkSimulation.simulatePacketLoss;
+            manager.SimulationPacketLossChance = _networkSimulation.packetLossChance;
         }
 
         private void CleanupUdp()
@@ -1051,9 +992,6 @@ namespace PurrNet.Transports
 
         /// <summary>Whether the local client's connection to the relay uses WebRTC.</summary>
         public bool clientUsesWebRtc => consensus ? clientConnectionProtocol == ConnectionProtocol.WebRTC : _client?.isWebRtc == true;
-        private HostJoinInfo _hostJoinInfo;
-        private string _hostJoinKey;
-        private int _listenAttempts;
         private string hostJoinKey => $"{_host}|{_roomName}|{projectKey}";
         readonly TcpConfig _tcpConfig = new(noDelay: true, sendTimeout: 0, receiveTimeout: 0);
 
@@ -1097,8 +1035,7 @@ namespace PurrNet.Transports
             switch (type)
             {
                 case SERVER_PACKET_TYPE.SERVER_AUTHENTICATED:
-                    _hasPreparedHostMigration = false;
-                    _lastListenFailure = null;
+                    _relay.HostAuthenticated();
                     listenerState = ConnectionState.Connected;
                     break;
                 case SERVER_PACKET_TYPE.SERVER_AUTHENTICATION_FAILED:
@@ -1365,21 +1302,24 @@ namespace PurrNet.Transports
             }
         }
 
-        private void OnHostConnected()
+        private byte[] BuildSignIn(bool asServer, bool udp)
         {
-            var authenticate = new ClientAuthenticate()
+            var authenticate = new ClientAuthenticate
             {
                 roomName = relayRoomName,
-                clientSecret = _hostJoinInfo.secret,
-                webRtcP2P = webRtcP2PAvailable && hostUsesWebRtc,
+                clientSecret = asServer ? _relay.host.secret : _relay.client.secret,
+                nat = udp && (asServer ? serverNatEnabled : clientNatEnabled),
+                webRtcP2P = webRtcP2PAvailable && (udp || (asServer ? hostUsesWebRtc : clientUsesWebRtc)),
                 build = SignInValue(relaySignInBuild),
                 tag = SignInValue(relaySignInTag),
-                hostView = true
+                hostView = asServer
             };
+            return Encoding.UTF8.GetBytes(JsonUtility.ToJson(authenticate));
+        }
 
-            string json = JsonUtility.ToJson(authenticate);
-            var data = Encoding.UTF8.GetBytes(json);
-
+        private void OnHostConnected()
+        {
+            var data = BuildSignIn(asServer: true, udp: false);
             _server.Send(data);
         }
 
@@ -1398,55 +1338,19 @@ namespace PurrNet.Transports
                 return;
             }
 
-            var authenticate = new ClientAuthenticate()
-            {
-                roomName = relayRoomName,
-                clientSecret = _hostJoinInfo.secret,
-                nat = serverNatEnabled,
-                webRtcP2P = webRtcP2PAvailable,
-                build = SignInValue(relaySignInBuild),
-                tag = SignInValue(relaySignInTag),
-                hostView = true
-            };
-
-            string json = JsonUtility.ToJson(authenticate);
-            var data = Encoding.UTF8.GetBytes(json);
-
+            var data = BuildSignIn(asServer: true, udp: true);
             peer.Send(data, DeliveryMethod.ReliableOrdered);
         }
 
         private void OnClientConnected()
         {
-            var authenticate = new ClientAuthenticate()
-            {
-                roomName = relayRoomName,
-                clientSecret = _clientJoinInfo.secret,
-                webRtcP2P = webRtcP2PAvailable && clientUsesWebRtc,
-                build = SignInValue(relaySignInBuild),
-                tag = SignInValue(relaySignInTag)
-            };
-
-            string json = JsonUtility.ToJson(authenticate);
-            var data = Encoding.UTF8.GetBytes(json);
-
+            var data = BuildSignIn(asServer: false, udp: false);
             _client.Send(data);
         }
 
         private void OnClientConnectedUDP(NetPeer peer)
         {
-            var authenticate = new ClientAuthenticate
-            {
-                roomName = relayRoomName,
-                clientSecret = _clientJoinInfo.secret,
-                nat = clientNatEnabled,
-                webRtcP2P = webRtcP2PAvailable,
-                build = SignInValue(relaySignInBuild),
-                tag = SignInValue(relaySignInTag)
-            };
-
-            string json = JsonUtility.ToJson(authenticate);
-            var data = Encoding.UTF8.GetBytes(json);
-
+            var data = BuildSignIn(asServer: false, udp: true);
             peer.Send(data, DeliveryMethod.ReliableOrdered);
         }
 
@@ -1500,7 +1404,7 @@ namespace PurrNet.Transports
 
             // StopListening cancels this: an attempt that finishes after that must not touch the one that replaced it.
             var token = new CancellationTokenSource();
-            var attempt = ++_listenAttempts;
+            var attempt = _relay.BeginListen();
             try
             {
                 if (listenerState != ConnectionState.Disconnected)
@@ -1509,7 +1413,7 @@ namespace PurrNet.Transports
                 listenerState = ConnectionState.Connecting;
 
                 // Made up before anything is waited for, so roomName already says it when Listen returns.
-                bool discovered = localDiscovery && !_hasPreparedHostMigration;
+                bool discovered = localDiscovery && !_relay.hasPreparedMigration;
                 if (discovered)
                     NewLocalRoom();
 
@@ -1522,19 +1426,9 @@ namespace PurrNet.Transports
 
                 try
                 {
-                    AddCancellation(token, true);
+                    _relay.Track(token, true);
 
-                    if (_hasPreparedHostMigration)
-                    {
-                        if (!string.IsNullOrWhiteSpace(_preparedHostMigrationRoomName))
-                            _roomName = _preparedHostMigrationRoomName;
-
-                        SetServer(_preparedHostMigrationServer);
-                        _hostJoinInfo = _preparedHostMigrationJoinInfo;
-                        _relayRoomName = RelayNameOf(_hostJoinInfo.roomName, _roomName);
-                        NoteRelayUsage(_hostJoinInfo.usage);
-                    }
-                    else
+                    if (!_relay.TryUsePreparedHost(this))
                     {
                         if (!hasRegionAndHost)
                         {
@@ -1552,7 +1446,7 @@ namespace PurrNet.Transports
                                 return;
                         }
 
-                        bool roomExists = _hostJoinKey == hostJoinKey &&
+                        bool roomExists = _relay.CanReuse(hostJoinKey) &&
                                           await PurrTransportUtils.RoomExistsAsync(_masterServer, _roomName, projectKey);
                         if (token.IsCancellationRequested)
                             return;
@@ -1563,28 +1457,18 @@ namespace PurrNet.Transports
                             var joinInfo = await PurrTransportUtils.Alloc(_masterServer, _region, _roomName, token, projectKey);
                             if (token.IsCancellationRequested)
                             {
-                                // Stopped but not replaced: remember the room, so the next attempt reuses it.
-                                if (attempt == _listenAttempts && joinKey == hostJoinKey)
-                                {
-                                    _hostJoinInfo = joinInfo;
-                                    _hostJoinKey = joinKey;
-                                    if (clientState == ConnectionState.Disconnected)
-                                        _migrationGeneration = joinInfo.hasMigrationGeneration ? joinInfo.migrationGeneration : null;
-                                }
+                                _relay.RememberCancelledAllocation(this, attempt, joinKey, joinInfo);
                                 return;
                             }
 
-                            _hostJoinInfo = joinInfo;
-                            _migrationGeneration = _hostJoinInfo.hasMigrationGeneration
-                                ? _hostJoinInfo.migrationGeneration
-                                : null;
-                            NoteRelayUsage(_hostJoinInfo.usage);
+                            _relay.RememberAllocation(joinInfo);
+                            NoteRelayUsage(_relay.host.usage);
                         }
 
-                        _relayRoomName = RelayNameOf(_hostJoinInfo.roomName, _roomName);
+                        _relay.SetHostRoomName(_roomName);
                     }
 
-                    _hostJoinKey = hostJoinKey;
+                    _relay.RememberHostKey(hostJoinKey);
 
                     if (token.IsCancellationRequested)
                         return;
@@ -1600,7 +1484,7 @@ namespace PurrNet.Transports
                             return;
                         var ipv4 = addresses.FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork)
                                    ?? IPAddress.Any;
-                        _relayUdpEndPoint = new IPEndPoint(ipv4, _hostJoinInfo.udpPortV2);
+                        _relayUdpEndPoint = new IPEndPoint(ipv4, _relay.host.udpPortV2);
                         _relayServerPeer = _udpServer.Connect(_relayUdpEndPoint, "PurrNet");
                     }
                     else
@@ -1608,14 +1492,14 @@ namespace PurrNet.Transports
                         _isUsingUDP = false;
                         var builder = new UriBuilder
                         {
-                            Scheme = _hostJoinInfo.ssl ? "wss" : "ws",
+                            Scheme = _relay.host.ssl ? "wss" : "ws",
                             Host = _host,
-                            Port = _hostJoinInfo.port,
+                            Port = _relay.host.port,
                             Query = string.Empty,
                             Path = string.Empty
                         };
 
-                        _server.Connect(builder.Uri, _hostJoinInfo.webRtcUrl);
+                        _server.Connect(builder.Uri, _relay.host.webRtcUrl);
                     }
                 }
                 catch (OperationCanceledException)
@@ -1633,23 +1517,14 @@ namespace PurrNet.Transports
                 catch (Exception e)
                 {
                     StopListening();
-                    ReportListenFailure(e);
+                    _relay.ReportListenFailure(e);
                 }
             }
             catch (Exception e)
             {
                 StopListening();
-                ReportListenFailure(e);
+                _relay.ReportListenFailure(e);
             }
-        }
-
-        private void ReportListenFailure(Exception e)
-        {
-            if (e.Message == _lastListenFailure)
-                return;
-
-            _lastListenFailure = e.Message;
-            PurrLogger.LogException(e);
         }
 
         private static void OnError(Exception obj)
@@ -1662,7 +1537,7 @@ namespace PurrNet.Transports
             ClearWebRtcPeers(true);
             _connections.Clear();
             _webRtcHostInbox.Clear();
-            CancelAll(true);
+            _relay.CancelRequests(true);
 
             if (_server != null)
             {
@@ -1696,7 +1571,7 @@ namespace PurrNet.Transports
             if (clientState != ConnectionState.Disconnected)
                 onDisconnected?.Invoke(default, DisconnectReason.ClientRequest, false);
 
-            CancelAll(false);
+            _relay.CancelRequests(false);
 
             if (_client != null)
             {
@@ -1718,8 +1593,6 @@ namespace PurrNet.Transports
             clientState = ConnectionState.Disconnected;
         }
 
-        private ClientJoinInfo _clientJoinInfo;
-
         public async void Connect(string ip, ushort port)
         {
             if (consensus)
@@ -1735,7 +1608,7 @@ namespace PurrNet.Transports
                 if (clientState != ConnectionState.Disconnected)
                     Disconnect();
 
-                AddCancellation(token, false);
+                _relay.Track(token, false);
                 clientState = ConnectionState.Connecting;
 
                 while (listenerState == ConnectionState.Connecting)
@@ -1763,10 +1636,8 @@ namespace PurrNet.Transports
                 if (token.IsCancellationRequested)
                     return;
 
-                _clientJoinInfo = joinInfo;
-                _migrationGeneration = _clientJoinInfo.hasMigrationGeneration ? _clientJoinInfo.migrationGeneration : null;
-                _relayRoomName = RelayNameOf(_clientJoinInfo.roomName, _roomName);
-                NoteRelayUsage(_clientJoinInfo.usage);
+                _relay.RememberJoin(joinInfo, _roomName);
+                NoteRelayUsage(_relay.client.usage);
 
                 if (Application.platform != RuntimePlatform.WebGLPlayer)
                 {
@@ -1774,14 +1645,14 @@ namespace PurrNet.Transports
                     _udpClient.NatPunchEnabled = attemptDirectConnection;
                     _udpClient.StartInManualMode(0);
 
-                    var addresses = await Dns.GetHostAddressesAsync(_clientJoinInfo.host);
+                    var addresses = await Dns.GetHostAddressesAsync(_relay.client.host);
                     if (token.IsCancellationRequested)
                         return;
 
                     var ipv4 = addresses.FirstOrDefault(ipArd => ipArd.AddressFamily == AddressFamily.InterNetwork)
                                ?? IPAddress.Any;
 
-                    _relayUdpEndPoint = new IPEndPoint(ipv4, _clientJoinInfo.udpPortV2);
+                    _relayUdpEndPoint = new IPEndPoint(ipv4, _relay.client.udpPortV2);
                     _relayClientPeer = _udpClient.Connect(_relayUdpEndPoint, "PurrNet");
                 }
                 else
@@ -1789,12 +1660,12 @@ namespace PurrNet.Transports
                     _isUsingUDP = false;
                     var builder = new UriBuilder
                     {
-                        Scheme = _clientJoinInfo.ssl ? "wss" : "ws",
-                        Host = _clientJoinInfo.host,
-                        Port = _clientJoinInfo.port
+                        Scheme = _relay.client.ssl ? "wss" : "ws",
+                        Host = _relay.client.host,
+                        Port = _relay.client.port
                     };
 
-                    _client.Connect(builder.Uri, _clientJoinInfo.webRtcUrl);
+                    _client.Connect(builder.Uri, _relay.client.webRtcUrl);
                 }
             }
             catch (Exception) when (token.IsCancellationRequested)
@@ -1985,7 +1856,7 @@ namespace PurrNet.Transports
                 clientState = ConnectionState.Connecting;
 
                 var token = new CancellationTokenSource();
-                AddCancellation(token, false);
+                _relay.Track(token, false);
 
                 _client = PurrWebClient.Create(ushort.MaxValue, 5000, _tcpConfig);
                 _client.onConnect += OnPipeConnected;
@@ -2131,7 +2002,7 @@ namespace PurrNet.Transports
             _isPipeMode = false;
             _pipeConnId = 0;
 
-            CancelAll(false);
+            _relay.CancelRequests(false);
 
             if (_client != null)
             {
