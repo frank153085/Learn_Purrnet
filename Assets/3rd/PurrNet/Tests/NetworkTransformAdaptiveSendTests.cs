@@ -17,8 +17,7 @@ namespace PurrNet.Tests
             var go = new GameObject("Adaptive sender");
             go.SetActive(false);
             _transform = go.AddComponent<NetworkTransform>();
-            _transform.ntIndex = 0;
-            _transform.ntNid = new NetworkID(41);
+            _transform.registration.Register(null, false, 0, new NetworkID(41));
             _transform.SetSyncStrategy(new NetworkTransformSyncStrategy { breakRedundancy = 3 });
             _stream = new NTUnreliableSendStream();
             _peer = new NTUnreliableSendStream();
@@ -69,7 +68,7 @@ namespace PurrNet.Tests
         public void HoldingAReconstructibleEntryLeavesBothPeersOnTheSameHistory()
         {
             // Choose a non-anchor tick outside this object's staggered refresh slot.
-            ushort tick = (ushort)((_transform.ntNid.GetHashCode() & 1) == 0 ? 1 : 2);
+            ushort tick = (ushort)((_transform.registration.id.GetHashCode() & 1) == 0 ? 1 : 2);
             Assert.IsTrue(Advance((ushort)(tick - 1)));
             _lastWrite.restConfirmed = true;
             _peer.SetAdaptive(_transform, _lastWrite);

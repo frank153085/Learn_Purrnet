@@ -109,7 +109,7 @@ namespace PurrNet.Modules
                 for (int i = 0; i < pending.Count;)
                 {
                     var nt = pending[i];
-                    if (nt is null || nt.GetNTIndex(asServer) < 0)
+                    if (nt is null || nt.registration.GetIndex(asServer) < 0)
                     {
                         pending.RemoveAt(i);
                         continue;
@@ -118,8 +118,7 @@ namespace PurrNet.Modules
                     if (nt.adaptiveDebugDumpEnabled)
                         return false;
 
-                    var nid = nt.ntNid;
-                    ref var baseline = ref stream.baselines[nt.GetNTIndex(stream.asServer)];
+                    ref var baseline = ref stream.baselines[nt.registration.GetIndex(stream.asServer)];
                     uint epoch = nt.sendGenEpoch;
                     bool hasAcked = baseline.has && baseline.genEpoch == epoch;
 
@@ -150,7 +149,7 @@ namespace PurrNet.Modules
                                     nt.CanDeltaAgainst(baseline.state);
 
                     ref var key = ref _keys[keyCount++];
-                    key.nid = nid;
+                    key.nid = nt.registration.id;
 
                     if (canDelta)
                     {
@@ -202,7 +201,7 @@ namespace PurrNet.Modules
             // byte-identical for this stream.
             public NTSharePacket FindSharePacket(NTUnreliableSendStream stream, int start, int keyCount)
             {
-                int head = stream.pending[start].GetNTIndex(_module._asServer);
+                int head = stream.pending[start].registration.GetIndex(_module._asServer);
                 if (head >= _headPass.Length || _headPass[head] != _pass)
                     return null;
 
@@ -258,7 +257,7 @@ namespace PurrNet.Modules
 
                 System.Array.Copy(_keys, start, record.keys, 0, keyCount);
 
-                int head = stream.pending[start].GetNTIndex(_module._asServer);
+                int head = stream.pending[start].registration.GetIndex(_module._asServer);
                 if (head >= _headPass.Length)
                 {
                     int size = System.Math.Max(head + 1, _headPass.Length * 2);

@@ -515,7 +515,7 @@ namespace PurrNet
             _cachedConnectedOwner = hasConnectedOwner;
             ReCacheIsController();
             BumpSendGen();
-            ntServerModule?.ControllerChanged(this);
+            registration.server?.ControllerChanged(this);
 
             if (asServer)
                 ResetUnreliableRecvState();
@@ -655,14 +655,14 @@ namespace PurrNet
             if (!networkManager || !id.HasValue)
                 return;
 
-            var registered = isServer ? ntServerModule : ntClientModule;
+            var registered = isServer ? registration.server : registration.client;
             if (registered != null)
             {
                 registered.InvalidateSendBaseline(player, this, enqueue);
                 return;
             }
 
-            if (GetNTIndex(isServer) < 0)
+            if (registration.GetIndex(isServer) < 0)
                 return;
 
             if (networkManager.TryGetModule<NetworkTransformFactory>(isServer, out var factory) &&
@@ -1068,36 +1068,7 @@ namespace PurrNet
 
         internal NTRecvHistory unreliableRecvHistory;
 
-        internal int ntIndex = -1;
-
-        internal NetworkID ntNid;
-
-        internal bool ntRegistered;
-
-        // Bumped on every registration so in-flight entries of a previous one are ignored.
-        internal uint ntLife;
-
-        internal int ntServerIndex = -1;
-
-        // The modules this transform is registered with, so per-observer callbacks skip the lookups.
-        internal NetworkTransformModule ntServerModule;
-        internal NetworkTransformModule ntClientModule;
-
-        internal int GetNTIndex(bool asServer) => asServer ? ntServerIndex : ntIndex;
-
-        internal void SetNTIndex(bool asServer, int index)
-        {
-            if (asServer)
-                ntServerIndex = index;
-            else
-                ntIndex = index;
-        }
-
-        internal void PromoteNTRegistrationToServer()
-        {
-            ntServerIndex = ntIndex;
-            ntIndex = -1;
-        }
+        [NonSerialized] internal NetworkTransformRegistration registration = NetworkTransformRegistration.Empty;
 
         private void BumpSendGen()
         {
@@ -1811,7 +1782,7 @@ namespace PurrNet
         {
             _cachedConnectedOwner = false;
             BumpSendGen();
-            ntServerModule?.ControllerChanged(this);
+            registration.server?.ControllerChanged(this);
             if (isServer)
                 ResetUnreliableRecvState();
             var wasController = _cachedIsController;

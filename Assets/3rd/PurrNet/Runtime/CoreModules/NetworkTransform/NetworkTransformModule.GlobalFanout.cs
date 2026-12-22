@@ -153,7 +153,7 @@ namespace PurrNet.Modules
                     if (!x.has || !y.has || x.tick != y.tick || x.gen != y.gen || x.genEpoch != y.genEpoch ||
                         x.revision != y.revision || !VelocityEquals(x.velocity, y.velocity) || !x.state.Equals(y.state))
                         continue;
-                    if (peer.generationOverrides.Count > 0 && peer.generationOverrides.ContainsKey(nt.ntNid))
+                    if (peer.generationOverrides.Count > 0 && peer.generationOverrides.ContainsKey(nt.registration.id))
                         continue;
                     if (peer.pendingByIndex[i] && !g.pendingByIndex[i])
                         continue;
@@ -192,7 +192,7 @@ namespace PurrNet.Modules
             // controls it changes; until then its changes are queued by QueueChangedExceptions alone.
             public bool StaysDemoted(NetworkTransform nt, PlayerID localPlayer)
             {
-                int index = nt.GetNTIndex(_module._asServer);
+                int index = nt.registration.GetIndex(_module._asServer);
                 if (index < 0 || index >= _mixed.Length || !_mixed[index])
                     return false;
 
@@ -229,7 +229,7 @@ namespace PurrNet.Modules
                     System.Array.Resize(ref _changed, _module._byIndex.Count);
                 for (int i = 0; i < changed.Count; i++)
                 {
-                    int index = changed[i].GetNTIndex(_module._asServer);
+                    int index = changed[i].registration.GetIndex(_module._asServer);
                     if (index >= 0 && index < _changed.Length)
                         _changed[index] = true;
                 }
@@ -255,7 +255,7 @@ namespace PurrNet.Modules
                         for (int i = 0; i < changed.Count; i++)
                         {
                             var nt = changed[i];
-                            int index = nt.GetNTIndex(_module._asServer);
+                            int index = nt.registration.GetIndex(_module._asServer);
                             if (peer.IsOverridden(index) && !peer.pendingByIndex[index])
                                 AddPending(peer, nt);
                         }
@@ -264,7 +264,7 @@ namespace PurrNet.Modules
 
                 for (int i = 0; i < changed.Count; i++)
                 {
-                    int index = changed[i].GetNTIndex(_module._asServer);
+                    int index = changed[i].registration.GetIndex(_module._asServer);
                     if (index >= 0 && index < _changed.Length)
                         _changed[index] = false;
                 }
@@ -344,14 +344,14 @@ namespace PurrNet.Modules
                 for (int d = 0; d < _demoted.Count; d++)
                 {
                     var nt = _demoted[d];
-                    int index = nt.GetNTIndex(_module._asServer);
+                    int index = nt.registration.GetIndex(_module._asServer);
                     foreach (var (player, peer) in _module._sendStreams)
                     {
                         if (peer.leader != g)
                             continue;
                         if (!_module.IsSendCandidate(nt, player, localPlayer))
                         {
-                            RemoveException(peer, index, nt.ntNid);
+                            RemoveException(peer, index, nt.registration.id);
                             continue;
                         }
 
@@ -361,7 +361,7 @@ namespace PurrNet.Modules
                             AddPending(peer, nt);
                     }
 
-                    RemovePending(g, nt.ntNid);
+                    RemovePending(g, nt.registration.id);
                     if (index < g.baselines.Length)
                     {
                         g.baselines[index] = default;
@@ -411,7 +411,7 @@ namespace PurrNet.Modules
                     var nt = _module._networkTransforms[i];
                     if (!_module.IsSendCandidate(nt, player, localPlayer))
                         continue;
-                    int index = nt.GetNTIndex(_module._asServer);
+                    int index = nt.registration.GetIndex(_module._asServer);
                     AddException(peer, index, hadState ? peer.baselines[index] : default(NTBaselineSlot));
                 }
 
@@ -471,10 +471,10 @@ namespace PurrNet.Modules
                             for (int e = 0; e < entries.Count; e++)
                             {
                                 var nt = entries[e].transform;
-                                if (!_module.IsLive(nt) || !nt.ntNid.Equals(entries[e].nid) || entries[e].life != nt.ntLife ||
+                                if (!_module.IsLive(nt) || !nt.registration.id.Equals(entries[e].nid) || entries[e].life != nt.registration.life ||
                                     (anchor.excluded != null && anchor.excluded.Contains(entries[e].nid)))
                                     continue;
-                                int index = nt.GetNTIndex(_module._asServer);
+                                int index = nt.registration.GetIndex(_module._asServer);
                                 if (peer.IsOverridden(index) || index >= g.baselines.Length ||
                                     !_module.IsSendCandidate(nt, player, localPlayer))
                                     continue;
@@ -540,7 +540,7 @@ namespace PurrNet.Modules
                         var nid = peer.tickInvalidations[i];
                         if (!_module.TryGetRegisteredTransform(nid, out var nt))
                             continue;
-                        int index = nt.GetNTIndex(_module._asServer);
+                        int index = nt.registration.GetIndex(_module._asServer);
                         if (_module.IsSendCandidate(nt, player, localPlayer))
                         {
                             // The registry lookup above already resolved the observer change.
@@ -743,7 +743,7 @@ namespace PurrNet.Modules
                     var nt = peer.pending[i];
                     if (!_module.IsLive(nt))
                         continue;
-                    int index = nt.GetNTIndex(_module._asServer);
+                    int index = nt.registration.GetIndex(_module._asServer);
                     if (!peer.IsOverridden(index))
                         continue;
                     _patches.Add((nt, _forcedSet.Remove(index)));
@@ -788,7 +788,7 @@ namespace PurrNet.Modules
                         if (!_module.IsSendCandidate(nt, player, localPlayer))
                             continue;
 
-                        var nid = nt.ntNid;
+                        var nid = nt.registration.id;
                         var writeResult = TryWriteEntry(nt, peer, _module._currentTick, lastDist, out var plan,
                             out var newLastDist, out var velocity, out var wireGen, out var wireGenEpoch, force);
 
@@ -835,7 +835,7 @@ namespace PurrNet.Modules
                             gen = wireGen,
                             genEpoch = wireGenEpoch,
                             revision = nt.capturedRevision,
-                            life = nt.ntLife,
+                            life = nt.registration.life,
                             transform = nt
                         });
                     }

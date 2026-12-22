@@ -337,13 +337,13 @@ namespace PurrNet.Modules
 
         public NTLastAdaptiveWrite GetAdaptive(NetworkTransform nt)
         {
-            int index = nt.GetNTIndex(asServer);
+            int index = nt.registration.GetIndex(asServer);
             return index >= 0 && index < adaptiveByIndex.Length ? adaptiveByIndex[index] : null;
         }
 
         public void SetAdaptive(NetworkTransform nt, NTLastAdaptiveWrite value)
         {
-            int index = nt.GetNTIndex(asServer);
+            int index = nt.registration.GetIndex(asServer);
             if (index >= 0 && index < adaptiveByIndex.Length)
                 SetAdaptiveAt(index, value);
         }
@@ -368,13 +368,13 @@ namespace PurrNet.Modules
 
         public bool IsPending(NetworkTransform nt)
         {
-            int index = nt.GetNTIndex(asServer);
+            int index = nt.registration.GetIndex(asServer);
             return index >= 0 && index < pendingByIndex.Length && pendingByIndex[index];
         }
 
         public void SetPending(NetworkTransform nt, bool value)
         {
-            int index = nt.GetNTIndex(asServer);
+            int index = nt.registration.GetIndex(asServer);
             if (index >= 0 && index < pendingByIndex.Length)
                 pendingByIndex[index] = value;
         }

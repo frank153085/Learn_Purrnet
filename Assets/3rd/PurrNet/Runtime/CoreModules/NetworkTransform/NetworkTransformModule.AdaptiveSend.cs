@@ -19,7 +19,7 @@ namespace PurrNet.Modules
                 return true;
             }
 
-            var nid = nt.ntNid;
+            var nid = nt.registration.id;
             bool breakWrite = false;
             bool brokeEarly = false;
             bool scheduledProbe = false;
