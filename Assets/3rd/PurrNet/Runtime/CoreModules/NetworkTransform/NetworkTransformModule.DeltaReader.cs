@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using PurrNet.Packing;
 
@@ -6,6 +5,12 @@ namespace PurrNet.Modules
 {
     public partial class NetworkTransformModule
     {
+        internal static bool IsValidEntryBounds(int bodyStart, int bodyLength, int packetEnd)
+        {
+            return bodyStart >= 0 && bodyStart <= packetEnd &&
+                   bodyLength > 0 && bodyLength <= packetEnd - bodyStart;
+        }
+
         // Header compression is chained within one packet. Entries skipped because
         // of a patch or a missing object still have to advance all three predictors.
         internal ref struct DeltaReader
@@ -65,34 +70,6 @@ namespace PurrNet.Modules
 
                 return _packet.positionInBits <= bodyEnd;
             }
-        }
-
-        private static void CommitDecodedPacket(NTUnreliableRecvStream stream,
-            in NetworkTransformUnreliableDelta data, List<NTUnreliableEntry> decoded)
-        {
-            if (data.patch)
-            {
-                stream.hasPatches = true;
-                stream.lastPatchTick = data.tick;
-            }
-
-            if (data.repair)
-                stream.sendsRepairs = true;
-
-            for (int i = 0; i < decoded.Count; i++)
-            {
-                var entry = decoded[i];
-                var history = entry.transform.unreliableRecvHistory ??= new NTRecvHistory();
-                history.Store(entry.tick, entry.state, entry.velocity, entry.gen, data.patch);
-
-                if (data.patch && stream.pendingNacks.TryGetValue(entry.nid, out var nackTick) &&
-                    nackTick == entry.tick)
-                    stream.pendingNacks.Remove(entry.nid);
-            }
-
-            ref var slot = ref stream.ring[data.seq % NTUnreliable.RING_SIZE];
-            slot = new NTUnreliableSlot { used = true, seq = data.seq };
-            stream.acks.Commit(data.tick);
         }
     }
 }

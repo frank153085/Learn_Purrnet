@@ -5,6 +5,35 @@ namespace PurrNet.Tests
 {
     public sealed class NetworkTransformReceiveStreamTests
     {
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ChangingServersDropsTheOldReceiveWindowsAndReleasesTheirSlots(bool promote)
+        {
+            var module = new NetworkTransformModule(null, null, null, default, null);
+            var peer = new PlayerID(17, false);
+            var server = module.GetRecvStream(PlayerID.Server);
+            var other = module.GetRecvStream(peer);
+            Assert.AreNotSame(server, other);
+            Assert.AreSame(server, module.GetRecvStream(PlayerID.Server));
+            server.acks.window.MarkReceived(0, out _);
+            server.acks.Commit(4);
+            server.clock.Sample(10, 1);
+            other.ring[2] = new NTUnreliableSlot { used = true, seq = 2 };
+
+            if (promote)
+                module.PromoteToServerModule();
+            else
+                module.TransferToNewServer();
+
+            var fresh = module.GetRecvStream(PlayerID.Server);
+            Assert.AreNotSame(server, fresh);
+            Assert.AreNotSame(other, module.GetRecvStream(peer));
+            Assert.IsFalse(other.ring[2].used);
+            Assert.IsFalse(fresh.acks.hasPending);
+            Assert.IsFalse(fresh.clock.initialized);
+            Assert.IsTrue(fresh.acks.window.MarkReceived(0, out _));
+        }
+
         [Test]
         public void SequenceWrapKeepsTheLastThirtyTwoPacketsAndRejectsDuplicates()
         {
