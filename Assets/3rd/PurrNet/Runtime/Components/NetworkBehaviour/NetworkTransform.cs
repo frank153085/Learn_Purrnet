@@ -15,7 +15,7 @@ namespace PurrNet
 {
     [AddComponentMenu("PurrNet/Network Transform")]
     [PackerDependencies(typeof(NetworkID), typeof(SceneID))]
-    public sealed class NetworkTransform : NetworkIdentity, INetworkTransform
+    public sealed partial class NetworkTransform : NetworkIdentity, INetworkTransform
     {
         public static INetworkTransformPositionTransform defaultPositionTransform { get; set; }
 
@@ -352,30 +352,8 @@ namespace PurrNet
         public Vector3 latestReadScale => _receive.latest.scale;
 
         private Transform _trs;
-#if UNITY_PHYSICS_3D
-        private Rigidbody _rb;
-        private bool _hasRigidbody;
-#endif
-#if UNITY_PHYSICS_2D
-        private Rigidbody2D _rb2d;
-        private bool _hasRigidbody2D;
-#endif
         private const float DEFAULT_POSITION_TOLERANCE = 1e-4f;
-        private const float POSE_VECTOR_EPSILON_SQR = DEFAULT_POSITION_TOLERANCE * DEFAULT_POSITION_TOLERANCE;
-#if UNITY_PHYSICS_2D
-        private const float RIGIDBODY_2D_ROTATION_EPSILON = 0.005f;
-#endif
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-        private Transform _networkPosePositionParent;
-        private Vector3 _networkPosePositionAnchor;
-        private bool _hasNetworkPoseAbsolute;
-        private double3 _networkPoseAbsolute;
-        private Transform _networkPoseRotationParent;
-        private Quaternion _networkPoseRotationAnchor;
-#endif
-#if UNITY_PHYSICS_3D
-        private CharacterController _controller;
-#endif
+        [NonSerialized] private ObserverPose _observerPose;
 
         public Vector3 position { get; private set; }
         public Quaternion rotation { get; private set; }
@@ -420,19 +398,7 @@ namespace PurrNet
             _onLateFixedUpdate = LateFixedUpdate;
 #endif
             _trs = transform;
-#if UNITY_PHYSICS_3D
-            _rb = GetComponent<Rigidbody>();
-            _hasRigidbody = _rb;
-            _controller = GetComponent<CharacterController>();
-#endif
-#if UNITY_PHYSICS_2D
-            _rb2d = GetComponent<Rigidbody2D>();
-            _hasRigidbody2D = _rb2d;
-#if UNITY_PHYSICS_3D
-            if (_hasRigidbody)
-                _hasRigidbody2D = false;
-#endif
-#endif
+            _observerPose.Bind(this);
             CacheCurrentPose();
         }
 
@@ -442,7 +408,7 @@ namespace PurrNet
             _resting = false;
             RegisterFrameUpdate();
 #if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-            if (hasBody)
+            if (_observerPose.hasBody)
                 _lateFixedUpdateHandle = UnityLatestUpdate.fixedUpdate.Add(_onLateFixedUpdate);
 #endif
 
@@ -490,24 +456,6 @@ namespace PurrNet
             _frameUpdateList = null;
             _frameUpdateHandle = PurrAction<Action>.InvalidHandle;
         }
-
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-        private bool hasBody
-        {
-            get
-            {
-#if UNITY_PHYSICS_3D
-                if (_hasRigidbody)
-                    return true;
-#endif
-#if UNITY_PHYSICS_2D
-                if (_hasRigidbody2D)
-                    return true;
-#endif
-                return false;
-            }
-        }
-#endif
 
         protected override void OnEarlySpawn()
         {
@@ -914,145 +862,7 @@ namespace PurrNet
             if (!isSpawned || _cachedIsController)
                 return;
 
-#if UNITY_PHYSICS_3D
-            StabilizeObserverRigidbody();
-#endif
-#if UNITY_PHYSICS_2D
-            StabilizeObserverRigidbody2D();
-#endif
-        }
-#endif
-
-#if UNITY_PHYSICS_3D
-        private void StabilizeObserverRigidbody()
-        {
-            if (_cachedIsController || !_hasRigidbody || !_rb)
-                return;
-
-            if (_resting && _rb.IsSleeping())
-                return;
-
-            var targetPosition = syncPosition ? ResolveNetworkPosePosition() : position;
-            var targetRotation = syncRotation ? ResolveNetworkPoseRotation() : rotation;
-
-            float positionTolerance = this.positionTolerance;
-            ApplyObserverRigidbodyPose(
-                _rb, syncPosition, targetPosition, syncRotation, targetRotation,
-                positionTolerance * positionTolerance, rotationTolerance);
-
-            if (_resting && !_rb.isKinematic)
-                _rb.Sleep();
-        }
-
-        internal static void ApplyObserverRigidbodyPose(
-            Rigidbody body, bool applyPosition, Vector3 targetPosition,
-            bool applyRotation, Quaternion targetRotation,
-            float positionToleranceSqr = POSE_VECTOR_EPSILON_SQR, float rotationTolerance = 0f)
-        {
-            if (!body)
-                return;
-
-            if (applyPosition)
-            {
-                if ((body.position - targetPosition).sqrMagnitude > positionToleranceSqr)
-                    body.position = targetPosition;
-            }
-
-            if (applyRotation)
-            {
-                if (HasRotationChanged(body.rotation, targetRotation, rotationTolerance))
-                    body.rotation = targetRotation;
-            }
-
-            if (body.isKinematic)
-                return;
-
-            if (applyPosition)
-            {
-                NetworkRigidbodyPhysics.SetLinearVelocity(body, Vector3.zero);
-
-                var accumulatedForce = body.GetAccumulatedForce();
-                body.AddForce(-accumulatedForce, ForceMode.Force);
-                if (body.useGravity)
-                    body.AddForce(-Physics.gravity, ForceMode.Acceleration);
-            }
-
-            if (applyRotation)
-            {
-                NetworkRigidbodyPhysics.SetAngularVelocity(body, Vector3.zero);
-
-                var accumulatedTorque = body.GetAccumulatedTorque();
-                body.AddTorque(-accumulatedTorque, ForceMode.Force);
-            }
-        }
-#endif
-
-#if UNITY_PHYSICS_2D
-        private void StabilizeObserverRigidbody2D()
-        {
-            if (_cachedIsController || !_hasRigidbody2D || !_rb2d)
-                return;
-
-            if (_resting && _rb2d.IsSleeping())
-                return;
-
-            var targetPosition = syncPosition ? ResolveNetworkPosePosition() : position;
-            var targetRotation = syncRotation ? ResolveNetworkPoseRotation() : rotation;
-
-            float positionTolerance = this.positionTolerance;
-            ApplyObserverRigidbodyPose(
-                _rb2d, syncPosition, targetPosition, syncRotation, targetRotation,
-                positionTolerance * positionTolerance, rotationTolerance);
-
-            if (_resting && _rb2d.bodyType == RigidbodyType2D.Dynamic)
-                _rb2d.Sleep();
-        }
-
-        private static void ApplyObserverRigidbodyPose(
-            Rigidbody2D body, bool applyPosition, Vector3 targetPosition,
-            bool applyRotation, Quaternion targetRotation,
-            float positionToleranceSqr = POSE_VECTOR_EPSILON_SQR, float rotationTolerance = 0f)
-        {
-            if (!body)
-                return;
-
-            if (applyPosition)
-            {
-                var worldPosition = new Vector2(targetPosition.x, targetPosition.y);
-                if ((body.position - worldPosition).sqrMagnitude > positionToleranceSqr)
-                    body.position = worldPosition;
-            }
-
-            if (applyRotation)
-            {
-                float worldRotation = targetRotation.eulerAngles.z;
-                if (Mathf.Abs(Mathf.DeltaAngle(body.rotation, worldRotation)) >
-                    Mathf.Max(rotationTolerance, RIGIDBODY_2D_ROTATION_EPSILON))
-                    body.rotation = worldRotation;
-            }
-
-            if (body.bodyType != RigidbodyType2D.Dynamic)
-                return;
-
-            if (applyPosition)
-            {
-                body.totalForce = Vector2.zero;
-#if UNITY_6000_0_OR_NEWER
-                body.linearVelocity = Vector2.zero;
-#else
-                body.velocity = Vector2.zero;
-#endif
-                if (!Mathf.Approximately(body.gravityScale, 0f))
-                    body.AddForce(
-                        -Physics2D.gravity * (body.gravityScale * body.mass),
-                        ForceMode2D.Force);
-            }
-
-            if (applyRotation)
-            {
-                body.angularVelocity = 0f;
-                body.totalTorque = 0f;
-            }
+            _observerPose.Stabilize(this);
         }
 #endif
 
@@ -1100,56 +910,10 @@ namespace PurrNet
             localScale = _trs.localScale;
 
 #if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-            CaptureNetworkPosePosition(position);
-            CaptureNetworkPoseRotation(rotation);
+            _observerPose.CapturePosition(this, position);
+            _observerPose.CaptureRotation(this, rotation);
 #endif
         }
-
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-        private void CaptureNetworkPosePosition(Vector3 worldPosition)
-        {
-            var nparent = _syncPosition == SyncMode.Local ? _trs.parent : null;
-            _networkPosePositionParent = nparent;
-            _networkPosePositionAnchor = nparent
-                ? nparent.InverseTransformPoint(worldPosition)
-                : worldPosition;
-            _hasNetworkPoseAbsolute = false;
-        }
-
-        private void CaptureNetworkPosePosition(in Vector3WithParent sample)
-        {
-            CaptureNetworkPosePosition(sample.position);
-            _hasNetworkPoseAbsolute = sample.TryGetAbsolute(out _networkPoseAbsolute);
-        }
-
-        private Vector3 ResolveNetworkPosePosition()
-        {
-            if (_hasNetworkPoseAbsolute && TryResolvePositionTransform(out var positionTrs))
-                return positionTrs.ToLocal(this, _networkPoseAbsolute);
-
-            var nparent = _networkPosePositionParent;
-            return _syncPosition == SyncMode.Local && nparent && _trs.parent == nparent
-                ? nparent.TransformPoint(_networkPosePositionAnchor)
-                : position;
-        }
-
-        private void CaptureNetworkPoseRotation(Quaternion worldRotation)
-        {
-            var nparent = _syncRotation == SyncMode.Local ? _trs.parent : null;
-            _networkPoseRotationParent = nparent;
-            _networkPoseRotationAnchor = nparent
-                ? Quaternion.Inverse(nparent.rotation) * worldRotation
-                : worldRotation;
-        }
-
-        private Quaternion ResolveNetworkPoseRotation()
-        {
-            var nparent = _networkPoseRotationParent;
-            return _syncRotation == SyncMode.Local && nparent && _trs.parent == nparent
-                ? nparent.rotation * _networkPoseRotationAnchor
-                : rotation;
-        }
-#endif
 
         private void UpdateNT()
         {
@@ -1160,7 +924,7 @@ namespace PurrNet
 
             if (!isLocalController)
             {
-                if (_resting && IsDynamicBody())
+                if (_resting && _observerPose.IsDynamicBody())
                     return;
 
                 if (_resting && IsRawPoseUnchanged())
@@ -1174,19 +938,6 @@ namespace PurrNet
 
             if (!isLocalController)
                 _resting = IsInterpolationSettled();
-        }
-
-        private bool IsDynamicBody()
-        {
-#if UNITY_PHYSICS_3D
-            if (_hasRigidbody && _rb && !_rb.isKinematic)
-                return true;
-#endif
-#if UNITY_PHYSICS_2D
-            if (_hasRigidbody2D && _rb2d && _rb2d.bodyType == RigidbodyType2D.Dynamic)
-                return true;
-#endif
-            return false;
         }
 
         private bool IsRawPoseUnchanged()
@@ -1221,133 +972,7 @@ namespace PurrNet
                    (!syncScale || _scale.bufferSize == 0);
         }
 
-        private void ApplyLerpedPosition()
-        {
-#if UNITY_PHYSICS_3D
-            bool hasRigidbody = _hasRigidbody && _rb;
-#endif
-#if UNITY_PHYSICS_2D
-            bool hasRigidbody2D = _hasRigidbody2D && _rb2d;
-#endif
-
-            var worldPos = position;
-            var worldRot = rotation;
-            float positionTolerance = this.positionTolerance;
-            float positionToleranceSqr = positionTolerance * positionTolerance;
-            float rotationTolerance = this.rotationTolerance;
-            bool applyTransformPosition = false;
-            bool applyTransformRotation = false;
-
-            if (syncPosition)
-            {
-                var positionSample = _position.Advance(Time.unscaledDeltaTime);
-                worldPos = positionSample.position;
-#if UNITY_PHYSICS_3D
-                if (hasRigidbody)
-                {
-                    if ((_rb.position - worldPos).sqrMagnitude > positionToleranceSqr)
-                        _rb.position = worldPos;
-                }
-#endif
-#if UNITY_PHYSICS_2D
-                if (hasRigidbody2D)
-                {
-                    var worldPosition2D = new Vector2(worldPos.x, worldPos.y);
-                    if ((_rb2d.position - worldPosition2D).sqrMagnitude > positionToleranceSqr)
-                        _rb2d.position = worldPosition2D;
-                }
-#endif
-                applyTransformPosition =
-                    (_trs.position - worldPos).sqrMagnitude > positionToleranceSqr;
-                position = worldPos;
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-                CaptureNetworkPosePosition(in positionSample);
-#endif
-            }
-
-            if (syncRotation)
-            {
-                worldRot = _rotation.Advance(Time.unscaledDeltaTime).rotation;
-#if UNITY_PHYSICS_3D
-                if (hasRigidbody)
-                {
-                    if (HasRotationChanged(_rb.rotation, worldRot, rotationTolerance))
-                        _rb.rotation = worldRot;
-                }
-#endif
-#if UNITY_PHYSICS_2D
-                if (hasRigidbody2D)
-                {
-                    float worldRotation2D = worldRot.eulerAngles.z;
-                    if (Mathf.Abs(Mathf.DeltaAngle(_rb2d.rotation, worldRotation2D)) >
-                        Mathf.Max(rotationTolerance, RIGIDBODY_2D_ROTATION_EPSILON))
-                        _rb2d.rotation = worldRotation2D;
-                }
-#endif
-                applyTransformRotation = HasRotationChanged(_trs.rotation, worldRot, rotationTolerance);
-                rotation = worldRot;
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-                CaptureNetworkPoseRotation(worldRot);
-#endif
-            }
-
-#if UNITY_PHYSICS_3D
-            bool syncController = !hasRigidbody && _characterControllerPatch &&
-                                  _controller && _controller.enabled && _controller.gameObject.activeInHierarchy;
-            if (syncController && applyTransformPosition)
-            {
-                // Toggling enabled recreates the controller and its trigger contacts every
-                // frame, including while standing still. Move keeps those contacts alive.
-                _controller.Move(worldPos - _trs.position);
-                applyTransformPosition =
-                    (_trs.position - worldPos).sqrMagnitude > positionToleranceSqr;
-            }
-            bool correctControllerPose = syncController && applyTransformPosition;
-#endif
-
-            switch (applyTransformPosition)
-            {
-                case true when applyTransformRotation:
-                    _trs.SetPositionAndRotation(worldPos, worldRot);
-                    break;
-                case true:
-                    _trs.position = worldPos;
-                    break;
-                default:
-                {
-                    if (applyTransformRotation)
-                        _trs.rotation = worldRot;
-                    break;
-                }
-            }
-
-            if (syncScale)
-            {
-                var worldScale = _scale.Advance(Time.unscaledDeltaTime).scale;
-                var parentTrs = _trs.parent;
-                var ls = parentTrs ? parentTrs.GetLocalScale(worldScale) : worldScale;
-                if (!_trs.localScale.Equals(ls))
-                    _trs.localScale = ls;
-                this.localScale = ls;
-            }
-
-#if UNITY_PHYSICS_3D
-            // An observer must still reach the received pose when Move clips against local
-            // geometry or ignores a small delta. Sync its corrected transform without
-            // disabling the controller or changing its collision/movement configuration.
-            if (correctControllerPose)
-                Physics.SyncTransforms();
-#endif
-        }
-
-        private static bool HasRotationChanged(Quaternion current, Quaternion target, float tolerance)
-        {
-            float dot = Mathf.Abs(Quaternion.Dot(current, target));
-            if (tolerance <= 0f)
-                return dot <= 0.999999f;
-            float cosHalf = Mathf.Cos(tolerance * 0.5f * Mathf.Deg2Rad);
-            return dot < cosHalf;
-        }
+        private void ApplyLerpedPosition() => _observerPose.Apply(this);
 
         private NetworkTransformData GetCurrentTransformData()
         {
