@@ -1556,92 +1556,9 @@ namespace PurrNet.Modules
                  (lastWrite.restConfirmed && lastWrite.redundancy == 0)))
                 return NTWriteResult.SkipAcked;
 
-            if (nt.hasSyncStrategy)
-            {
-                bool breakWrite = false;
-                bool brokeEarly = false;
-                bool scheduledProbe = false;
-                byte breakRedundancy = nt.activeStrategy?.breakRedundancy ?? NTUnreliable.BREAK_REDUNDANCY;
-
-                if (hasLastWrite)
-                {
-                    int sinceLastWrite = (short)(currentTick - lastWrite.tick);
-                    bool resting = lastWrite.revision == nt.capturedRevision;
-                    bool restGate = !resting || lastWrite.restConfirmed;
-
-                    if (sinceLastWrite >= 1 && restGate)
-                    {
-                        int spacing = nt.adaptiveSendSpacing;
-                        int refreshInterval = lastWrite.refreshInterval >= 2 && lastWrite.refreshInterval < spacing
-                            ? lastWrite.refreshInterval
-                            : spacing;
-
-                        bool canSkip = sinceLastWrite < spacing &&
-                                       nt.CanSkipCached(lastWrite, currentTick, current);
-                        bool refreshDue = ((uint)currentTick + (uint)nid.GetHashCode()) %
-                            (uint)refreshInterval == 0;
-
-                        // Baselines only move on anchor ticks, so an anchor must carry a resting
-                        // transform that has not completed yet, or a baseline that is getting old.
-                        bool anchorDue = NTUnreliable.IsAnchorTick(currentTick) &&
-                                         (!hasAcked || resting ||
-                                          (short)(currentTick - baseline.tick) >= NTUnreliable.ANCHOR_REFRESH_AGE);
-
-                        if (!force && canSkip && !refreshDue && !anchorDue && (lastWrite.redundancy == 0 ||
-                                                       sinceLastWrite < NTUnreliable.REDUNDANCY_INTERVAL))
-                            return NTWriteResult.Hold;
-
-                        breakWrite = !canSkip && lastWrite.redundancy == 0 &&
-                                     sinceLastWrite < spacing &&
-                                     sinceLastWrite > breakRedundancy;
-
-                        brokeEarly = !canSkip && sinceLastWrite < spacing;
-                        scheduledProbe = canSkip && refreshDue;
-                    }
-                }
-
-                if (!hasLastWrite)
-                {
-                    lastWrite = NTLastAdaptiveWrite.Rent();
-                    lastWrite.tick = currentTick;
-                    lastWrite.state = current;
-                    lastWrite.revision = nt.capturedRevision;
-                    stream.SetAdaptive(nt, lastWrite);
-                }
-                else if (lastWrite.tick != currentTick)
-                {
-                    lastWrite = Own(stream, nt, lastWrite);
-                    bool sameAsPrev = lastWrite.revision == nt.capturedRevision;
-                    bool restBreak = sameAsPrev && !lastWrite.restConfirmed;
-                    int spacing = nt.adaptiveSendSpacing;
-
-                    if (brokeEarly)
-                    {
-                        int observed = (short)(currentTick - lastWrite.tick) - 1;
-                        lastWrite.refreshInterval = (byte)(observed < 2 ? 2 : observed > spacing ? spacing : observed);
-                    }
-                    else if (scheduledProbe && lastWrite.refreshInterval >= 2 && lastWrite.refreshInterval < spacing)
-                    {
-                        lastWrite.refreshInterval++;
-                    }
-
-                    lastWrite.prevPrevTick = lastWrite.prevTick;
-                    lastWrite.prevPrevState = lastWrite.prevState;
-                    lastWrite.hasPrevPrev = lastWrite.hasPrev;
-
-                    lastWrite.prevTick = lastWrite.tick;
-                    lastWrite.prevState = lastWrite.state;
-                    lastWrite.hasPrev = true;
-
-                    lastWrite.tick = currentTick;
-                    lastWrite.state = current;
-                    lastWrite.revision = nt.capturedRevision;
-                    lastWrite.restConfirmed = sameAsPrev;
-                    lastWrite.redundancy = breakWrite || restBreak
-                        ? breakRedundancy
-                        : (byte)(lastWrite.redundancy > 0 ? lastWrite.redundancy - 1 : 0);
-                }
-            }
+            if (nt.hasSyncStrategy &&
+                !TryAdvanceAdaptive(nt, stream, currentTick, in baseline, hasAcked, force, ref lastWrite))
+                return NTWriteResult.Hold;
 
             int tickDist = hasAcked ? (short)(currentTick - baseline.tick) : 0;
             int dist = tickDist;
@@ -1682,32 +1599,10 @@ namespace PurrNet.Modules
                 plan.bits = 9 + stateBits.positionInBits;
 
                 if (nt.hasSyncStrategy && lastWrite != null)
-                {
-                    lastWrite = Own(stream, nt, lastWrite);
-                    lastWrite.tick = currentTick;
-                    lastWrite.state = current;
-                    lastWrite.revision = nt.capturedRevision;
-                    lastWrite.hasPrev = false;
-                    lastWrite.hasPrevPrev = false;
-                    lastWrite.restConfirmed = true;
-                    lastWrite.redundancy = 0;
-                    lastWrite.refreshInterval = 0;
-                }
+                    ResetAdaptiveAfterAbsolute(nt, stream, currentTick, lastWrite);
             }
 
             return NTWriteResult.Written;
-        }
-
-        internal static NTLastAdaptiveWrite Own(NTUnreliableSendStream stream, NetworkTransform nt,
-            NTLastAdaptiveWrite write)
-        {
-            if (write.refs <= 1)
-                return write;
-
-            var owned = NTLastAdaptiveWrite.Rent();
-            owned.CopyFrom(write);
-            stream.SetAdaptive(nt, owned);
-            return owned;
         }
 
         private void FlushUnreliablePacket(PlayerID player, NTUnreliableSendStream stream, BitPacker packer,
