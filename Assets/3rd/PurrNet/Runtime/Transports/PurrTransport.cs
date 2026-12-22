@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -425,7 +426,7 @@ namespace PurrNet.Transports
 
         /// <summary>Client protocol, or None unless connected.</summary>
         public ConnectionProtocol clientConnectionProtocol => _clientState == ConnectionState.Connected
-            ? (consensus ? _consensusProtocol : clientUsesDirectWebRtc ? ConnectionProtocol.WebRTC
+            ? (consensus ? _consensusProtocol : webRtc.clientDirect ? ConnectionProtocol.WebRTC
                 : GetConnectionProtocol(_clientNat.direct ? _clientNat.hostPeer : _relayClientPeer, _client))
             : ConnectionProtocol.None;
 
@@ -449,16 +450,16 @@ namespace PurrNet.Transports
         {
             get
             {
-                if (_clientNat.pending || (_webRtcHost != null && !_webRtcHost.decided))
+                if (_clientNat.pending || webRtc.clientPending)
                     return SessionLink.Resolving;
                 if (_clientState != ConnectionState.Connected)
                     return SessionLink.None;
-                return _clientNat.direct || clientUsesDirectWebRtc ? SessionLink.P2P : SessionLink.Relay;
+                return _clientNat.direct || webRtc.clientDirect ? SessionLink.P2P : SessionLink.Relay;
             }
         }
 
         /// <summary>Number of host-side connections currently running over a direct P2P link.</summary>
-        public int p2pConnectionCount => _hostNat.directCount + WebRtcP2pConnectionCount;
+        public int p2pConnectionCount => _hostNat.directCount + webRtc.directCount;
 
         /// <summary>Remote endpoint of a native UDP P2P link to the host, or null for other routes.</summary>
         public string p2pHostEndpoint =>
@@ -703,11 +704,11 @@ namespace PurrNet.Transports
         }
 
 
-        public bool measuresRoundTripTime => _isUsingUDP && !clientUsesDirectWebRtc;
+        public bool measuresRoundTripTime => _isUsingUDP && !webRtc.clientDirect;
 
         public int GetRoundTripTime(Connection conn, bool asServer)
         {
-            if (asServer ? HostUsesDirectWebRtc(conn.connectionId) : clientUsesDirectWebRtc)
+            if (asServer ? webRtc.IsDirect(conn.connectionId) : webRtc.clientDirect)
                 return -1;
             if (asServer)
                 return _hostNat.TryGetPeer(conn.connectionId, out var p2p) ? GetRoundTripTime(p2p) : -1;
@@ -796,13 +797,13 @@ namespace PurrNet.Transports
             get
             {
                 if (_clientState == ConnectionState.Connecting)
-                    return _webRtcHost != null ? "Resolving P2P (WebRTC)"
+                    return webRtc.hasHost ? "Resolving P2P (WebRTC)"
                         : _clientNat.pending ? "Resolving NAT punch (UDP)" : "Connecting";
                 var protocol = clientConnectionProtocol;
                 if (protocol == ConnectionProtocol.None)
                     return null;
                 if (consensus) return $"Consensus via PurrLay ({_consensusProtocol})";
-                if (clientUsesDirectWebRtc)
+                if (webRtc.clientDirect)
                     return "P2P (WebRTC)";
                 if (_clientNat.direct && _clientNat.hostPeer != null)
                     return $"P2P {_clientNat.hostPeer} (UDP)";
@@ -985,7 +986,6 @@ namespace PurrNet.Transports
 
         private PurrWebClient _server;
         private PurrWebClient _client;
-        private readonly WebRtcHostInbox _webRtcHostInbox = new();
 
         /// <summary>Whether the local host's connection to the relay uses WebRTC.</summary>
         public bool hostUsesWebRtc => _server?.isWebRtc == true;
@@ -1042,111 +1042,16 @@ namespace PurrNet.Transports
                     StopListening();
                     break;
                 case SERVER_PACKET_TYPE.SERVER_CLIENT_CONNECTED:
-                {
-                    _packer.ResetPositionAndMode(false);
-                    _packer.WriteBytes(new ByteData(data.Array, data.Offset + 1, data.Count - 1));
-                    _packer.ResetPositionAndMode(true);
-
-                    int clientId = default;
-                    int connectionCount = (data.Count - 1) / 4;
-
-                    for (var i = 0; i < connectionCount; i++)
-                    {
-                        Packer<int>.Read(_packer, ref clientId);
-                        if (_rejectedWebRtcPeers.Contains(clientId))
-                            continue;
-
-                        if (serverNatEnabled && !HostUsesDirectWebRtc(clientId) &&
-                            _hostNat.HasCandidate(clientId))
-                        {
-                            if (_hostNat.TryGetPeer(clientId, out var p2p) &&
-                                p2p.ConnectionState == LiteNetLib.ConnectionState.Connected)
-                            {
-                                ResolveHostConn(clientId, direct: true);
-                            }
-                            else
-                            {
-                                _hostNat.WaitForPeer(clientId, Time.realtimeSinceStartup + P2PResolveTimeout);
-                            }
-                        }
-                        else
-                        {
-                            var conn = new Connection(clientId);
-                            var pending = TakePendingHostWebRtcData(clientId);
-                            _connections.Add(conn);
-                            onConnected?.Invoke(conn, true);
-                            if (pending != null)
-                            {
-                                foreach (var packet in pending)
-                                {
-                                    if (!_connections.Contains(conn))
-                                        break;
-                                    RaiseDataReceived(conn, new ByteData(packet), true);
-                                }
-                            }
-                        }
-                    }
-
+                    OnRelayClientsConnected(data);
                     break;
-                }
                 case SERVER_PACKET_TYPE.SERVER_CLIENT_DISCONNECTED:
-                {
-                    var subdata = new ByteData(data.Array, data.Offset + 1, data.Count - 1);
-
-                    _packer.ResetPositionAndMode(false);
-                    _packer.WriteBytes(subdata);
-                    _packer.ResetPositionAndMode(true);
-
-                    int clientId = default;
-                    Packer<int>.Read(_packer, ref clientId);
-
-                    var conn = new Connection(clientId);
-
-                    if (hostUsesWebRtc || HostUsesDirectWebRtc(clientId))
-                        _webRtcHostInbox.MarkDisconnected(clientId);
-                    RemoveHostWebRtcPeer(clientId);
-                    _rejectedWebRtcPeers.Remove(clientId);
-
-                    if (_connections.Remove(conn))
-                        onDisconnected?.Invoke(conn, DisconnectReason.ClientRequest, true);
-
-                    _hostNat.RemoveConnection(clientId);
+                    OnRelayClientDisconnected(data);
                     break;
-                }
                 case SERVER_PACKET_TYPE.SERVER_CLIENT_DATA:
-                {
-                    if (data.Count <= 5)
-                        return;
-
-                    int connId = data.Array[data.Offset + 1] |
-                                 data.Array[data.Offset + 2] << 8 |
-                                 data.Array[data.Offset + 3] << 16 |
-                                 data.Array[data.Offset + 4] << 24;
-
-                    var conn = new Connection(connId);
-                    if (HostUsesDirectWebRtc(connId) || _rejectedWebRtcPeers.Contains(connId))
-                        return;
-                    var payload = new ArraySegment<byte>(data.Array, data.Offset + 5, data.Count - 5);
-                    if (hostUsesWebRtc && !_connections.Contains(conn))
-                    {
-                        // Data channels can overtake join notifications; buffer reliable data until onConnected.
-                        if (_webRtcHostInbox.TryQueue(connId, payload, _server.receivedDeliveryMethod) ==
-                            WebRtcHostInbox.QueueResult.Overflow)
-                        {
-                            PurrLogger.LogError("WebRTC received too much reliable data before client join notifications.");
-                            StopListening();
-                        }
-                        return;
-                    }
-
-                    if (serverNatEnabled && _hostNat.IsPending(connId))
-                        ResolveHostConn(connId, direct: false);
-
-                    RaiseDataReceived(conn, new ByteData(payload), true);
+                    OnRelayClientData(data);
                     break;
-                }
                 case SERVER_PACKET_TYPE.SERVER_WEBRTC_SIGNAL:
-                    HandleWebRtcSignal(data, true);
+                    webRtc.HandleSignal(data, true);
                     break;
                 case SERVER_PACKET_TYPE.SERVER_HOST_VIEW:
                     _relayKeepsHostView = data.Count > 1 && data.Array[data.Offset + 1] != 0;
@@ -1169,6 +1074,106 @@ namespace PurrNet.Transports
                     PurrLogger.LogError($"Unexpected packet type {type} from server");
                     break;
             }
+        }
+
+        private void OnRelayClientsConnected(ArraySegment<byte> data)
+        {
+            _packer.ResetPositionAndMode(false);
+            _packer.WriteBytes(new ByteData(data.Array, data.Offset + 1, data.Count - 1));
+            _packer.ResetPositionAndMode(true);
+
+            int clientId = default;
+            int connectionCount = (data.Count - 1) / 4;
+
+            for (var i = 0; i < connectionCount; i++)
+            {
+                Packer<int>.Read(_packer, ref clientId);
+                if (webRtc.IsRejected(clientId))
+                    continue;
+
+                if (serverNatEnabled && !webRtc.IsDirect(clientId) &&
+                    _hostNat.HasCandidate(clientId))
+                {
+                    if (_hostNat.TryGetPeer(clientId, out var p2p) &&
+                        p2p.ConnectionState == LiteNetLib.ConnectionState.Connected)
+                    {
+                        ResolveHostConn(clientId, direct: true);
+                    }
+                    else
+                    {
+                        _hostNat.WaitForPeer(clientId, Time.realtimeSinceStartup + P2PResolveTimeout);
+                    }
+                }
+                else
+                {
+                    var conn = new Connection(clientId);
+                    var pending = webRtc.TakePendingHostData(clientId);
+                    _connections.Add(conn);
+                    onConnected?.Invoke(conn, true);
+                    if (pending != null)
+                    {
+                        foreach (var packet in pending)
+                        {
+                            if (!_connections.Contains(conn))
+                                break;
+                            RaiseDataReceived(conn, new ByteData(packet), true);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void OnRelayClientDisconnected(ArraySegment<byte> data)
+        {
+            var subdata = new ByteData(data.Array, data.Offset + 1, data.Count - 1);
+
+            _packer.ResetPositionAndMode(false);
+            _packer.WriteBytes(subdata);
+            _packer.ResetPositionAndMode(true);
+
+            int clientId = default;
+            Packer<int>.Read(_packer, ref clientId);
+
+            var conn = new Connection(clientId);
+
+            webRtc.ClientLeft(clientId);
+
+            if (_connections.Remove(conn))
+                onDisconnected?.Invoke(conn, DisconnectReason.ClientRequest, true);
+
+            _hostNat.RemoveConnection(clientId);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void OnRelayClientData(ArraySegment<byte> data)
+        {
+            if (data.Count <= 5)
+                return;
+
+            int connId = data.Array[data.Offset + 1] |
+                         data.Array[data.Offset + 2] << 8 |
+                         data.Array[data.Offset + 3] << 16 |
+                         data.Array[data.Offset + 4] << 24;
+
+            var conn = new Connection(connId);
+            if (_webRtc != null && (_webRtc.IsDirect(connId) || _webRtc.IsRejected(connId)))
+                return;
+            var payload = new ArraySegment<byte>(data.Array, data.Offset + 5, data.Count - 5);
+            if (hostUsesWebRtc && !_connections.Contains(conn))
+            {
+                // Data channels can overtake join notifications; buffer reliable data until onConnected.
+                if (!webRtc.TryQueueRelayData(connId, payload, _server.receivedDeliveryMethod))
+                {
+                    PurrLogger.LogError("WebRTC received too much reliable data before client join notifications.");
+                    StopListening();
+                }
+                return;
+            }
+
+            if (serverNatEnabled && _hostNat.IsPending(connId))
+                ResolveHostConn(connId, direct: false);
+
+            RaiseDataReceived(conn, new ByteData(payload), true);
         }
 
         private void OnClientOrPipeConnectedUDP(NetPeer peer)
@@ -1259,7 +1264,7 @@ namespace PurrNet.Transports
 
             if (clientState == ConnectionState.Connected)
             {
-                if (clientUsesDirectWebRtc)
+                if (webRtc.clientDirect)
                     return;
                 var bdata = new ByteData(data.Array, data.Offset, data.Count);
                 RaiseDataReceived(new Connection(0), bdata, false);
@@ -1271,7 +1276,7 @@ namespace PurrNet.Transports
             switch (type)
             {
                 case SERVER_PACKET_TYPE.SERVER_AUTHENTICATED:
-                    if (clientNatEnabled && !clientUsesDirectWebRtc && _clientNat.punch != null && !isPinging)
+                    if (clientNatEnabled && !webRtc.clientDirect && _clientNat.punch != null && !isPinging)
                     {
                         _clientNat.WaitForPeer(Time.realtimeSinceStartup + P2PResolveTimeout);
                     }
@@ -1279,15 +1284,15 @@ namespace PurrNet.Transports
                     {
                         clientState = ConnectionState.Connected;
                         onConnected?.Invoke(new Connection(0), false);
-                        if (clientUsesDirectWebRtc)
-                            DeliverPendingWebRtcClientData();
+                        if (webRtc.clientDirect)
+                            webRtc.DeliverPendingClientData();
                     }
                     break;
                 case SERVER_PACKET_TYPE.SERVER_AUTHENTICATION_FAILED:
                     Disconnect();
                     break;
                 case SERVER_PACKET_TYPE.SERVER_WEBRTC_SIGNAL:
-                    HandleWebRtcSignal(data, false);
+                    webRtc.HandleSignal(data, false);
                     break;
                 case SERVER_PACKET_TYPE.SERVER_NAT_INTRODUCE:
                     if (clientNatEnabled && data.Count > 1)
@@ -1534,9 +1539,9 @@ namespace PurrNet.Transports
 
         public void StopListening()
         {
-            ClearWebRtcPeers(true);
+            _webRtc?.Clear(true);
             _connections.Clear();
-            _webRtcHostInbox.Clear();
+            _webRtc?.ClearRelayInbox();
             _relay.CancelRequests(true);
 
             if (_server != null)
@@ -1567,7 +1572,7 @@ namespace PurrNet.Transports
                 stopSimulation?.Invoke();
                 return;
             }
-            ClearWebRtcPeers(false);
+            _webRtc?.Clear(false);
             if (clientState != ConnectionState.Disconnected)
                 onDisconnected?.Invoke(default, DisconnectReason.ClientRequest, false);
 
@@ -1713,18 +1718,8 @@ namespace PurrNet.Transports
             if (!target.isValid)
                 return;
 
-            if (HostUsesDirectWebRtc(target.connectionId))
-            {
-                var session = _webRtcPeers[target.connectionId];
-                if (!session.peer.isConnected)
-                {
-                    FailWebRtcSession(session);
-                    return;
-                }
-                session.peer.Send(odata.segment, (byte)UDPTransport.ToDeliveryMethod(method));
-                RaiseDataSent(target, odata, true);
+            if (_webRtc != null && _webRtc.TrySend(target, odata, method, true))
                 return;
-            }
 
             if (serverNatEnabled && _hostNat.IsDirect(target.connectionId))
             {
@@ -1788,18 +1783,8 @@ namespace PurrNet.Transports
             if (clientState != ConnectionState.Connected)
                 return;
 
-            if (clientUsesDirectWebRtc)
-            {
-                var session = _webRtcHost;
-                if (!session.peer.isConnected)
-                {
-                    FailWebRtcSession(session);
-                    return;
-                }
-                session.peer.Send(data.segment, (byte)UDPTransport.ToDeliveryMethod(method));
-                RaiseDataSent(default, data, false);
+            if (_webRtc != null && _webRtc.TrySend(default, data, method, false))
                 return;
-            }
 
             if (_isUsingUDP || clientUsesWebRtc)
             {
@@ -2024,9 +2009,7 @@ namespace PurrNet.Transports
         public void CloseConnection(Connection conn)
         {
             if (consensus) return;
-            if (_webRtcPeers.ContainsKey(conn.connectionId))
-                _rejectedWebRtcPeers.Add(conn.connectionId);
-            RemoveHostWebRtcPeer(conn.connectionId);
+            webRtc.Reject(conn.connectionId);
             if (serverNatEnabled)
                 _hostNat.DropPeer(conn.connectionId);
 
@@ -2144,7 +2127,7 @@ namespace PurrNet.Transports
                 _server?.ProcessMessageQueue();
                 _client?.ProcessMessageQueue();
             }
-            PollWebRtcPeers();
+            _webRtc?.Poll();
         }
 
         public void UnityUpdate(float delta)
