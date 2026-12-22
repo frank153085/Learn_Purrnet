@@ -153,7 +153,7 @@ namespace PurrNet.Modules
             _playersManager = playersManager;
             _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid));
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
-                ClearPrototypeCache, KickFailedPlayer);
+                () => _prototypeCache.Clear(), KickFailedPlayer);
             _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
             var finishes = new List<SpawnID>();
             _asyncObservers = new AsyncObserverTracker(finishes, OnAsyncObserverAdded,
@@ -1659,15 +1659,7 @@ namespace PurrNet.Modules
             }
         }
 
-        private struct PrototypeCacheEntry
-        {
-            public PlayerID observer;
-            public GameObjectPrototype prototype;
-            public List<NetworkIdentity> children;
-            public List<NetworkIdentity> components;
-        }
-
-        private readonly Dictionary<Transform, PrototypeCacheEntry> _prototypeCache = new();
+        private readonly SpawnPrototypeCache _prototypeCache = SpawnPrototypeCache.Create();
 
         static readonly ProfilerMarker _prototypeMarker = new ProfilerMarker("PurrNet.Hierarchy.Prototype");
         static readonly ProfilerMarker _spawnPacketMarker = new ProfilerMarker("PurrNet.Hierarchy.SpawnPacket");
@@ -1686,66 +1678,13 @@ namespace PurrNet.Modules
         static readonly ProfilerMarker _despawnUnregisterMarker = new ProfilerMarker("PurrNet.Despawn.Unregister");
         static readonly ProfilerMarker _despawnPutBackInPoolMarker = new ProfilerMarker("PurrNet.Despawn.PutBackInPool");
 
-        private bool TryGetPrototypeCached(Transform scope, PlayerID player, List<NetworkIdentity> children,
-            out GameObjectPrototype prototype, out bool borrowed)
-        {
-            borrowed = false;
-            if (_prototypeCache.TryGetValue(scope, out var cached))
-            {
-                if (HierarchyPool.SameObserverPattern(cached.components, cached.observer, player))
-                {
-                    // Borrowed by this observer's spawn packet; the cache disposes it after the flush.
-                    children.AddRange(cached.children);
-                    prototype = cached.prototype;
-                    borrowed = true;
-                    return true;
-                }
-
-                return HierarchyPool.TryGetPrototype(scope, player, children, out prototype, null, cached.components);
-            }
-
-            var components = ListPool<NetworkIdentity>.Instantiate();
-            if (!HierarchyPool.TryGetPrototype(scope, player, children, out prototype, components))
-            {
-                ListPool<NetworkIdentity>.Destroy(components);
-                return false;
-            }
-
-            var keep = ListPool<NetworkIdentity>.Instantiate();
-            keep.AddRange(children);
-            _prototypeCache.Add(scope, new PrototypeCacheEntry
-            {
-                observer = player,
-                prototype = prototype.Clone(),
-                children = keep,
-                components = components
-            });
-            return true;
-        }
-
-        private void ClearPrototypeCache()
-        {
-            if (_prototypeCache.Count == 0)
-                return;
-
-            foreach (var entry in _prototypeCache.Values)
-            {
-                var prototype = entry.prototype;
-                prototype.Dispose();
-                ListPool<NetworkIdentity>.Destroy(entry.children);
-                ListPool<NetworkIdentity>.Destroy(entry.components);
-            }
-
-            _prototypeCache.Clear();
-        }
-
         private void OnVisibilityChanged(PlayerID player, Transform scope, bool isVisible)
         {
             if (isVisible)
             {
                 var children = ListPool<NetworkIdentity>.Instantiate();
                 _prototypeMarker.Begin();
-                bool hasPrototype = TryGetPrototypeCached(scope, player, children, out var prototype,
+                bool hasPrototype = _prototypeCache.TryGetOrCreate(scope, player, children, out var prototype,
                     out bool borrowedPrototype);
                 _prototypeMarker.End();
                 if (hasPrototype)
@@ -1795,8 +1734,7 @@ namespace PurrNet.Modules
             if (players.Count == 1)
                 return;
 
-            if (!_prototypeCache.TryGetValue(scope, out var cached) || cached.children.Count == 0 ||
-                !cached.children[0] || !cached.children[0].id.HasValue)
+            if (!_prototypeCache.TryGetForGroup(scope, out var cached))
             {
                 for (var i = 1; i < players.Count; i++)
                     OnVisibilityChanged(players[i], scope, true);
