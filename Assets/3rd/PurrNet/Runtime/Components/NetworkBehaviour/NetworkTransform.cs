@@ -414,11 +414,7 @@ namespace PurrNet
         private int _frameUpdateHandle = PurrAction<Action>.InvalidHandle;
 
         private bool _resting;
-        private bool _hasRawPose;
-        private bool _latestDirty = true;
-        private Vector3 _rawPosition;
-        private Quaternion _rawRotation;
-        private Vector3 _rawScale;
+        [NonSerialized] private NetworkTransformSendState _send;
 
         private bool _positionTransformExplicit;
         private bool _useAbsoluteFrame;
@@ -486,7 +482,7 @@ namespace PurrNet
                 else
                 {
                     RefreshCurrentState();
-                    TeleportToData(_currentData);
+                    TeleportToData(_send.current.data);
                 }
             }
         }
@@ -584,16 +580,16 @@ namespace PurrNet
                 else _scale.Reset(lerp, sendDelta, currentScale, _maxBufferSize, _minBufferSize);
             }
 
-            _currentData = data;
-            _latestData = data;
+            _send.current.data = data;
+            _send.latest.data = data;
             _lastReadData = data;
-            _lastSentDelta = data;
+            _send.lastSentDelta = data;
 
             ResetUnreliableRecvState();
             BumpSendGen();
             RefreshLatestFrame();
-            _currentFrame = _latestFrame;
-            _currentParentId = _latestParentId;
+            _send.current.frame = _send.latest.frame;
+            _send.current.parentId = _send.latest.parentId;
             CaptureUnreliableState();
         }
 
@@ -659,15 +655,15 @@ namespace PurrNet
                 var state = currentState;
 
                 if (newOwner.HasValue && TryGetSendTarget(newOwner.Value, false, out var newTarget))
-                    SendLatestState(newTarget, state, false, _sendGen);
+                    SendLatestState(newTarget, state, false, _send.generation);
 
                 if (oldOwner.HasValue && newOwner != oldOwner && TryGetSendTarget(oldOwner.Value, false, out var oldTarget))
-                    SendLatestState(oldTarget, state, false, _sendGen);
+                    SendLatestState(oldTarget, state, false, _send.generation);
             }
             else if (newOwner == localPlayer && !isServer)
             {
                 RefreshCurrentState();
-                SendLatestStateToServer(currentState, _sendGen);
+                SendLatestStateToServer(currentState, _send.generation);
             }
         }
 
@@ -698,7 +694,7 @@ namespace PurrNet
             if (!asServer && !isServer && IsController(localPlayerForced, _ownerAuth, false))
             {
                 RefreshCurrentState();
-                SendLatestStateToServer(currentState, _sendGen);
+                SendLatestStateToServer(currentState, _send.generation);
             }
 
             ntModule.Register(this);
@@ -749,19 +745,19 @@ namespace PurrNet
 
             if (targets.Count == 1)
             {
-                SendLatestState(targets[0], currentState, true, _sendGen);
+                SendLatestState(targets[0], currentState, true, _send.generation);
             }
             else if (targets.Count > 1)
             {
                 if (networkManager.TryGetModule<NetworkTransformFactory>(isServer, out var factory) &&
                     factory.TryGetModule(sceneId, out var ntModule))
                 {
-                    ntModule.SendInitialState(targets, id.Value, currentState, _sendGen);
+                    ntModule.SendInitialState(targets, id.Value, currentState, _send.generation);
                 }
                 else
                 {
                     for (int i = 0; i < targets.Count; i++)
-                        SendLatestState(targets[i], currentState, true, _sendGen);
+                        SendLatestState(targets[i], currentState, true, _send.generation);
                 }
             }
 
@@ -803,7 +799,7 @@ namespace PurrNet
 
             BumpSendGen(target);
             RefreshCurrentState();
-            SendLatestState(sendTarget, currentState, true, _sendGen);
+            SendLatestState(sendTarget, currentState, true, _send.generation);
         }
 
         /// <summary>
@@ -816,7 +812,7 @@ namespace PurrNet
 
             BumpSendGen();
             RefreshCurrentState();
-            _lastSentDelta = _currentData;
+            _send.lastSentDelta = _send.current.data;
             var state = currentState;
 
             if (isServer)
@@ -826,12 +822,12 @@ namespace PurrNet
                 for (var i = 0; i < obCount; i++)
                 {
                     if (TryGetSendTarget(observers[i], _ownerAuth, out var target))
-                        SendLatestState(target, state, true, _sendGen);
+                        SendLatestState(target, state, true, _send.generation);
                 }
             }
             else
             {
-                ForceSyncServer(state, _sendGen);
+                ForceSyncServer(state, _send.generation);
             }
         }
 
@@ -846,7 +842,7 @@ namespace PurrNet
 
             BumpSendGen();
             AdoptState(state);
-            _lastSentDelta = state.data;
+            _send.lastSentDelta = state.data;
             TeleportToState(state);
             ApplyLerpedPosition();
 
@@ -855,7 +851,7 @@ namespace PurrNet
             for (var i = 0; i < obCount; i++)
             {
                 if (TryGetSendTarget(observers[i], true, out var target))
-                    SendLatestState(target, state, true, _sendGen);
+                    SendLatestState(target, state, true, _send.generation);
             }
         }
 
@@ -904,7 +900,7 @@ namespace PurrNet
 
             BumpSendGen();
             AdoptState(state);
-            _lastSentDelta = state.data;
+            _send.lastSentDelta = state.data;
             TeleportToState(state);
             ApplyLerpedPosition();
         }
@@ -1111,9 +1107,9 @@ namespace PurrNet
             }
             else
             {
-                _latestData = GetCurrentTransformData();
+                _send.latest.data = GetCurrentTransformData();
                 RefreshLatestFrame();
-                TeleportToData(_latestData);
+                TeleportToData(_send.latest.data);
                 CacheCurrentPose();
             }
         }
@@ -1220,29 +1216,23 @@ namespace PurrNet
         private bool IsRawPoseUnchanged()
         {
             ReadRawPose(out var pos, out var rot, out var scale);
-            return _hasRawPose && pos.Equals(_rawPosition) && rot.Equals(_rawRotation) && scale.Equals(_rawScale);
+            return _send.MatchesRawPose(pos, rot, scale);
         }
 
         private void InvalidateLatest()
         {
-            _hasRawPose = false;
-            _latestDirty = true;
+            _send.Invalidate();
         }
 
         private void RefreshLatestData()
         {
             ReadRawPose(out var pos, out var rot, out var scale);
 
-            if (_hasRawPose && !_useAbsoluteFrame && pos.Equals(_rawPosition) && rot.Equals(_rawRotation) &&
-                scale.Equals(_rawScale))
+            if (!_useAbsoluteFrame && _send.MatchesRawPose(pos, rot, scale))
                 return;
 
-            _rawPosition = pos;
-            _rawRotation = rot;
-            _rawScale = scale;
-            _hasRawPose = true;
-            _latestDirty = true;
-            _latestData = BuildTransformData(pos, rot, scale);
+            _send.RememberRawPose(pos, rot, scale);
+            _send.latest.data = BuildTransformData(pos, rot, scale);
         }
 
         private bool IsInterpolationSettled()
@@ -1449,7 +1439,7 @@ namespace PurrNet
 
             if (_cachedIsController)
             {
-                _latestData = GetCurrentTransformData();
+                _send.latest.data = GetCurrentTransformData();
                 RefreshLatestFrame();
             }
 
@@ -1503,47 +1493,24 @@ namespace PurrNet
                 _scale.Teleport(new ScaleWithParent(p, data.scale));
         }
 
-        private NetworkTransformData _latestData;
-        private NetworkTransformData _currentData;
         private NetworkTransformData _lastReadData;
-        private NetworkTransformData _lastSentDelta;
 
-        public void GatherState()
-        {
-            _currentData = _latestData;
-            _currentFrame = _latestFrame;
-            _currentParentId = _latestParentId;
-        }
+        public void GatherState() => _send.current = _send.latest;
 
-        public bool HasChanges()
-        {
-            return !_currentData.Equals(_lastSentDelta);
-        }
+        public bool HasChanges() => !_send.current.data.Equals(_send.lastSentDelta);
 
-        public void DeltaSave()
-        {
-            _lastSentDelta = _currentData;
-        }
+        public void DeltaSave() => _send.lastSentDelta = _send.current.data;
 
-        private NetworkTransformState _capturedState;
-        private bool _hasCapturedState;
-        private uint _capturedRevision;
-        private byte _sendGen;
         private byte _recvGen;
         private bool _hasRecvGen;
         private bool _hasAuthoritativeRecvGen;
         private long _lastAppliedOrder;
         private bool _hasAppliedSeq;
 
-        internal ref readonly NetworkTransformState capturedState => ref _capturedState;
-
-        internal uint capturedRevision => _capturedRevision;
-
-        internal byte sendGen => _sendGen;
-
-        private uint _sendGenEpoch;
-
-        internal uint sendGenEpoch => _sendGenEpoch;
+        internal ref readonly NetworkTransformState capturedState => ref _send.captured;
+        internal uint capturedRevision => _send.revision;
+        internal byte sendGen => _send.generation;
+        internal uint sendGenEpoch => _send.epoch;
 
         internal NTEncodeCache unreliableEncodeCache;
 
@@ -1582,8 +1549,7 @@ namespace PurrNet
 
         private void BumpSendGen()
         {
-            _sendGen++;
-            _sendGenEpoch++;
+            _send.BumpGeneration();
 
             if (TryGetNetworkTransformModule(out var ntModule) && id.HasValue)
                 ntModule.ClearGenerationOverrides(id.Value);
@@ -1592,10 +1558,9 @@ namespace PurrNet
         private void BumpSendGen(PlayerID target)
         {
             if (TryGetNetworkTransformModule(out var ntModule) && id.HasValue)
-                ntModule.PrepareTargetedReset(target, id.Value, _sendGen, _sendGenEpoch);
+                ntModule.PrepareTargetedReset(target, id.Value, _send.generation, _send.epoch);
 
-            _sendGen++;
-            _sendGenEpoch++;
+            _send.BumpGeneration();
         }
 
         private bool TryGetNetworkTransformModule(out NetworkTransformModule ntModule)
@@ -1631,7 +1596,7 @@ namespace PurrNet
             _playback.SetAnchor(state, velocity, localTick);
         }
 
-        private System.IO.StreamWriter _debugWriter;
+        [NonSerialized] private NetworkTransformDebug _debug;
 
         internal bool adaptiveDebugDumpEnabled => _adaptiveDebugDump;
 
@@ -1653,10 +1618,8 @@ namespace PurrNet
             {
                 PurrLogger.Log($"[NT DEBUG] dump enabled for '{name}'", this);
             }
-            else if (_debugWriter != null)
+            else if (_debug.Close())
             {
-                _debugWriter.Dispose();
-                _debugWriter = null;
                 PurrLogger.Log($"[NT DEBUG] dump disabled for '{name}', file closed", this);
             }
         }
@@ -1667,50 +1630,18 @@ namespace PurrNet
         [ContextMenu("Adaptive Debug Dump/Disable")]
         private void DisableAdaptiveDebugDump() => SetAdaptiveDebugDump(false);
 
-        internal static string DebugPos(in NetworkTransformState state)
-        {
-            if (state.data.absolutePosition.HasValue)
-            {
-                var a = state.data.absolutePosition.Value;
-                return $"abs:{a.x:F4}|{a.y:F4}|{a.z:F4}";
-            }
-
-            var p = state.data.position;
-            return p.HasValue ? $"{p.Value.x.value:F4}|{p.Value.y.value:F4}|{p.Value.z.value:F4}" : "na";
-        }
+        internal static string DebugPos(in NetworkTransformState state) => NetworkTransformDebug.FormatPosition(state);
 
         protected override void OnDestroy()
         {
             base.OnDestroy();
-
-            if (_debugWriter != null)
-            {
-                _debugWriter.Dispose();
-                _debugWriter = null;
-            }
+            _debug.Close();
         }
 
         internal void DebugDumpLine(string line)
         {
-            if (!_adaptiveDebugDump)
-                return;
-
-            if (_debugWriter == null)
-            {
-                var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "purrnet_nt_debug");
-                System.IO.Directory.CreateDirectory(dir);
-                string role = isServer ? "server" : "client";
-                int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
-                var path = System.IO.Path.Combine(dir, $"nt_{role}_{name}_{pid}.log");
-                _debugWriter = new System.IO.StreamWriter(path, false) { AutoFlush = true };
-                _debugWriter.WriteLine(
-                    $"start,time={System.DateTime.Now:HH:mm:ss.fff},level={_adaptiveSynchronization}," +
-                    $"tickRate={(networkManager && networkManager.tickModule != null ? networkManager.tickModule.tickRate : 0)}," +
-                    $"spacing={_adaptiveSpacing},owner={owner},isServer={isServer},isController={_cachedIsController}");
-                PurrLogger.Log($"[NT DEBUG] dumping to {path}");
-            }
-
-            _debugWriter.WriteLine(line);
+            if (_adaptiveDebugDump)
+                _debug.Write(this, _cachedIsController, line);
         }
 
         internal bool TryTickAdaptiveRender(uint localTick, ushort vouchedTick, bool hasVouched,
@@ -1846,11 +1777,6 @@ namespace PurrNet
 
         private Transform _cachedParentTrs;
         private NetworkIdentity _cachedParentIdentity;
-        private NetworkTransformFrame _latestFrame;
-        private NetworkID _latestParentId;
-        private NetworkTransformFrame _currentFrame;
-        private NetworkID _currentParentId;
-
         private void RefreshLatestFrame()
         {
             var p = _trs.parent;
@@ -1876,12 +1802,8 @@ namespace PurrNet
                 parentId = default;
             }
 
-            if (frame == _latestFrame && parentId.Equals(_latestParentId))
-                return;
-
-            _latestFrame = frame;
-            _latestParentId = parentId;
-            _latestDirty = true;
+            if (frame != _send.latest.frame || !parentId.Equals(_send.latest.parentId))
+                _send.ChangeFrame(frame, parentId);
         }
 
         [NonSerialized] private NetworkTransformCaptureHistory _captureHistory;
@@ -1932,34 +1854,28 @@ namespace PurrNet
                 state.parentId = default;
             }
 
-            if (!_hasCapturedState || !_capturedState.Equals(state))
-            {
-                _capturedState = state;
-                _capturedRevision++;
-                _hasCapturedState = true;
-            }
+            _send.Capture(state);
 
             if (recordHistory)
-                _captureHistory.Record(tick, _capturedState);
+                _captureHistory.Record(tick, _send.captured);
         }
 
         internal void GatherAndCapture(ushort tick)
         {
             // A reparent applied by HierarchyV2 inside the tick only invalidates the pose, so the frame
             // refreshed below would otherwise be paired with a position still expressed in the old frame.
-            if (!_hasRawPose)
+            if (!_send.hasRawPose)
                 RefreshLatestData();
 
             RefreshLatestFrame();
 
-            if (_hasCapturedState && !_latestDirty)
+            if (_send.canReuseCapture)
             {
-                _captureHistory.Record(tick, _capturedState);
+                _captureHistory.Record(tick, _send.captured);
                 return;
             }
 
-            _latestDirty = false;
-            GatherState();
+            _send.GatherForCapture();
             CaptureUnreliableState(tick, true);
             DeltaSave();
         }
@@ -1974,21 +1890,16 @@ namespace PurrNet
                                          _syncRotation == SyncMode.Local ||
                                          _syncScale;
 
-        private NetworkTransformState currentState => new NetworkTransformState
-        {
-            data = _currentData,
-            frame = _currentFrame,
-            parentId = _currentParentId
-        };
+        private NetworkTransformState currentState => _send.current;
 
         private void RefreshCurrentState()
         {
             InvalidateLatest();
-            _currentData = GetCurrentTransformData();
-            _latestData = _currentData;
+            _send.current.data = GetCurrentTransformData();
+            _send.latest.data = _send.current.data;
             RefreshLatestFrame();
-            _currentFrame = _latestFrame;
-            _currentParentId = _latestParentId;
+            _send.current.frame = _send.latest.frame;
+            _send.current.parentId = _send.latest.parentId;
         }
 
         private void AdoptState(in NetworkTransformState state)
@@ -1997,12 +1908,8 @@ namespace PurrNet
             _hasLastAppliedState = false;
             _playback.Reset();
             _lastReadData = state.data;
-            _currentData = state.data;
-            _latestData = state.data;
-            _latestFrame = state.frame;
-            _latestParentId = state.parentId;
-            _currentFrame = state.frame;
-            _currentParentId = state.parentId;
+            _send.current = state;
+            _send.latest = state;
         }
 
         private Transform ResolveFrameParent(in NetworkTransformState state)
@@ -2039,12 +1946,12 @@ namespace PurrNet
 
         internal bool CanDeltaAgainst(in NetworkTransformState baseline)
         {
-            return baseline.data.absolutePosition.HasValue == _capturedState.data.absolutePosition.HasValue;
+            return baseline.data.absolutePosition.HasValue == _send.captured.data.absolutePosition.HasValue;
         }
 
         internal void WriteAbsoluteState(BitPacker packer)
         {
-            var state = _capturedState;
+            var state = _send.captured;
 
             if (usesNetworkFrame)
             {
@@ -2177,7 +2084,7 @@ namespace PurrNet
 
         internal void WriteDeltaState(BitPacker packer, in NetworkTransformState baseline, in NetworkTransformState predicted)
         {
-            var state = _capturedState;
+            var state = _send.captured;
 
             if (usesNetworkFrame)
             {

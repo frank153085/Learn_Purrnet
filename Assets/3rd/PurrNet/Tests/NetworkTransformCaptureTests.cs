@@ -38,6 +38,43 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void IdleTicksReuseTheCaptureUntilPoseOrFrameChanges()
+        {
+            var sender = new NetworkTransformSendState();
+            sender.RememberRawPose(Vector3.zero, Quaternion.identity, Vector3.one);
+            sender.latest = At(1);
+            sender.GatherForCapture();
+            sender.Capture(sender.current);
+            sender.Capture(sender.current);
+            Assert.IsTrue(sender.canReuseCapture);
+            Assert.AreEqual(1u, sender.revision);
+
+            sender.ChangeFrame(NetworkTransformFrame.LocalIdentity, new NetworkID(10));
+            Assert.IsFalse(sender.canReuseCapture);
+            Assert.AreEqual(NetworkTransformFrame.World, sender.current.frame);
+            sender.GatherForCapture();
+            sender.Capture(sender.current);
+            Assert.AreEqual(2u, sender.revision);
+            Assert.AreEqual(new NetworkID(10), sender.captured.parentId);
+
+            sender.Invalidate();
+            Assert.IsFalse(sender.canReuseCapture);
+            Assert.IsFalse(sender.hasRawPose);
+            Assert.AreEqual(2u, sender.revision);
+        }
+
+        [Test]
+        public void GenerationWrapsWhileTheEpochKeepsAdvancing()
+        {
+            var sender = new NetworkTransformSendState();
+            for (int i = 0; i < 256; i++)
+                sender.BumpGeneration();
+
+            Assert.AreEqual(0, sender.generation);
+            Assert.AreEqual(256u, sender.epoch);
+        }
+
+        [Test]
         public void ChordAcrossWrapRequiresEveryIntermediateTickInTheSameFrame()
         {
             var start = At(0);

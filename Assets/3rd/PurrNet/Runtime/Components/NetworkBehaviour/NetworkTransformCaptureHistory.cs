@@ -16,14 +16,18 @@ namespace PurrNet
         // -1 marks an unused slot. Both 0 and 65535 are valid wire ticks.
         private int[] _ticks;
 
+        private void Rent()
+        {
+            _states = ArrayPool<NetworkTransformState>.Shared.Rent(Capacity);
+            _ticks = ArrayPool<int>.Shared.Rent(Capacity);
+            Array.Fill(_ticks, -1, 0, Capacity);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Record(ushort tick, in NetworkTransformState state)
         {
             if (_states == null)
-            {
-                _states = ArrayPool<NetworkTransformState>.Shared.Rent(Capacity);
-                _ticks = ArrayPool<int>.Shared.Rent(Capacity);
-                Array.Fill(_ticks, -1, 0, Capacity);
-            }
+                Rent();
 
             int slot = tick % Capacity;
             _states[slot] = state;
