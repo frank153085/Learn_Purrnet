@@ -39,6 +39,7 @@ namespace PurrNet.Modules
         private readonly ObserverEventBatch _observerEvents;
         private readonly SpawnPacketBatcher _spawnBatches;
         private readonly PendingSpawnQueue _pendingSpawns;
+        private readonly AsyncObserverTracker _asyncObservers;
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
@@ -152,6 +153,9 @@ namespace PurrNet.Modules
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 ClearPrototypeCache, KickFailedPlayer);
             _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
+            _asyncObservers = new AsyncObserverTracker(_toCompleteNextFrame, OnAsyncObserverAdded,
+                SendAsyncObserverState, (player, root) => SendDespawnPacket(player, root, false),
+                EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
 
             _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
             _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
@@ -848,68 +852,16 @@ namespace PurrNet.Modules
             }
         }
 
-        private readonly Dictionary<SpawnID, PendingAsyncObserverSpawn> _pendingAsyncObservers = new();
-        private readonly Dictionary<SpawnID, PendingAsyncObserverSpawn> _readyAsyncObservers = new();
-        private readonly HashSet<(PlayerID player, NetworkID root)> _failedAsyncObserverRoots = new();
-        private NetworkID _failedAsyncObserverRootFilter;
-        private Predicate<(PlayerID player, NetworkID root)> _failedAsyncObserverRootPredicate;
         private readonly HashSet<NetworkID> _failedAsyncSpawnRoots = new();
         private int _asyncVisibilityDepth;
-        private int _asyncObserverPromotionDepth;
         // One-way: later catch-up packets must retain bypass checks after async/unpooled provenance appears.
         private bool _hasConfiguredPoolBypass;
-
-        private bool HasActiveAsyncObserverState =>
-            _asyncObserverPromotionDepth > 0 ||
-            _pendingAsyncObservers.Count > 0 ||
-            _readyAsyncObservers.Count > 0 ||
-            _failedAsyncObserverRoots.Count > 0;
-
-        private sealed class PendingAsyncObserverSpawn
-        {
-            public readonly PlayerID player;
-            public readonly List<NetworkIdentity> identities;
-            public readonly float createdAt;
-            public bool sent;
-
-            public PendingAsyncObserverSpawn(PlayerID player, List<NetworkIdentity> identities)
-            {
-                this.player = player;
-                this.identities = identities;
-                createdAt = Time.realtimeSinceStartup;
-            }
-        }
 
         internal static float asyncSpawnReadyTimeoutSeconds = 60f;
 
         internal static float debugHoldAsyncSpawnReadySeconds;
 
         private readonly List<(float dueTime, AsyncSpawnReadyPacket packet)> _heldAsyncSpawnReadies = new();
-
-        private readonly List<(PlayerID player, NetworkIdentity root)> _collateralCancelRetries = new();
-        private readonly List<(PlayerID player, NetworkIdentity root)> _collateralCancelRetriesArmed = new();
-
-        private void RetryCollateralCancelledSpawns()
-        {
-            if (!_asServer)
-                return;
-
-            for (var i = 0; i < _collateralCancelRetriesArmed.Count; i++)
-            {
-                var (player, root) = _collateralCancelRetriesArmed[i];
-                if (!root || !root.isSpawned)
-                    continue;
-
-                EvaluateVisibility(player, root.transform);
-            }
-            _collateralCancelRetriesArmed.Clear();
-
-            if (_collateralCancelRetries.Count > 0)
-            {
-                _collateralCancelRetriesArmed.AddRange(_collateralCancelRetries);
-                _collateralCancelRetries.Clear();
-            }
-        }
 
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
         private sealed class PendingAsyncInstantiation
@@ -971,51 +923,10 @@ namespace PurrNet.Modules
 
         private void ClearAsyncSpawnState()
         {
-            foreach (var pending in _pendingAsyncObservers.Values)
-            {
-                for (var i = 0; i < pending.identities.Count; i++)
-                {
-                    var identity = pending.identities[i];
-                    if (identity)
-                        identity.TryRemovePendingObserver(pending.player);
-                }
-            }
-            _pendingAsyncObservers.Clear();
-
-            foreach (var pair in _readyAsyncObservers)
-            {
-                var ready = pair.Value;
-                _toCompleteNextFrame.Remove(pair.Key);
-                for (var i = 0; i < ready.identities.Count; i++)
-                {
-                    var identity = ready.identities[i];
-                    if (identity)
-                        identity.TryRemoveObserver(ready.player);
-                }
-            }
-            _readyAsyncObservers.Clear();
-
-            foreach (var failed in _failedAsyncObserverRoots)
-            {
-                if (!TryGetIdentity(failed.root, out var root) || !root)
-                    continue;
-
-                var identities = ListPool<NetworkIdentity>.Instantiate();
-                GetComponentsInChildren(root.gameObject, identities);
-                for (var i = 0; i < identities.Count; i++)
-                {
-                    var identity = identities[i];
-                    if (identity)
-                        identity.TryRemovePendingObserver(failed.player);
-                }
-                ListPool<NetworkIdentity>.Destroy(identities);
-            }
-            _failedAsyncObserverRoots.Clear();
+            _asyncObservers.Clear();
             _pendingSpawns.ClearAsyncMarkers();
             _failedAsyncSpawnRoots.Clear();
             _heldAsyncSpawnReadies.Clear();
-            _collateralCancelRetries.Clear();
-            _collateralCancelRetriesArmed.Clear();
             _asyncVisibilityDepth = 0;
 
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
@@ -2198,283 +2109,46 @@ namespace PurrNet.Modules
             _spawnBatches.Flush();
         }
 
-        private bool MoveObserversToAsyncPending(SpawnID spawnId, PlayerID player,
-            List<NetworkIdentity> identities)
-        {
-            var pendingIdentities = new List<NetworkIdentity>(identities.Count);
-            for (var i = 0; i < identities.Count; i++)
-            {
-                var identity = identities[i];
-                if (identity && identity.TryMoveObserverToPending(player))
-                    pendingIdentities.Add(identity);
-            }
-
-            if (pendingIdentities.Count == 0)
-                return false;
-
-            _pendingAsyncObservers[spawnId] = new PendingAsyncObserverSpawn(player, pendingIdentities);
-            return true;
-        }
-
-        private void RemovePendingAsyncObservers(PlayerID player, List<NetworkIdentity> identities,
-            HashSet<NetworkIdentity> unconfirmed = null, List<NetworkIdentity> cancelledRoots = null,
-            List<NetworkIdentity> confirmedRemoved = null)
-        {
-            if (_pendingAsyncObservers.Count == 0 && _readyAsyncObservers.Count == 0)
-                return;
-
-            var pendingIds = ListPool<SpawnID>.Instantiate();
-            var readyIds = ListPool<SpawnID>.Instantiate();
-
-            foreach (var pair in _pendingAsyncObservers)
-            {
-                var pending = pair.Value;
-                if (pending.player == player && AsyncTransactionIntersects(pending.identities, identities))
-                    pendingIds.Add(pair.Key);
-            }
-
-            foreach (var pair in _readyAsyncObservers)
-            {
-                var ready = pair.Value;
-                if (ready.player == player && AsyncTransactionIntersects(ready.identities, identities))
-                    readyIds.Add(pair.Key);
-            }
-
-            for (var keyIndex = 0; keyIndex < pendingIds.Count; keyIndex++)
-            {
-                if (!_pendingAsyncObservers.Remove(pendingIds[keyIndex], out var pending))
-                    continue;
-
-                AddAsyncTransactionRoot(pending, cancelledRoots);
-
-                for (var i = 0; i < pending.identities.Count; i++)
-                {
-                    var identity = pending.identities[i];
-                    if (identity)
-                    {
-                        unconfirmed?.Add(identity);
-                        identity.TryRemovePendingObserver(player);
-                    }
-                }
-            }
-
-            for (var keyIndex = 0; keyIndex < readyIds.Count; keyIndex++)
-            {
-                var key = readyIds[keyIndex];
-                if (!_readyAsyncObservers.Remove(key, out var ready))
-                    continue;
-                _toCompleteNextFrame.Remove(key);
-                AddAsyncTransactionRoot(ready, cancelledRoots);
-
-                for (var i = 0; i < ready.identities.Count; i++)
-                {
-                    var identity = ready.identities[i];
-                    if (identity && identity.TryRemoveObserver(player))
-                        confirmedRemoved?.Add(identity);
-                }
-            }
-
-            ListPool<SpawnID>.Destroy(pendingIds);
-            ListPool<SpawnID>.Destroy(readyIds);
-        }
-
-        private static void AddAsyncTransactionRoot(PendingAsyncObserverSpawn pending,
-            List<NetworkIdentity> roots)
-        {
-            if (roots == null || pending.identities.Count == 0)
-                return;
-
-            var root = pending.identities[0];
-            if (root && !roots.Contains(root))
-                roots.Add(root);
-        }
-
-        private void ConsumeFailedAsyncObserverRoots(PlayerID player, List<NetworkIdentity> candidates,
-            List<NetworkIdentity> failedRoots, HashSet<NetworkIdentity> unconfirmed = null)
-        {
-            if (_failedAsyncObserverRoots.Count == 0)
-                return;
-
-            for (var i = 0; i < candidates.Count; i++)
-            {
-                var current = candidates[i];
-                while (current)
-                {
-                    if (current.id.HasValue &&
-                        _failedAsyncObserverRoots.Remove((player, current.id.Value)) &&
-                        !failedRoots.Contains(current))
-                        failedRoots.Add(current);
-                    current = current.parent;
-                }
-            }
-
-            var transaction = ListPool<NetworkIdentity>.Instantiate();
-            for (var i = 0; i < failedRoots.Count; i++)
-            {
-                var root = failedRoots[i];
-                if (!root)
-                    continue;
-                transaction.Clear();
-                GetComponentsInChildren(root.gameObject, transaction);
-                for (var j = 0; j < transaction.Count; j++)
-                {
-                    var member = transaction[j];
-                    if (!member)
-                        continue;
-                    member.TryRemovePendingObserver(player);
-                    unconfirmed?.Add(member);
-                }
-            }
-            ListPool<NetworkIdentity>.Destroy(transaction);
-        }
-
-        private static bool AsyncTransactionIntersects(List<NetworkIdentity> transaction,
-            List<NetworkIdentity> identities)
-        {
-            for (var i = 0; i < identities.Count; i++)
-            {
-                if (transaction.Contains(identities[i]))
-                    return true;
-            }
-            return false;
-        }
-
         private void OnAsyncSpawnReadyPacket(PlayerID player, AsyncSpawnReadyPacket data, bool asServer)
         {
             if (!_asServer || data.sceneId != _sceneId)
                 return;
 
-            data.packetIdx = RestoreTarget(data.packetIdx, player);
-
-            if (!_pendingAsyncObservers.TryGetValue(data.packetIdx, out var pending) ||
-                pending.player != player || !pending.sent)
-                return;
-
-            _pendingAsyncObservers.Remove(data.packetIdx);
-
-            if (!data.success)
-            {
-                var root = MarkAsyncObserverSpawnFailed(pending);
-                // Clear the receiver's failure tombstone and any dependent staged spawns. The
-                // identities remain pending until visibility turns false, suppressing retries.
-                if (root)
-                    SendDespawnPacket(player, root, false);
-                return;
-            }
-
-            // Make the ready transaction visible before invoking user callbacks. A callback may
-            // remove visibility or despawn the root; that cancellation must suppress FinishSpawn.
-            _readyAsyncObservers[data.packetIdx] = pending;
-
-            _asyncObserverPromotionDepth++;
-            try
-            {
-                for (var i = 0; i < pending.identities.Count; i++)
-                {
-                    var identity = pending.identities[i];
-                    if (!identity || !identity.isSpawned || !identity.TryPromotePendingObserver(player))
-                        continue;
-
-                    onObserverAdded?.Invoke(player, identity);
-                    identity.TriggerOnPreObserverAdded(player, false);
-                    _observerEvents.Add(player, identity, false);
-                }
-
-                for (var i = 0; i < pending.identities.Count; i++)
-                {
-                    var identity = pending.identities[i];
-                    if (!identity || !identity.id.HasValue ||
-                        identity.gameObject.GetComponent<NetworkIdentity>() != identity)
-                        continue;
-
-                    _playersManager.Send(player, new ChangeParentPacket
-                    {
-                        sceneId = _sceneId,
-                        childId = identity.id.Value,
-                        newParentId = identity.parent ? identity.parent.id : null,
-                        path = identity.invertedPathToNearestParentArray,
-                        worldPositionStays = false
-                    });
-                }
-
-                for (var i = 0; i < pending.identities.Count; i++)
-                {
-                    var identity = pending.identities[i];
-                    if (identity && identity.id.HasValue && identity.IsObserver(player))
-                        onSentSpawnPacket?.Invoke(player, _sceneId, identity.id.Value);
-                }
-
-                // Finish must be sent only after observer-state packets produced above have flushed,
-                // and only if no callback cancelled the transaction while it was being promoted.
-                if (_readyAsyncObservers.ContainsKey(data.packetIdx))
-                    _toCompleteNextFrame.Add(data.packetIdx);
-            }
-            finally
-            {
-                _asyncObserverPromotionDepth--;
-            }
+            _asyncObservers.ReceiveReady(player, RestoreTarget(data.packetIdx, player), data.success);
         }
 
-        private void ExpireTimedOutAsyncObservers()
+        private void OnAsyncObserverAdded(PlayerID player, NetworkIdentity identity)
         {
-            if (!_asServer || _pendingAsyncObservers.Count == 0)
-                return;
-
-            float now = Time.realtimeSinceStartup;
-            var expired = ListPool<SpawnID>.Instantiate();
-            foreach (var pair in _pendingAsyncObservers)
-            {
-                var pending = pair.Value;
-                if (!pending.sent || now - pending.createdAt < asyncSpawnReadyTimeoutSeconds)
-                    continue;
-
-                expired.Add(pair.Key);
-            }
-
-            for (var i = 0; i < expired.Count; i++)
-            {
-                if (!_pendingAsyncObservers.Remove(expired[i], out var pending))
-                    continue;
-
-                var root = pending.identities.Count > 0 ? pending.identities[0] : null;
-
-                for (var j = 0; j < pending.identities.Count; j++)
-                {
-                    var identity = pending.identities[j];
-                    if (identity)
-                        identity.TryRemovePendingObserver(pending.player);
-                }
-
-                PurrLogger.LogWarning(
-                    $"InstantiateAsync spawn {expired[i]} did not become ready on player {pending.player} within " +
-                    $"{asyncSpawnReadyTimeoutSeconds:0} seconds. The remote operation was cancelled and the spawn " +
-                    "is resent synchronously.", root);
-
-                if (!root)
-                    continue;
-
-                SendDespawnPacket(pending.player, root, false);
-
-                // A timeout is transient (slow remote instantiate, congested link), unlike an
-                // explicit receiver failure it must not tombstone the player, or the identity
-                // stays invisible to them for its entire lifetime. The pending state was cleared
-                // above, so re-evaluating resends the spawn synchronously: no ready handshake,
-                // no second timeout, and a late Ready for the old transaction is ignored.
-                //For context, this was a previous bug that should now be fixed, hence the bigger comment
-                if (root.isSpawned)
-                    EvaluateVisibility(pending.player, root.transform);
-            }
-
-            ListPool<SpawnID>.Destroy(expired);
+            onObserverAdded?.Invoke(player, identity);
+            identity.TriggerOnPreObserverAdded(player, false);
+            _observerEvents.Add(player, identity, false);
         }
 
-        private NetworkIdentity MarkAsyncObserverSpawnFailed(PendingAsyncObserverSpawn pending)
+        private void SendAsyncObserverState(PlayerID player, List<NetworkIdentity> identities)
         {
-            var root = pending.identities.Count > 0 ? pending.identities[0] : null;
+            for (var i = 0; i < identities.Count; i++)
+            {
+                var identity = identities[i];
+                if (!identity || !identity.id.HasValue ||
+                    identity.gameObject.GetComponent<NetworkIdentity>() != identity)
+                    continue;
 
-            if (root && root.id.HasValue)
-                _failedAsyncObserverRoots.Add((pending.player, root.id.Value));
-            return root;
+                _playersManager.Send(player, new ChangeParentPacket
+                {
+                    sceneId = _sceneId,
+                    childId = identity.id.Value,
+                    newParentId = identity.parent ? identity.parent.id : null,
+                    path = identity.invertedPathToNearestParentArray,
+                    worldPositionStays = false
+                });
+            }
+
+            for (var i = 0; i < identities.Count; i++)
+            {
+                var identity = identities[i];
+                if (identity && identity.id.HasValue && identity.IsObserver(player))
+                    onSentSpawnPacket?.Invoke(player, _sceneId, identity.id.Value);
+            }
         }
 
         private struct PrototypeCacheEntry
@@ -2578,7 +2252,7 @@ namespace PurrNet.Modules
                             borrowedPrototype);
                         _spawnPacketMarker.End();
 
-                        if (sendAsync && _pendingAsyncObservers.ContainsKey(spawnId))
+                        if (sendAsync && _asyncObservers.IsPending(spawnId))
                             return;
                     }
 
@@ -2724,7 +2398,7 @@ namespace PurrNet.Modules
         {
             using var _ = _visibilityLostMarker.Auto();
 
-            if (!HasActiveAsyncObserverState)
+            if (!_asyncObservers.HasActive)
             {
                 for (var i = 0; i < children.Count; i++)
                 {
@@ -2750,8 +2424,8 @@ namespace PurrNet.Modules
             var cancelledRoots = ListPool<NetworkIdentity>.Instantiate();
             var confirmedRemoved = ListPool<NetworkIdentity>.Instantiate();
             var failedRoots = ListPool<NetworkIdentity>.Instantiate();
-            RemovePendingAsyncObservers(player, children, unconfirmed, cancelledRoots, confirmedRemoved);
-            ConsumeFailedAsyncObserverRoots(player, children, failedRoots, unconfirmed);
+            _asyncObservers.CancelIntersecting(player, children, unconfirmed, cancelledRoots, confirmedRemoved);
+            _asyncObservers.ConsumeFailedRoots(player, children, failedRoots, unconfirmed);
 
             for (var i = 0; i < children.Count; i++)
             {
@@ -2792,7 +2466,7 @@ namespace PurrNet.Modules
                     SendDespawnPacket(player, cancelledRoot, true);
 
                     if (cancelledRoot != identity)
-                        _collateralCancelRetries.Add((player, cancelledRoot));
+                        _asyncObservers.ScheduleRetry(player, cancelledRoot);
                 }
 
                 for (var i = 0; i < failedRoots.Count; i++)
@@ -2871,7 +2545,7 @@ namespace PurrNet.Modules
 
             var spawnId = new SpawnID(idx, player, _playersManager.localPlayerId);
             if (_asServer && isAsync)
-                isAsync = MoveObserversToAsyncPending(spawnId, player, spawned);
+                isAsync = _asyncObservers.MoveToPending(spawnId, player, spawned);
             var data = BitPackerPool.Get();
 
             try
@@ -3441,9 +3115,8 @@ namespace PurrNet.Modules
                 {
                     var packet = packets[i];
 
-                    if (packet.isAsync &&
-                        _pendingAsyncObservers.TryGetValue(packet.packetIdx, out var pendingAsync))
-                        pendingAsync.sent = true;
+                    if (packet.isAsync)
+                        _asyncObservers.MarkSent(packet.packetIdx);
 
                     if (failed || (_asServer && packet.isAsync))
                         continue;
@@ -3507,9 +3180,11 @@ namespace PurrNet.Modules
         public void PostNetworkMessages()
         {
             RevertUnauthorizedParentChanges();
-            RetryCollateralCancelledSpawns();
+            if (_asServer)
+                _asyncObservers.RetryCollateralCancelledSpawns();
             FlushHeldAsyncSpawnReadies();
-            ExpireTimedOutAsyncObservers();
+            if (_asServer)
+                _asyncObservers.ExpireTimedOut();
             _spawnBatches.Flush();
             _observerEvents.Flush();
             TriggerSpawnSentEvents();
@@ -3606,8 +3281,7 @@ namespace PurrNet.Modules
 
                 targets.Add(toComplete.target);
 
-                if (_readyAsyncObservers.Count > 0)
-                    _readyAsyncObservers.Remove(toComplete);
+                _asyncObservers.MarkFinished(toComplete);
             }
 
             if (_completeOrder.Count == 1)
@@ -4428,7 +4102,7 @@ namespace PurrNet.Modules
             if (!_asServer)
                 return;
 
-            if (!HasActiveAsyncObserverState)
+            if (!_asyncObservers.HasActive)
             {
                 if (identity.TryRemoveObserver(player))
                 {
@@ -4444,8 +4118,8 @@ namespace PurrNet.Modules
             var confirmedRemoved = ListPool<NetworkIdentity>.Instantiate();
             var failedRoots = ListPool<NetworkIdentity>.Instantiate();
             identity.gameObject.GetComponents(identities);
-            ConsumeFailedAsyncObserverRoots(player, identities, failedRoots);
-            RemovePendingAsyncObservers(player, identities, null, cancelledRoots, confirmedRemoved);
+            _asyncObservers.ConsumeFailedRoots(player, identities, failedRoots);
+            _asyncObservers.CancelIntersecting(player, identities, null, cancelledRoots, confirmedRemoved);
 
             bool identityHandled = false;
             for (var i = 0; i < cancelledRoots.Count; i++)
@@ -4532,26 +4206,11 @@ namespace PurrNet.Modules
         {
             if (identity.id.HasValue)
             {
-                RemoveFailedAsyncObserverRoots(identity.id.Value);
+                _asyncObservers.RemoveFailedRoot(identity.id.Value);
                 _registry.Remove(identity.id.Value, identity);
                 using (UnregisterCallbacksMarker.Auto())
                     onIdentityRemoved?.Invoke(identity);
             }
-        }
-
-        private void RemoveFailedAsyncObserverRoots(NetworkID root)
-        {
-            if (_failedAsyncObserverRoots.Count == 0)
-                return;
-
-            _failedAsyncObserverRootFilter = root;
-            _failedAsyncObserverRootPredicate ??= MatchesFailedAsyncObserverRootFilter;
-            _failedAsyncObserverRoots.RemoveWhere(_failedAsyncObserverRootPredicate);
-        }
-
-        private bool MatchesFailedAsyncObserverRootFilter((PlayerID player, NetworkID root) pair)
-        {
-            return pair.root == _failedAsyncObserverRootFilter;
         }
 
         internal void CleanupDestroyedIdentity(NetworkIdentity identity)
@@ -4567,7 +4226,7 @@ namespace PurrNet.Modules
             if (!_registry.IsRegistered(nid.Value, identity))
                 return;
 
-            if (!HasActiveAsyncObserverState)
+            if (!_asyncObservers.HasActive)
             {
                 if (_enabled && !_isDisposed && _asServer && _playersManager != null &&
                     identity.observers.Count > 0)
@@ -4614,8 +4273,8 @@ namespace PurrNet.Modules
                 var cancelledRoots = ListPool<NetworkIdentity>.Instantiate();
                 var confirmedRemoved = ListPool<NetworkIdentity>.Instantiate();
                 var failedRoots = ListPool<NetworkIdentity>.Instantiate();
-                ConsumeFailedAsyncObserverRoots(target, destroyed, failedRoots);
-                RemovePendingAsyncObservers(target, destroyed, null, cancelledRoots, confirmedRemoved);
+                _asyncObservers.ConsumeFailedRoots(target, destroyed, failedRoots);
+                _asyncObservers.CancelIntersecting(target, destroyed, null, cancelledRoots, confirmedRemoved);
 
                 for (var removedIndex = 0; removedIndex < confirmedRemoved.Count; removedIndex++)
                 {
@@ -4655,7 +4314,7 @@ namespace PurrNet.Modules
                 ListPool<NetworkIdentity>.Destroy(failedRoots);
             }
             ListPool<NetworkIdentity>.Destroy(destroyed);
-            RemoveFailedAsyncObserverRoots(nid.Value);
+            _asyncObservers.RemoveFailedRoot(nid.Value);
 
             _registry.Remove(nid.Value, identity);
             onIdentityRemoved?.Invoke(identity);
