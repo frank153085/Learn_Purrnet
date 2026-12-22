@@ -38,6 +38,7 @@ namespace PurrNet.Modules
         private readonly SpawnedIdentityRegistry _registry = new();
         private readonly ObserverEventBatch _observerEvents;
         private readonly SpawnPacketBatcher _spawnBatches;
+        private readonly PendingSpawnQueue _pendingSpawns;
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
@@ -150,6 +151,7 @@ namespace PurrNet.Modules
             _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid));
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 ClearPrototypeCache, KickFailedPlayer);
+            _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
 
             _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
             _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
@@ -423,7 +425,7 @@ namespace PurrNet.Modules
             _pendingUnauthorizedParentReverts.Clear();
             ClearAsyncSpawnState();
             _cachedPrefabAsyncShapes.Clear();
-            _pendingLocalDespawnEchoes.Dispose();
+            _pendingSpawns.ClearLocalEchoes();
             PurrNetGameObjectUtils.onGameObjectCreated -= OnGameObjectCreated;
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
             UnityProxy.onAsyncInstantiateCompleted -= OnAsyncInstantiateCompleted;
@@ -463,7 +465,7 @@ namespace PurrNet.Modules
         public void TransferToNewServer()
         {
             ClearAsyncSpawnState();
-            _pendingLocalDespawnEchoes.Dispose();
+            _pendingSpawns.ClearLocalEchoes();
             isReadyToSpawn = false;
             _nextId = default;
             _isPlayerReady = false;
@@ -519,7 +521,7 @@ namespace PurrNet.Modules
 
         public bool Cleanup()
         {
-            _pendingLocalDespawnEchoes.Dispose();
+            _pendingSpawns.ClearLocalEchoes();
 
             var rules = _manager.networkRules;
             bool cleanupSpawned = !rules || rules.ShouldCleanupSpawnedObjectsOnDisconnect();
@@ -846,18 +848,11 @@ namespace PurrNet.Modules
             }
         }
 
-        private readonly Dictionary<SpawnID, DisposableList<NetworkIdentity>> _pendingSpawns = new();
-        private readonly HashSet<SpawnID> _asyncPendingSpawns = new();
-        private readonly List<(SpawnID packetIdx, PlayerID player, bool asServer)> _pendingFinishSpawns = new();
-        private readonly List<(PlayerID player, DespawnPacket packet, bool asServer)> _pendingDespawns = new();
-        private DisposableList<NetworkID> _pendingLocalDespawnEchoes;
-        private readonly HashSet<SpawnID> _cancelledPendingSpawns = new();
         private readonly Dictionary<SpawnID, PendingAsyncObserverSpawn> _pendingAsyncObservers = new();
         private readonly Dictionary<SpawnID, PendingAsyncObserverSpawn> _readyAsyncObservers = new();
         private readonly HashSet<(PlayerID player, NetworkID root)> _failedAsyncObserverRoots = new();
         private NetworkID _failedAsyncObserverRootFilter;
         private Predicate<(PlayerID player, NetworkID root)> _failedAsyncObserverRootPredicate;
-        private readonly HashSet<SpawnID> _relayAsyncSpawns = new();
         private readonly HashSet<NetworkID> _failedAsyncSpawnRoots = new();
         private int _asyncVisibilityDepth;
         private int _asyncObserverPromotionDepth;
@@ -1016,10 +1011,8 @@ namespace PurrNet.Modules
                 ListPool<NetworkIdentity>.Destroy(identities);
             }
             _failedAsyncObserverRoots.Clear();
-            _relayAsyncSpawns.Clear();
+            _pendingSpawns.ClearAsyncMarkers();
             _failedAsyncSpawnRoots.Clear();
-            _cancelledPendingSpawns.Clear();
-            _asyncPendingSpawns.Clear();
             _heldAsyncSpawnReadies.Clear();
             _collateralCancelRetries.Clear();
             _collateralCancelRetriesArmed.Clear();
@@ -1077,69 +1070,43 @@ namespace PurrNet.Modules
             if (data.sceneId != _sceneId)
                 return;
 
-            data.packetIdx = RestoreTarget(data.packetIdx, player);
+            _pendingSpawns.ReceiveFinish(RestoreTarget(data.packetIdx, player), player);
+        }
 
-            if (_cancelledPendingSpawns.Count > 0 && _cancelledPendingSpawns.Remove(data.packetIdx))
-                return;
-
-            if (_pendingSpawns.Remove(data.packetIdx, out var list))
+        private void FinishRemoteSpawn(SpawnID id, PlayerID spawner, DisposableList<NetworkIdentity> list, int count)
+        {
+            if (count > 0 && list[0] && _asServer)
             {
-                if (_asyncPendingSpawns.Count > 0)
-                    _asyncPendingSpawns.Remove(data.packetIdx);
-                using (list)
+                for (var i = 0; i < count; i++)
                 {
-                    int count = list.Count;
-
-                    switch (count)
-                    {
-                        case > 0 when !list[0] || !list[0].isSpawned:
-                            if (_relayAsyncSpawns.Count > 0)
-                                _relayAsyncSpawns.Remove(data.packetIdx);
-                            return;
-                        case > 0 when list[0] && _asServer:
-                        {
-                            var spawner = data.packetIdx.scope;
-                            for (var i = 0; i < count; i++)
-                            {
-                                var nid = list[i];
-                                if (!nid || !nid.isSpawned) continue;
-                                if (!nid.IsObserver(spawner)) continue;
-                                onObserverAdded?.Invoke(spawner, nid);
-                                nid.TriggerOnPreObserverAdded(spawner, true);
-                                _observerEvents.Add(spawner, nid, true);
-                            }
-
-                            var lastNid = list[count - 1];
-                            if (lastNid && lastNid.id.HasValue)
-                                _playersManager.RegisterClientLastId(spawner, lastNid.id.Value);
-
-                            bool relayAsync = _relayAsyncSpawns.Count > 0 &&
-                                              _relayAsyncSpawns.Remove(data.packetIdx);
-                            RefreshVisibilityAfterRemoteSpawn(list[0], relayAsync);
-
-                            _observerEvents.DrainFor(list);
-                            break;
-                        }
-                    }
-
-                    bool isHost = IsServerHost();
-
-                    // trigger spawn event
-                    for (var i = 0; i < count; i++)
-                    {
-                        var nid = list[i];
-                        if (!nid || !nid.isSpawned) continue;
-
-                        nid.TriggerSpawnEvent(_asServer);
-                        if (_asServer && isHost)
-                            nid.TriggerSpawnEvent(false);
-                        onIdentityAdded?.Invoke(nid);
-                    }
+                    var nid = list[i];
+                    if (!nid || !nid.isSpawned) continue;
+                    if (!nid.IsObserver(spawner)) continue;
+                    onObserverAdded?.Invoke(spawner, nid);
+                    nid.TriggerOnPreObserverAdded(spawner, true);
+                    _observerEvents.Add(spawner, nid, true);
                 }
+
+                var lastNid = list[count - 1];
+                if (lastNid && lastNid.id.HasValue)
+                    _playersManager.RegisterClientLastId(spawner, lastNid.id.Value);
+
+                bool relayAsync = _pendingSpawns.ConsumeAsyncRelay(id);
+                RefreshVisibilityAfterRemoteSpawn(list[0], relayAsync);
+                _observerEvents.DrainFor(list);
             }
-            else
+
+            bool isHost = IsServerHost();
+
+            for (var i = 0; i < count; i++)
             {
-                _pendingFinishSpawns.Add((data.packetIdx, player, asServer));
+                var nid = list[i];
+                if (!nid || !nid.isSpawned) continue;
+
+                nid.TriggerSpawnEvent(_asServer);
+                if (_asServer && isHost)
+                    nid.TriggerSpawnEvent(false);
+                onIdentityAdded?.Invoke(nid);
             }
         }
 
@@ -1168,133 +1135,20 @@ namespace PurrNet.Modules
             _spawnBatches.Flush();
         }
 
-        private void ProcessBufferedFinishSpawnsFor(SpawnID packetIdx)
+        private void ApplyBufferedDespawn(DespawnPacket packet)
         {
-            for (int i = _pendingFinishSpawns.Count - 1; i >= 0; i--)
-            {
-                var (idx, spawner, _) = _pendingFinishSpawns[i];
-                if (!idx.Equals(packetIdx))
-                    continue;
-
-                _pendingFinishSpawns.RemoveAt(i);
-
-                if (!_pendingSpawns.Remove(packetIdx, out var list))
-                    return;
-
-                if (_asyncPendingSpawns.Count > 0)
-                    _asyncPendingSpawns.Remove(packetIdx);
-
-                bool disposeList = true;
-                try
-                {
-                    int count = list.Count;
-                    // root destroyed before finishing: drop & dispose, never re-add (re-adding leaks the pooled list)
-                    if (count > 0 && !list[0])
-                        return;
-                    if (count > 0 && !list[0].isSpawned)
-                    {
-                        _pendingSpawns.Add(packetIdx, list);
-                        disposeList = false;
-                        return;
-                    }
-
-                    if (count > 0 && list[0] && _asServer)
-                    {
-                        for (int j = 0; j < count; j++)
-                        {
-                            var nid = list[j];
-                            if (!nid || !nid.isSpawned) continue;
-                            if (!nid.IsObserver(spawner)) continue;
-                            onObserverAdded?.Invoke(spawner, nid);
-                            nid.TriggerOnPreObserverAdded(spawner, true);
-                            _observerEvents.Add(spawner, nid, true);
-                        }
-
-                        var lastNid = list[count - 1];
-                        if (lastNid && lastNid.id.HasValue)
-                            _playersManager.RegisterClientLastId(spawner, lastNid.id.Value);
-
-                        bool relayAsync = _relayAsyncSpawns.Count > 0 &&
-                                          _relayAsyncSpawns.Remove(packetIdx);
-                        RefreshVisibilityAfterRemoteSpawn(list[0], relayAsync);
-
-                        _observerEvents.DrainFor(list);
-                    }
-
-                    bool isHost = IsServerHost();
-                    for (int j = 0; j < count; j++)
-                    {
-                        var nid = list[j];
-                        if (!nid || !nid.isSpawned) continue;
-                        nid.TriggerSpawnEvent(_asServer);
-                        if (_asServer && isHost)
-                            nid.TriggerSpawnEvent(false);
-                        onIdentityAdded?.Invoke(nid);
-                    }
-                }
-                finally
-                {
-                    if (disposeList && !list.isDisposed)
-                        list.Dispose();
-                }
-                return;
-            }
-        }
-
-        private void ProcessBufferedDespawnsFor(GameObjectPrototype prototype)
-        {
-            List<DespawnPacket> matched = null;
-
-            for (int i = _pendingDespawns.Count - 1; i >= 0; i--)
-            {
-                var (_, packet, _) = _pendingDespawns[i];
-
-                for (int j = 0; j < prototype.framework.Count; j++)
-                {
-                    if (prototype.framework[j].id != packet.parentId)
-                        continue;
-
-                    _pendingDespawns.RemoveAt(i);
-                    matched ??= new List<DespawnPacket>();
-                    matched.Add(packet);
-                    break;
-                }
-            }
-
-            if (matched == null)
+            if (!TryGetIdentity(packet.parentId, out var nid) || !nid)
                 return;
 
-            for (int i = matched.Count - 1; i >= 0; i--)
+            try
             {
-                var packet = matched[i];
-
-                if (!TryGetIdentity(packet.parentId, out var nid) || !nid)
-                    continue;
-
-                try
-                {
-                    CancelPendingAsyncSpawnRoot(nid);
-                    Despawn(nid.gameObject, true, true, packet.destroyAsync, UnityProxy.DEFAULT_DESTROY_ASYNC_MS);
-                }
-                catch (Exception e)
-                {
-                    PurrLogger.LogError($"ProcessBufferedDespawnsFor: exception despawning {nid.gameObject.name}: {e.Message}\n{e.StackTrace}");
-                }
+                _pendingSpawns.CancelAsyncRoot(nid);
+                Despawn(nid.gameObject, true, true, packet.destroyAsync, UnityProxy.DEFAULT_DESTROY_ASYNC_MS);
             }
-        }
-
-        private bool RemoveBufferedDespawnsFor(NetworkID rootId)
-        {
-            bool removed = false;
-            for (var i = _pendingDespawns.Count - 1; i >= 0; i--)
+            catch (Exception e)
             {
-                if (_pendingDespawns[i].packet.parentId != rootId)
-                    continue;
-
-                _pendingDespawns.RemoveAt(i);
-                removed = true;
+                PurrLogger.LogError($"ProcessBufferedDespawnsFor: exception despawning {nid.gameObject.name}: {e.Message}\n{e.StackTrace}");
             }
-            return removed;
         }
 
         private void OnPlayerUnloadedScene(PlayerID player, SceneID scene, bool asserver)
@@ -1533,10 +1387,10 @@ namespace PurrNet.Modules
                 // Client-authoritative async spawns are integrated synchronously on the server so
                 // reliable packets sent immediately after the source operation cannot overtake the
                 // server identity. They still bypass pooling and relay asynchronously to observers.
-                _relayAsyncSpawns.Add(data.packetIdx);
+                _pendingSpawns.MarkAsyncRelay(data.packetIdx);
                 if (!CompleteSpawn(data, flushData, true))
                 {
-                    _relayAsyncSpawns.Remove(data.packetIdx);
+                    _pendingSpawns.ConsumeAsyncRelay(data.packetIdx);
                     RollbackSpawnOnClient(data.packetIdx.scope, data);
                 }
                 return;
@@ -1624,7 +1478,7 @@ namespace PurrNet.Modules
                         nid.TriggerOnSpawnReceived();
                 }
 
-                if (!_pendingSpawns.TryAdd(data.packetIdx, createdNids))
+                if (!_pendingSpawns.TryStage(data.packetIdx, createdNids))
                 {
                     PurrLogger.LogError($"CompleteSpawn: failed to add spawn packet {data.packetIdx} to pending spawns.");
                     RollbackFailedSpawn(data.packetIdx, go, createdNids, false);
@@ -1633,18 +1487,18 @@ namespace PurrNet.Modules
                 ownsPendingEntry = true;
 
                 if (data.isAsync && !_asServer)
-                    _asyncPendingSpawns.Add(data.packetIdx);
-
-                if (data.isAsync && !_asServer)
+                {
+                    _pendingSpawns.MarkAsync(data.packetIdx);
                     SendAsyncSpawnReady(data.packetIdx, true);
+                }
 
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
                 if (_pendingAsyncInstantiations.Count > 0)
                     ProcessAsyncInstantiationsWaitingForParents();
                 AttachOrphansWaitingForAsyncParent();
 #endif
-                ProcessBufferedFinishSpawnsFor(data.packetIdx);
-                ProcessBufferedDespawnsFor(data.prototype);
+                _pendingSpawns.ReplayFinish(data.packetIdx);
+                _pendingSpawns.ReplayDespawns(data.prototype);
             }
             catch (Exception e)
             {
@@ -1653,7 +1507,7 @@ namespace PurrNet.Modules
                 // A buffered Finish may already have removed the entry and completed the spawn.
                 // In that case an exception came from user spawn callbacks; the network transaction
                 // is complete and must not be retroactively destroyed.
-                if (ownsPendingEntry && !_pendingSpawns.ContainsKey(data.packetIdx))
+                if (ownsPendingEntry && !_pendingSpawns.Contains(data.packetIdx))
                     return true;
 
                 RollbackFailedSpawn(data.packetIdx, go, createdNids, ownsPendingEntry);
@@ -1668,12 +1522,7 @@ namespace PurrNet.Modules
         private void RollbackFailedSpawn(SpawnID packetIdx, GameObject go,
             DisposableList<NetworkIdentity> createdNids, bool ownsPendingEntry)
         {
-            DisposableList<NetworkIdentity> pendingNids = default;
-            if (ownsPendingEntry)
-                _pendingSpawns.Remove(packetIdx, out pendingNids);
-
-            _asyncPendingSpawns.Remove(packetIdx);
-            _relayAsyncSpawns.Remove(packetIdx);
+            var pendingNids = _pendingSpawns.Rollback(packetIdx, ownsPendingEntry);
 
             if (!createdNids.isDisposed)
             {
@@ -1772,7 +1621,7 @@ namespace PurrNet.Modules
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
                 FailAsyncInstantiationsWaitingForParent(rootId);
 #endif
-                if (RemoveBufferedDespawnsFor(rootId))
+                if (_pendingSpawns.RemoveBufferedDespawnsFor(rootId))
                     _failedAsyncSpawnRoots.Remove(rootId);
             }
             SendAsyncSpawnReady(packet.packetIdx, false);
@@ -2134,11 +1983,7 @@ namespace PurrNet.Modules
             DropOrphansWaitingForAsyncParent(state.packet);
             state.DisposePacket();
 
-            for (var i = _pendingFinishSpawns.Count - 1; i >= 0; i--)
-            {
-                if (_pendingFinishSpawns[i].packetIdx.Equals(packetIdx))
-                    _pendingFinishSpawns.RemoveAt(i);
-            }
+            _pendingSpawns.RemoveBufferedFinishes(packetIdx);
             return true;
 #else
             return false;
@@ -2148,7 +1993,7 @@ namespace PurrNet.Modules
         private void RollbackSpawnOnClient(PlayerID player, SpawnPacket data)
         {
             if (_asServer)
-                _cancelledPendingSpawns.Add(data.packetIdx);
+                _pendingSpawns.Reject(data.packetIdx);
 
             if (data.prototype.framework.Count > 0)
             {
@@ -2181,8 +2026,8 @@ namespace PurrNet.Modules
 
             if (!TryGetIdentity(data.parentId, out var identity))
             {
-                if (!_asServer && !ConsumePendingLocalDespawnEcho(data.parentId))
-                    _pendingDespawns.Add((player, data, asServer));
+                if (!_asServer)
+                    _pendingSpawns.BufferDespawn(data);
                 return;
             }
 
@@ -2193,58 +2038,8 @@ namespace PurrNet.Modules
                 return;
             }
 
-            CancelPendingAsyncSpawnRoot(identity);
+            _pendingSpawns.CancelAsyncRoot(identity);
             Despawn(identity.gameObject, true, true, data.destroyAsync, UnityProxy.DEFAULT_DESTROY_ASYNC_MS);
-        }
-
-        private bool ConsumePendingLocalDespawnEcho(NetworkID identityId)
-        {
-            if (_asServer || _pendingLocalDespawnEchoes.isDisposed ||
-                !_pendingLocalDespawnEchoes.Remove(identityId))
-                return false;
-
-            if (_pendingLocalDespawnEchoes.Count == 0)
-                _pendingLocalDespawnEchoes.Dispose();
-            return true;
-        }
-
-        private void CancelPendingAsyncSpawnRoot(NetworkIdentity identity)
-        {
-            if (_asyncPendingSpawns.Count == 0 || !identity)
-                return;
-
-            // A nested despawn is part of the staged transaction: FinishSpawn must still
-            // complete its surviving identities. Only cancelling the async root removes
-            // the whole transaction because the server may intentionally omit its Finish.
-            SpawnID found = default;
-            DisposableList<NetworkIdentity> list = default;
-            bool hasFound = false;
-
-            foreach (var packetIdx in _asyncPendingSpawns)
-            {
-                if (!_pendingSpawns.TryGetValue(packetIdx, out var pending) ||
-                    pending.Count == 0 || pending[0] != identity)
-                    continue;
-
-                found = packetIdx;
-                list = pending;
-                hasFound = true;
-                break;
-            }
-
-            if (!hasFound)
-                return;
-
-            _pendingSpawns.Remove(found);
-            if (!list.isDisposed)
-                list.Dispose();
-            _asyncPendingSpawns.Remove(found);
-
-            for (var i = _pendingFinishSpawns.Count - 1; i >= 0; i--)
-            {
-                if (_pendingFinishSpawns[i].packetIdx.Equals(found))
-                    _pendingFinishSpawns.RemoveAt(i);
-            }
         }
 
         /// <summary>
@@ -3471,7 +3266,7 @@ namespace PurrNet.Modules
             {
                 localDespawnId = children[0].GetNetworkID(false) ?? children[0].id;
                 if (localDespawnId.HasValue)
-                    TrackPendingLocalDespawnEcho(localDespawnId.Value);
+                    _pendingSpawns.TrackLocalEcho(localDespawnId.Value);
             }
 
             bool isHost = IsServerHost();
@@ -3563,14 +3358,6 @@ namespace PurrNet.Modules
                 HierarchyPool.PutBackInPool(pair, gameObject, false, destroyAsync, msPerFrame);
 
             ListPool<NetworkIdentity>.Destroy(children);
-        }
-
-        private void TrackPendingLocalDespawnEcho(NetworkID identityId)
-        {
-            if (_pendingLocalDespawnEchoes.isDisposed)
-                _pendingLocalDespawnEchoes = DisposableList<NetworkID>.Create(1);
-            if (!_pendingLocalDespawnEchoes.Contains(identityId))
-                _pendingLocalDespawnEchoes.Add(identityId);
         }
 
         private void SetupIdsLocally(NetworkIdentity root, ref NetworkID baseNid)
