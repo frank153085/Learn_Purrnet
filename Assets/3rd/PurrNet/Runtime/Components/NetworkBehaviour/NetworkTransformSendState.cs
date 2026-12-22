@@ -18,9 +18,9 @@ namespace PurrNet
         public bool hasRawPose;
         public bool canReuseCapture;
 
-        public uint revision { get; private set; }
-        public byte generation { get; private set; }
-        public uint epoch { get; private set; }
+        public uint revision;
+        public byte generation;
+        public uint epoch;
 
         public void BumpGeneration()
         {

@@ -48,6 +48,7 @@ namespace PurrNet.Modules
             _broadcaster = broadcaster;
             _scene = scene;
             _factory = factory;
+            _sharedPackets = new SharedPacketCache(this);
         }
 
         public void PromoteToServerModule()
@@ -1881,273 +1882,7 @@ namespace PurrNet.Modules
             return copy;
         }
 
-        private struct NTShareKey
-        {
-            public NetworkID nid;
-            public ushort tick;
-            public byte gen;
-            public byte mode;
-            public uint genEpoch;
-            public NetworkTransformVelocity velocity;
-            public byte writeFlags;
-            public byte writeRefresh;
-            public byte writeRedundancy;
-            public ushort writeTick;
-            public ushort writePrevTick;
-            public ushort writePrevPrevTick;
-            public uint writeRevision;
-        }
-
-        // Where an entry of a shared packet sits in it, so a peer that only observes some of the
-        // packet's transforms gets theirs copied out instead of encoded again.
-        private struct NTEntryRef
-        {
-            public NetworkID nid;
-            public NetworkTransform transform;
-            public uint life;
-            public int index;
-            public int bodyStart;
-            public int bodyBits;
-            public int dist;
-            public bool absolute;
-            public byte gen;
-        }
-
-        private sealed class NTSharePacket
-        {
-            public NTEntryRef[] refs = new NTEntryRef[64];
-            // Set when some peer does not observe every transform of the packet: one row of
-            // entry bits per peer slot, plus the entries every peer observes.
-            public bool mixed;
-            public int words;
-            public ulong[] rows = new ulong[0];
-            public ulong[] all = new ulong[0];
-            public int[] visible = new int[0];
-            public int allCount;
-            public long budgetBits;
-            public int keyCount;
-            public int next;
-            public NTShareKey[] keys = System.Array.Empty<NTShareKey>();
-            public BitPacker packet;
-            public List<NTUnreliableEntry> entries;
-            public NTUnreliableSendStream origin;
-            public int index;
-            public readonly List<(int index, NTLastAdaptiveWrite write)> adaptive = new();
-        }
-
-        private readonly List<NTSharePacket> _sharePackets = new();
-        private int _sharePacketCount;
-        private NTShareKey[] _shareKeys = new NTShareKey[64];
-        private int[] _shareHead = new int[64];
-        private int[] _shareHeadPass = new int[64];
-        private int _sharePass = 1;
-
-        private static bool KeyEquals(in NTShareKey a, in NTShareKey b)
-        {
-            return a.mode == b.mode && a.tick == b.tick && a.gen == b.gen &&
-                   a.genEpoch == b.genEpoch && a.nid.Equals(b.nid) &&
-                   a.velocity.posX == b.velocity.posX && a.velocity.posY == b.velocity.posY &&
-                   a.velocity.posZ == b.velocity.posZ && a.velocity.rotX == b.velocity.rotX &&
-                   a.velocity.rotY == b.velocity.rotY && a.velocity.rotZ == b.velocity.rotZ &&
-                   a.velocity.rotW == b.velocity.rotW && a.velocity.scaleX == b.velocity.scaleX &&
-                   a.velocity.scaleY == b.velocity.scaleY && a.velocity.scaleZ == b.velocity.scaleZ &&
-                   a.writeFlags == b.writeFlags && a.writeTick == b.writeTick &&
-                   a.writePrevTick == b.writePrevTick && a.writePrevPrevTick == b.writePrevPrevTick &&
-                   a.writeRevision == b.writeRevision && a.writeRefresh == b.writeRefresh &&
-                   a.writeRedundancy == b.writeRedundancy;
-        }
-
-        private bool TryBuildShareKeys(NTUnreliableSendStream stream, ushort currentTick, out int keyCount)
-        {
-            keyCount = 0;
-
-            if (stream.generationOverrides.Count > 0)
-                return false;
-
-            var pending = stream.pending;
-            bool global = stream == _global;
-            if (!global && _shareKeys.Length < pending.Count)
-                System.Array.Resize(ref _shareKeys, System.Math.Max(pending.Count, _shareKeys.Length * 2));
-
-            for (int i = 0; i < pending.Count;)
-            {
-                var nt = pending[i];
-                if (!IsLive(nt))
-                {
-                    pending.RemoveAt(i);
-                    continue;
-                }
-
-                if (nt.adaptiveDebugDumpEnabled)
-                    return false;
-
-                var nid = nt.ntNid;
-                ref var baseline = ref stream.baselines[nt.GetNTIndex(stream.asServer)];
-                bool hasAcked = baseline.has && baseline.genEpoch == nt.sendGenEpoch;
-
-                NTLastAdaptiveWrite lastWrite = null;
-                bool hasLastWrite = nt.hasSyncStrategy && (lastWrite = stream.GetAdaptive(nt)) != null;
-
-                if (hasAcked && baseline.revision == nt.capturedRevision &&
-                    (!nt.hasSyncStrategy || !hasLastWrite ||
-                     (lastWrite.restConfirmed && lastWrite.redundancy == 0)))
-                {
-                    pending.RemoveAt(i);
-                    stream.SetPending(nt, false);
-                    continue;
-                }
-
-                // Global packets are already shared by construction. No other stream will
-                // search for matching keys or replay their adaptive state.
-                if (global)
-                {
-                    keyCount++;
-                    i++;
-                    continue;
-                }
-
-                int tickDist = hasAcked ? (short)(currentTick - baseline.tick) : 0;
-                bool canDelta = hasAcked && tickDist >= 1 && tickDist < NTUnreliable.MAX_BASELINE_AGE &&
-                                nt.CanDeltaAgainst(baseline.state);
-
-                ref var key = ref _shareKeys[keyCount++];
-                key.nid = nid;
-
-                if (canDelta)
-                {
-                    key.mode = 1;
-                    key.tick = baseline.tick;
-                    key.gen = baseline.gen;
-                    key.genEpoch = baseline.genEpoch;
-                    key.velocity = baseline.velocity;
-                }
-                else
-                {
-                    key.mode = 2;
-                    key.tick = 0;
-                    key.gen = nt.sendGen;
-                    key.genEpoch = nt.sendGenEpoch;
-                    key.velocity = default;
-                }
-
-                if (hasLastWrite)
-                {
-                    key.writeFlags = (byte)(1 | (lastWrite.hasPrev ? 2 : 0) | (lastWrite.hasPrevPrev ? 4 : 0) |
-                                            (lastWrite.restConfirmed ? 8 : 0));
-                    key.writeTick = lastWrite.tick;
-                    key.writePrevTick = lastWrite.prevTick;
-                    key.writePrevPrevTick = lastWrite.prevPrevTick;
-                    key.writeRevision = lastWrite.revision;
-                    key.writeRefresh = lastWrite.refreshInterval;
-                    key.writeRedundancy = lastWrite.redundancy;
-                }
-                else
-                {
-                    key.writeFlags = 0;
-                    key.writeTick = 0;
-                    key.writePrevTick = 0;
-                    key.writePrevPrevTick = 0;
-                    key.writeRevision = 0;
-                    key.writeRefresh = 0;
-                    key.writeRedundancy = 0;
-                }
-
-                i++;
-            }
-
-            return true;
-        }
-
-        // A packet is self-contained (its dist/nid/length chains restart) and names baselines by
-        // tick, so any packet another stream wrote this tick from the same entry keys is
-        // byte-identical for this stream.
-        private NTSharePacket FindSharePacket(NTUnreliableSendStream stream, int start, int keyCount)
-        {
-            int head = stream.pending[start].GetNTIndex(_asServer);
-            if (head >= _shareHeadPass.Length || _shareHeadPass[head] != _sharePass)
-                return null;
-
-            for (int p = _shareHead[head]; p >= 0;)
-            {
-                var record = _sharePackets[p];
-                p = record.next;
-
-                if (record.budgetBits != stream.budgetBits || start + record.keyCount > keyCount)
-                    continue;
-
-                bool equal = true;
-                for (int i = 0; i < record.keyCount && equal; i++)
-                    equal = KeyEquals(record.keys[i], _shareKeys[start + i]);
-
-                if (equal)
-                    return record;
-            }
-
-            return null;
-        }
-
-        private void RecordSharePacket(NTUnreliableSendStream stream, int start, int end,
-            BitPacker packet, List<NTUnreliableEntry> entries, List<(int index, NTLastAdaptiveWrite write)> adaptive)
-        {
-            if (_sharePacketCount == _sharePackets.Count)
-                _sharePackets.Add(new NTSharePacket());
-
-            int index = _sharePacketCount++;
-            var record = _sharePackets[index];
-            record.origin = stream;
-            record.index = index;
-            stream.tickPackets.Add(index);
-            stream.tickFresh = true;
-            int keyCount = end - start;
-            record.budgetBits = stream.budgetBits;
-            record.keyCount = keyCount;
-            record.packet = packet;
-            record.entries = entries;
-            NTSharedEntries.Retain(entries);
-            record.mixed = false;
-            if (stream == _global)
-            {
-                if (record.refs.Length < _packetRefs.Count)
-                    record.refs = new NTEntryRef[System.Math.Max(_packetRefs.Count, record.refs.Length * 2)];
-                _packetRefs.CopyTo(record.refs);
-                return;
-            }
-
-            record.adaptive.AddRange(adaptive);
-            if (record.keys.Length < keyCount)
-                record.keys = new NTShareKey[System.Math.Max(keyCount, record.keys.Length * 2)];
-
-            System.Array.Copy(_shareKeys, start, record.keys, 0, keyCount);
-
-            int head = stream.pending[start].GetNTIndex(_asServer);
-            if (head >= _shareHeadPass.Length)
-            {
-                int size = System.Math.Max(head + 1, _shareHeadPass.Length * 2);
-                System.Array.Resize(ref _shareHead, size);
-                System.Array.Resize(ref _shareHeadPass, size);
-            }
-
-            record.next = _shareHeadPass[head] == _sharePass ? _shareHead[head] : -1;
-            _shareHead[head] = index;
-            _shareHeadPass[head] = _sharePass;
-        }
-
-        private void ReleaseShareGroups()
-        {
-            for (int p = 0; p < _sharePacketCount; p++)
-            {
-                var record = _sharePackets[p];
-                record.packet.Dispose();
-                record.packet = null;
-                NTSharedEntries.Release(record.entries);
-                record.entries = null;
-                record.origin = null;
-                record.adaptive.Clear();
-            }
-
-            _sharePacketCount = 0;
-            _sharePass++;
-        }
+        private readonly SharedPacketCache _sharedPackets;
 
         private void ReplaySharePacket(PlayerID player, NTUnreliableSendStream stream, NTSharePacket record)
         {
@@ -2191,7 +1926,7 @@ namespace PurrNet.Modules
             int i = start;
             for (; i < keyCount; i++)
             {
-                if (!keepRefs && i > start && FindSharePacket(stream, i, keyCount) != null)
+                if (!keepRefs && i > start && _sharedPackets.FindSharePacket(stream, i, keyCount) != null)
                     break;
 
                 var nt = stream.pending[i];
@@ -2278,7 +2013,7 @@ namespace PurrNet.Modules
                 packer.SetBitPosition(lastPos);
 
                 CommitPacket(player, stream, packer, pending);
-                RecordSharePacket(stream, start, i, packer, pending, _packetAdaptive);
+                _sharedPackets.RecordSharePacket(stream, start, i, packer, pending, _packetAdaptive);
             }
 
             _prepareUnreliableMarker.End();
@@ -2510,7 +2245,7 @@ namespace PurrNet.Modules
             var leader = stream.leader;
             for (int i = 0; i < leader.tickPackets.Count; i++)
             {
-                var record = _sharePackets[leader.tickPackets[i]];
+                var record = _sharedPackets[leader.tickPackets[i]];
                 entriesWrittenCount += record.entries.Count;
                 sharedPacketCount++;
                 CommitPacket(player, stream, record.packet, record.entries);
@@ -2556,7 +2291,7 @@ namespace PurrNet.Modules
 
             for (int p = 0; p < g.tickPackets.Count; p++)
             {
-                var record = _sharePackets[g.tickPackets[p]];
+                var record = _sharedPackets[g.tickPackets[p]];
                 var span = record.packet.ToByteData().span;
                 if (_repairs.TryGetValue(record.entries, out var previous))
                     _repairBuffers.Push(previous.bytes);
@@ -3116,7 +2851,7 @@ namespace PurrNet.Modules
             if (g.pending.Count > 0)
             {
                 _shareKeysMarker.Begin();
-                bool shareable = TryBuildShareKeys(g, _currentTick, out int keyCount);
+                bool shareable = _sharedPackets.TryBuildShareKeys(g, _currentTick, out int keyCount);
                 _shareKeysMarker.End();
 
                 if (shareable)
@@ -3141,7 +2876,7 @@ namespace PurrNet.Modules
 
             int peerCount = g.followers.Count;
             for (int p = 0; p < g.tickPackets.Count; p++)
-                MarkObservers(_sharePackets[g.tickPackets[p]], localPlayer, peerCount);
+                MarkObservers(_sharedPackets[g.tickPackets[p]], localPlayer, peerCount);
 
             for (var i = 0; i < players.Count; i++)
             {
@@ -3231,7 +2966,7 @@ namespace PurrNet.Modules
             _globalForcedSet.Clear();
             for (int p = 0; p < g.tickPackets.Count; p++)
             {
-                var record = _sharePackets[g.tickPackets[p]];
+                var record = _sharedPackets[g.tickPackets[p]];
                 int visibleCount = record.mixed ? record.visible[slot] + record.allCount : record.entries.Count;
                 if (visibleCount < record.entries.Count)
                 {
@@ -3436,7 +3171,7 @@ namespace PurrNet.Modules
                 stream.budgetBits = CalculateBudgetBits(_manager.GetMTU(player, Channel.Unreliable, _asServer));
 
             _shareKeysMarker.Begin();
-            bool shareable = TryBuildShareKeys(stream, _currentTick, out int keyCount);
+            bool shareable = _sharedPackets.TryBuildShareKeys(stream, _currentTick, out int keyCount);
             _shareKeysMarker.End();
 
             if (!shareable)
@@ -3450,7 +3185,7 @@ namespace PurrNet.Modules
 
             for (int i = 0; i < keyCount;)
             {
-                var record = FindSharePacket(stream, i, keyCount);
+                var record = _sharedPackets.FindSharePacket(stream, i, keyCount);
 
                 if (record != null)
                 {
@@ -4157,7 +3892,7 @@ namespace PurrNet.Modules
             else if (_scenePlayers.TryGetPlayersInScene(_scene, out var globalPlayers))
             {
                 SendGlobalFanout(globalPlayers, localPlayer);
-                ReleaseShareGroups();
+                _sharedPackets.ReleaseShareGroups();
             }
             else if (_scenePlayers.TryGetPlayersInScene(_scene, out var players))
             {
@@ -4213,7 +3948,7 @@ namespace PurrNet.Modules
                         TryFollow(stream);
                 }
 
-                ReleaseShareGroups();
+                _sharedPackets.ReleaseShareGroups();
             }
 
             AckHostView();
