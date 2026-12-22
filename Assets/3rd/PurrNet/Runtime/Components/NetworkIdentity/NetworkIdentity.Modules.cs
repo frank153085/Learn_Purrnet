@@ -72,17 +72,5 @@ namespace PurrNet
             return $"Module id {moduleId} doesn't exist on '{name}' ({GetType().Name}) on the {side}, which only has {_modules.Count} modules. " +
                    "The server and client registered different modules for this object; make sure both sides use the same prefab and scripts.";
         }
-
-        private void RegisterEvents()
-        {
-            for (var i = 0; i < _externalModulesView.Count; i++)
-            {
-                var module = _externalModulesView[i];
-                if (module is ITick tickableModule)
-                {
-                    _tickables.Add(tickableModule);
-                }
-            }
-        }
     }
 }

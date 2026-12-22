@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using JetBrains.Annotations;
 using PurrNet.Logging;
 using PurrNet.Modules;
@@ -382,9 +383,6 @@ namespace PurrNet
         internal PlayerID? internalOwnerServer;
         internal PlayerID? internalOwnerClient;
 
-        private TickManager _serverTickManager;
-        private TickManager _clientTickManager;
-
         private bool _isSpawnedClient;
         private bool _isSpawnedServer;
 
@@ -518,11 +516,7 @@ namespace PurrNet
             return lastKnown;
         }
 
-        private IServerSceneEvents _serverSceneEvents;
-        private int onTickCount;
-        private ITick _ticker;
-
-        private readonly List<ITick> _tickables = new List<ITick>();
+        [NonSerialized] private IdentitySubscriptions _subscriptions = IdentitySubscriptions.Create();
 
         [ContextMenu("PurrNet/Take Ownership"), PurrContextButton]
         protected void TakeOwnership()
@@ -566,202 +560,23 @@ namespace PurrNet
             Destroy(gameObject);
         }
 
-        private void InternalOnSpawn(bool asServer)
-        {
-            // ReSharper disable once SuspiciousTypeConversion.Global
-            if (_ticker == null && this is ITick ticker)
-                _ticker = ticker;
-
-            if (_ticker != null || _tickables.Count > 0)
-            {
-                RegisterTickEvent(asServer);
-            }
-
-            if (networkManager.TryGetModule<PlayersManager>(asServer, out var players))
-            {
-                // ReSharper disable once SuspiciousTypeConversion.Global
-                if (this is IPlayerEvents events)
-                {
-                    players.onPlayerJoined += events.OnPlayerConnected;
-                    players.onPlayerLeft += events.OnPlayerDisconnected;
-                    if (asServer)
-                        _serverPlayersSource = players;
-                    else _clientPlayersSource = players;
-                }
-
-                if (networkManager.TryGetModule<ScenePlayersModule>(asServer, out var scenePlayers))
-                {
-                    // ReSharper disable once SuspiciousTypeConversion.Global
-                    if (this is IServerSceneEvents sceneEvents)
-                    {
-                        _serverSceneEvents = sceneEvents;
-                        scenePlayers.onPlayerLoadedScene += OnServerJoinedScene;
-                        scenePlayers.onPlayerUnloadedScene += OnServerLeftScene;
-                        if (asServer)
-                            _serverScenePlayersSource = scenePlayers;
-                        else _clientScenePlayersSource = scenePlayers;
-                    }
-                }
-            }
-        }
-
-        // What this identity subscribed to. A promotion moves the client modules to the server, so looking them up
-        // again on despawn would miss them and leave the subscriptions behind.
-        private PlayersManager _serverPlayersSource;
-        private PlayersManager _clientPlayersSource;
-        private ScenePlayersModule _serverScenePlayersSource;
-        private ScenePlayersModule _clientScenePlayersSource;
-
-        private int _tickRegisteredServer;
-        private int _tickRegisteredClient;
-        private int _serverTickHandle = PurrAction<NetworkIdentity>.InvalidHandle;
-        private int _clientTickHandle = PurrAction<NetworkIdentity>.InvalidHandle;
-
-        private void RegisterTickEvent(bool asServer)
-        {
-            if (asServer)
-            {
-                if (_tickRegisteredServer++ > 0)
-                    return;
-
-                _serverTickManager = networkManager.GetModule<TickManager>(true);
-                _serverTickHandle = _serverTickManager.AddIdentityTick(this);
-            }
-            else
-            {
-                if (_tickRegisteredClient++ > 0)
-                    return;
-
-                _clientTickManager = networkManager.GetModule<TickManager>(false);
-                _clientTickHandle = _clientTickManager.AddIdentityTick(this);
-            }
-        }
-
-        private void InternalOnDespawn(bool asServer)
-        {
-            if (_ticker != null || _tickables.Count > 0)
-            {
-                UnregisterTickEvent(asServer);
-            }
-
-            ref var players = ref asServer ? ref _serverPlayersSource : ref _clientPlayersSource;
-            // ReSharper disable once SuspiciousTypeConversion.Global
-            if (players != null && this is IPlayerEvents events)
-            {
-                players.onPlayerJoined -= events.OnPlayerConnected;
-                players.onPlayerLeft -= events.OnPlayerDisconnected;
-            }
-            players = null;
-
-            ref var scenePlayers = ref asServer ? ref _serverScenePlayersSource : ref _clientScenePlayersSource;
-            if (scenePlayers != null)
-            {
-                scenePlayers.onPlayerLoadedScene -= OnServerJoinedScene;
-                scenePlayers.onPlayerUnloadedScene -= OnServerLeftScene;
-            }
-            scenePlayers = null;
-        }
-
-        private void UnregisterTickEvent(bool asServer)
-        {
-            if (asServer)
-            {
-                if (--_tickRegisteredServer <= 0)
-                {
-                    if (_serverTickManager != null)
-                        _serverTickManager.RemoveIdentityTick(_serverTickHandle, this);
-                    _serverTickHandle = PurrAction<NetworkIdentity>.InvalidHandle;
-                }
-            }
-            else if (--_tickRegisteredClient <= 0)
-            {
-                if (_clientTickManager != null)
-                    _clientTickManager.RemoveIdentityTick(_clientTickHandle, this);
-                _clientTickHandle = PurrAction<NetworkIdentity>.InvalidHandle;
-            }
-        }
-
-        void OnServerJoinedScene(PlayerID player, SceneID scene, bool asServer)
+        internal void OnServerJoinedScene(PlayerID player, SceneID scene, bool asServer)
         {
             if (scene == sceneId)
-                _serverSceneEvents?.OnPlayerLoadedScene(player);
+                _subscriptions.sceneEvents?.OnPlayerLoadedScene(player);
         }
 
-        void OnServerLeftScene(PlayerID player, SceneID scene, bool asServer)
+        internal void OnServerLeftScene(PlayerID player, SceneID scene, bool asServer)
         {
             if (scene == sceneId)
-                _serverSceneEvents?.OnPlayerUnloadedScene(player);
+                _subscriptions.sceneEvents?.OnPlayerUnloadedScene(player);
         }
 
-        internal void ClientTick()
-        {
-            InternalTick();
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ClientTick() => _subscriptions.ClientTick(this);
 
-            try
-            {
-                _ticker?.OnTick(_clientTickManager.tickDelta);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-            }
-
-            for (var i = 0; i < _tickables.Count; i++)
-            {
-                try
-                {
-                    var ticker = _tickables[i];
-                    ticker.OnTick(_clientTickManager.tickDelta);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-        }
-
-        internal void ServerTick()
-        {
-            if (_tickRegisteredClient <= 0)
-            {
-                InternalTick();
-
-                try
-                {
-                    _ticker?.OnTick(_serverTickManager.tickDelta);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-
-                for (var i = 0; i < _tickables.Count; i++)
-                {
-                    try
-                    {
-                        var ticker = _tickables[i];
-                        ticker.OnTick(_serverTickManager.tickDelta);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
-                }
-            }
-        }
-
-        private void InternalTick()
-        {
-            if (_whiteBlackDirty)
-            {
-                foreach (var player in _whiteBlackDirtyPlayers)
-                    EvaluateVisibility(player);
-
-                _whiteBlackDirtyPlayers.Clear();
-                _whiteBlackDirty = false;
-                UnregisterTickEvent(true);
-            }
-        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ServerTick() => _subscriptions.ServerTick(this);
 
         internal PlayerID? GetOwner(bool asServer) => asServer ? internalOwnerServer : internalOwnerClient;
 
@@ -1060,26 +875,14 @@ namespace PurrNet
             _modules.Clear();
             _nullModules?.Clear();
             _externalModulesView.Clear();
-            _tickables.Clear();
             _spawnedCount = 0;
             _onSpawnedQueue?.Clear();
-            _serverSceneEvents = null;
-            _serverTickManager = null;
-            _clientTickManager = null;
-            _serverPlayersSource = null;
-            _clientPlayersSource = null;
-            _serverScenePlayersSource = null;
-            _clientScenePlayersSource = null;
-            _ticker = null;
+            _subscriptions.ResetForPool();
             isInPool = true;
             _wasEarlySpawned = false;
-            _tickRegisteredServer = 0;
-            _tickRegisteredClient = 0;
-            _whiteBlackDirty = false;
             isManualSpawn = false;
             _whitelist.Clear();
             _blacklist.Clear();
-            _whiteBlackDirtyPlayers.Clear();
             _mutedObservers?.Clear();
         }
 
@@ -1127,8 +930,7 @@ namespace PurrNet
                 foreach (var module in _externalModulesView)
                     module.OnInitializeModules();
 
-                _tickables.Clear();
-                RegisterEvents();
+                _subscriptions.BindModules(_externalModulesView);
             }
 
             if (_visitiblityRules && !_visitiblityRules.isInitialized)
@@ -1340,7 +1142,7 @@ namespace PurrNet
                 _serverHierarchy?.CleanupDestroyedIdentity(this);
                 _clientHierarchy?.CleanupDestroyedIdentity(this);
 
-                _ticker = null;
+                _subscriptions.OnDestroy();
             }
             finally
             {
@@ -1453,7 +1255,7 @@ namespace PurrNet
         {
             RecacheHasConnectedOwner();
 
-            InternalOnSpawn(asServer);
+            _subscriptions.OnSpawn(this, asServer);
 
             try
             {
@@ -1560,7 +1362,7 @@ namespace PurrNet
         {
             if (!IsSpawned(asServer)) return;
 
-            InternalOnDespawn(asServer);
+            _subscriptions.OnDespawn(this, asServer);
 
             --_spawnedCount;
             _wasEarlySpawned = false;
@@ -1900,7 +1702,7 @@ namespace PurrNet
         public void TriggerOnObserverRemoved(PlayerID target)
         {
             if (target == localPlayerForced)
-                UnregisterTickEvent(false);
+                _subscriptions.ReleaseClientTick(this);
 
             try
             {

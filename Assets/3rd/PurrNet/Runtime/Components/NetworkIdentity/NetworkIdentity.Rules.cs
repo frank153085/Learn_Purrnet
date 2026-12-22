@@ -14,8 +14,6 @@ namespace PurrNet
 
         private readonly PurrHashSet<PlayerID> _whitelist = new PurrHashSet<PlayerID>();
 
-        private readonly PurrHashSet<PlayerID> _whiteBlackDirtyPlayers = new PurrHashSet<PlayerID>();
-
         private readonly PurrHashSet<PlayerID> _blacklist = new PurrHashSet<PlayerID>();
 
         /// <summary>
@@ -29,9 +27,6 @@ namespace PurrNet
         /// </summary>
         [UsedImplicitly] public IReadonlyHashSet<PlayerID> blacklist => _blacklist;
 
-
-        private bool _whiteBlackDirty;
-
         public bool WhitelistPlayer(PlayerID player)
         {
             if (!isServer)
@@ -43,21 +38,10 @@ namespace PurrNet
 
             if (_whitelist.Add(player))
             {
-                SetVisibilityDirty(player);
+                _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
             }
             return false;
-        }
-
-        private void SetVisibilityDirty(PlayerID player)
-        {
-            if (!_whiteBlackDirty)
-            {
-                RegisterTickEvent(true);
-                _whiteBlackDirty = true;
-            }
-
-            _whiteBlackDirtyPlayers.Add(player);
         }
 
         public bool BlacklistPlayer(PlayerID player)
@@ -71,7 +55,7 @@ namespace PurrNet
 
             if (_blacklist.Add(player))
             {
-                SetVisibilityDirty(player);
+                _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
             }
             return false;
@@ -88,7 +72,7 @@ namespace PurrNet
 
             if (_whitelist.Remove(player))
             {
-                SetVisibilityDirty(player);
+                _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
             }
             return false;
@@ -105,7 +89,7 @@ namespace PurrNet
 
             if (_blacklist.Remove(player))
             {
-                SetVisibilityDirty(player);
+                _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
             }
             return false;
