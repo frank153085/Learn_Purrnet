@@ -21,7 +21,7 @@ namespace PurrNet.Modules
 
     public delegate void SpawnDelegate(GameObject instance, bool isSceneObject);
 
-    public class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer
+    public class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer, IAsyncSpawnHost
     {
         private bool _asServer;
 
@@ -40,6 +40,7 @@ namespace PurrNet.Modules
         private readonly SpawnPacketBatcher _spawnBatches;
         private readonly PendingSpawnQueue _pendingSpawns;
         private readonly AsyncObserverTracker _asyncObservers;
+        private readonly AsyncSpawnCoordinator _asyncSpawns;
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
@@ -156,6 +157,7 @@ namespace PurrNet.Modules
             _asyncObservers = new AsyncObserverTracker(_toCompleteNextFrame, OnAsyncObserverAdded,
                 SendAsyncObserverState, (player, root) => SendDespawnPacket(player, root, false),
                 EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
+            _asyncSpawns = new AsyncSpawnCoordinator(this, sceneId, _registry, _pendingSpawns);
 
             _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
             _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
@@ -852,7 +854,6 @@ namespace PurrNet.Modules
             }
         }
 
-        private readonly HashSet<NetworkID> _failedAsyncSpawnRoots = new();
         private int _asyncVisibilityDepth;
         // One-way: later catch-up packets must retain bypass checks after async/unpooled provenance appears.
         private bool _hasConfiguredPoolBypass;
@@ -861,101 +862,12 @@ namespace PurrNet.Modules
 
         internal static float debugHoldAsyncSpawnReadySeconds;
 
-        private readonly List<(float dueTime, AsyncSpawnReadyPacket packet)> _heldAsyncSpawnReadies = new();
-
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-        private sealed class PendingAsyncInstantiation
-        {
-            public SpawnPacket packet;
-            public AsyncInstantiateOperation<GameObject> operation;
-            public GameObject result;
-            public bool flushData;
-            public bool cancelled;
-            bool _packetDisposed;
-
-            public void DisposePacket()
-            {
-                if (_packetDisposed)
-                    return;
-                _packetDisposed = true;
-                packet.Dispose();
-            }
-        }
-
-        private readonly Dictionary<NetworkID, PendingAsyncInstantiation> _pendingAsyncInstantiations = new();
-        private readonly HashSet<NetworkID> _reservedAsyncNetworkIds = new();
-
-        private readonly struct OrphanAwaitingAsyncParent
-        {
-            public readonly NetworkIdentity identity;
-            public readonly int[] path;
-            public readonly Vector3 position;
-            public readonly Quaternion rotation;
-            public readonly Vector3 scale;
-
-            public OrphanAwaitingAsyncParent(NetworkIdentity identity, GameObjectPrototype prototype)
-            {
-                this.identity = identity;
-                position = prototype.position;
-                rotation = prototype.rotation;
-                scale = prototype.scale;
-
-                var source = prototype.path;
-                if (source == null || source.Length == 0)
-                {
-                    path = Array.Empty<int>();
-                }
-                else
-                {
-                    path = new int[source.Length];
-                    Array.Copy(source, path, source.Length);
-                }
-            }
-        }
-
-        /// <summary>
-        /// Spawned identities whose parent id is reserved by a pending InstantiateAsync. They are
-        /// applied and live immediately (traffic keeps flowing to them) but stay parked at the
-        /// scene root until the parent's async instantiation registers its identities.
-        /// </summary>
-        private readonly Dictionary<NetworkID, List<OrphanAwaitingAsyncParent>> _orphansWaitingForAsyncParent = new();
-#endif
-
         private void ClearAsyncSpawnState()
         {
             _asyncObservers.Clear();
             _pendingSpawns.ClearAsyncMarkers();
-            _failedAsyncSpawnRoots.Clear();
-            _heldAsyncSpawnReadies.Clear();
             _asyncVisibilityDepth = 0;
-
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-            if (_orphansWaitingForAsyncParent.Count > 0)
-            {
-                foreach (var orphans in _orphansWaitingForAsyncParent.Values)
-                    ListPool<OrphanAwaitingAsyncParent>.Destroy(orphans);
-                _orphansWaitingForAsyncParent.Clear();
-            }
-
-            if (_pendingAsyncInstantiations.Count > 0)
-            {
-                var states = new List<PendingAsyncInstantiation>(_pendingAsyncInstantiations.Values);
-                _pendingAsyncInstantiations.Clear();
-                _reservedAsyncNetworkIds.Clear();
-
-                for (var i = 0; i < states.Count; i++)
-                {
-                    var state = states[i];
-                    state.cancelled = true;
-                    try { state.operation?.Cancel(); }
-                    catch { /* teardown must continue */ }
-                    if (state.result)
-                        UnityProxy.DestroyDirectly(state.result);
-                    state.result = null;
-                    state.DisposePacket();
-                }
-            }
-#endif
+            _asyncSpawns.Clear();
         }
 
         private void OnFinishSpawnPacketBatch(PlayerID player, FinishSpawnPacketBatch data, bool asServer)
@@ -1282,7 +1194,7 @@ namespace PurrNet.Modules
             if (_asServer)
                 RollbackSpawnOnClient(packet.packetIdx.scope, packet);
             else
-                SendAsyncSpawnFailure(packet);
+                _asyncSpawns.Reject(packet);
         }
 
         private void CompleteReceivedSpawn(SpawnPacket data, bool flushData)
@@ -1307,12 +1219,7 @@ namespace PurrNet.Modules
                 return;
             }
 
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-            BeginAsyncRemoteSpawn(data, flushData);
-#else
-            PurrLogger.LogError("Received an asynchronous spawn on a Unity version that does not support Object.InstantiateAsync.");
-            SendAsyncSpawnFailure(data);
-#endif
+            _asyncSpawns.Begin(data, flushData);
         }
 
         private bool CompleteSpawn(SpawnPacket data, bool flushData, bool forceUnpooled = false)
@@ -1354,8 +1261,7 @@ namespace PurrNet.Modules
                 for (var i = 0; i < createdNids.Count; i++)
                 {
                     var nid = createdNids[i];
-                    if (_failedAsyncSpawnRoots.Count > 0 && nid.id.HasValue)
-                        _failedAsyncSpawnRoots.Remove(nid.id.Value);
+                    _asyncSpawns.OnRegistering(nid);
                     nid.SetIdentity(_manager, this, _sceneId, _asServer, isHost);
                     RegisterIdentity(nid, false, false);
                 }
@@ -1400,14 +1306,10 @@ namespace PurrNet.Modules
                 if (data.isAsync && !_asServer)
                 {
                     _pendingSpawns.MarkAsync(data.packetIdx);
-                    SendAsyncSpawnReady(data.packetIdx, true);
+                    _asyncSpawns.SendReady(data.packetIdx, true);
                 }
 
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-                if (_pendingAsyncInstantiations.Count > 0)
-                    ProcessAsyncInstantiationsWaitingForParents();
-                AttachOrphansWaitingForAsyncParent();
-#endif
+                _asyncSpawns.ResumeWaiting();
                 _pendingSpawns.ReplayFinish(data.packetIdx);
                 _pendingSpawns.ReplayDespawns(data.prototype);
             }
@@ -1485,420 +1387,28 @@ namespace PurrNet.Modules
             }
         }
 
-        private void SendAsyncSpawnReady(SpawnID packetIdx, bool success)
+        bool IAsyncSpawnHost.isServer => _asServer;
+        bool IAsyncSpawnHost.isActive => _enabled && !_isDisposed;
+
+        bool IAsyncSpawnHost.TryGetIdentity(NetworkID id, out NetworkIdentity identity) =>
+            TryGetIdentity(id, out identity);
+
+        bool IAsyncSpawnHost.TryGetPrefabData(PrefabID id, out PrefabData prefab) =>
+            _manager.prefabResolver.TryGetPrefabData(id, out prefab);
+
+        void IAsyncSpawnHost.SendReady(AsyncSpawnReadyPacket packet) => _playersManager.SendToServer(packet);
+
+        void IAsyncSpawnHost.ApplyParent(NetworkIdentity identity, NetworkIdentity parent, int[] path) =>
+            ApplyParentChange(identity, parent, path, false);
+
+        GameObject IAsyncSpawnHost.FinalizeInstance(GameObject instance, GameObjectPrototype prototype, bool shouldActivate) =>
+            FinalizePrototypeInstance(instance, prototype, shouldActivate);
+
+        bool IAsyncSpawnHost.CompleteInstance(SpawnPacket packet, bool flushData, GameObject instance,
+            DisposableList<NetworkIdentity> identities)
         {
-            if (_asServer || !_enabled || _isDisposed)
-                return;
-
-            var packet = new AsyncSpawnReadyPacket
-            {
-                sceneId = _sceneId,
-                packetIdx = packetIdx,
-                success = success
-            };
-
-            if (debugHoldAsyncSpawnReadySeconds > 0f)
-            {
-                _heldAsyncSpawnReadies.Add((Time.realtimeSinceStartup + debugHoldAsyncSpawnReadySeconds, packet));
-                return;
-            }
-
-            _playersManager.SendToServer(packet);
-        }
-
-        private void FlushHeldAsyncSpawnReadies()
-        {
-            if (_asServer || _heldAsyncSpawnReadies.Count == 0)
-                return;
-
-            float now = Time.realtimeSinceStartup;
-            for (var i = 0; i < _heldAsyncSpawnReadies.Count; i++)
-            {
-                if (now < _heldAsyncSpawnReadies[i].dueTime)
-                    continue;
-
-                if (_enabled && !_isDisposed)
-                    _playersManager.SendToServer(_heldAsyncSpawnReadies[i].packet);
-                _heldAsyncSpawnReadies.RemoveAt(i--);
-            }
-        }
-
-        private void SendAsyncSpawnFailure(SpawnPacket packet)
-        {
-            if (packet.prototype.framework.Count > 0)
-            {
-                var rootId = packet.prototype.framework[0].id;
-                _failedAsyncSpawnRoots.Add(rootId);
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-                FailAsyncInstantiationsWaitingForParent(rootId);
-#endif
-                if (_pendingSpawns.RemoveBufferedDespawnsFor(rootId))
-                    _failedAsyncSpawnRoots.Remove(rootId);
-            }
-            SendAsyncSpawnReady(packet.packetIdx, false);
-        }
-
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-        private void BeginAsyncRemoteSpawn(SpawnPacket data, bool flushData)
-        {
-            if (data.prototype.framework.Count == 0)
-            {
-                SendAsyncSpawnFailure(data);
-                return;
-            }
-
-            var reserved = ListPool<NetworkID>.Instantiate();
-            for (var i = 0; i < data.prototype.framework.Count; i++)
-            {
-                var id = data.prototype.framework[i].id;
-                if (_registry.Contains(id) || !_reservedAsyncNetworkIds.Add(id))
-                {
-                    for (var j = 0; j < reserved.Count; j++)
-                        _reservedAsyncNetworkIds.Remove(reserved[j]);
-                    ListPool<NetworkID>.Destroy(reserved);
-                    PurrLogger.LogError($"Async spawn packet {data.packetIdx} contains an identity id that is already active or pending: {id}.");
-                    SendAsyncSpawnFailure(data);
-                    return;
-                }
-                reserved.Add(id);
-            }
-            ListPool<NetworkID>.Destroy(reserved);
-
-            var prefabId = data.prototype.framework[0].pid.prefabId;
-            if (!_manager.prefabResolver.TryGetPrefabData(prefabId, out var prefabData) || !prefabData.prefab)
-            {
-                ReleaseAsyncReservations(data);
-                SendAsyncSpawnFailure(data);
-                return;
-            }
-
-            var packetCopy = new SpawnPacket
-            {
-                sceneId = data.sceneId,
-                packetIdx = data.packetIdx,
-                bypassPool = true,
-                isAsync = true,
-                prototype = data.prototype.Clone(),
-                customData = data.customData.Duplicate()
-            };
-
-            var rootId = packetCopy.prototype.framework[0].id;
-            var state = new PendingAsyncInstantiation
-            {
-                packet = packetCopy,
-                flushData = flushData
-            };
-
-            try
-            {
-                state.operation = UnityProxy.InstantiateAsyncDirectly(prefabData.prefab);
-                _pendingAsyncInstantiations.Add(rootId, state);
-                state.operation.completed += _ => OnAsyncRemoteInstantiateCompleted(rootId, state, prefabData.prefab);
-            }
-            catch (Exception e)
-            {
-                _pendingAsyncInstantiations.Remove(rootId);
-                ReleaseAsyncReservations(packetCopy);
-                state.DisposePacket();
-                PurrLogger.LogError($"Failed to start remote InstantiateAsync for `{prefabData.prefab.name}`: {e.Message}");
-                SendAsyncSpawnFailure(data);
-            }
-        }
-
-        private void OnAsyncRemoteInstantiateCompleted(NetworkID rootId, PendingAsyncInstantiation state,
-            GameObject prefab)
-        {
-            GameObject result = null;
-            try
-            {
-                var results = state.operation.Result;
-                if (results != null && results.Length > 0)
-                    result = results[0];
-
-                if (results != null)
-                {
-                    for (var i = 1; i < results.Length; i++)
-                    {
-                        if (results[i])
-                            UnityProxy.DestroyDirectly(results[i]);
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Cancellation is an expected outcome when visibility is revoked mid-operation.
-            }
-            catch (Exception e)
-            {
-                PurrLogger.LogError($"Remote InstantiateAsync for `{prefab.name}` failed: {e.Message}");
-            }
-
-            if (state.cancelled ||
-                !_pendingAsyncInstantiations.TryGetValue(rootId, out var current) || current != state)
-            {
-                if (result)
-                    UnityProxy.DestroyDirectly(result);
-                return;
-            }
-
-            if (!_enabled || _isDisposed)
-            {
-                _pendingAsyncInstantiations.Remove(rootId);
-                ReleaseAsyncReservations(state.packet);
-                if (result)
-                    UnityProxy.DestroyDirectly(result);
-                state.DisposePacket();
-                return;
-            }
-
-            if (!result)
-            {
-                FailPendingAsyncInstantiation(rootId, state, null);
-                return;
-            }
-
-            var prefabId = state.packet.prototype.framework[0].pid.prefabId;
-            var identities = ListPool<NetworkIdentity>.Instantiate();
-            try
-            {
-                result.GetComponentsInChildren(true, identities);
-                NetworkManager.SetupPrefabInfo(result, prefabId, false, identities);
-                if (!HasMatchingAsyncNetworkShape(prefab, result, identities, out var mismatch))
-                {
-                    ReportAsyncShapeMismatch(prefab, result, mismatch);
-                    FailPendingAsyncInstantiation(rootId, state, result);
-                    return;
-                }
-            }
-            finally
-            {
-                ListPool<NetworkIdentity>.Destroy(identities);
-            }
-
-            state.result = result;
-            TryCompletePendingAsyncInstantiation(rootId, state);
-        }
-
-        private void TryCompletePendingAsyncInstantiation(NetworkID rootId, PendingAsyncInstantiation state)
-        {
-            if (state.cancelled || !state.result || !_enabled || _isDisposed ||
-                !_pendingAsyncInstantiations.TryGetValue(rootId, out var current) || current != state)
-                return;
-
-            if (state.packet.prototype.parentID.HasValue &&
-                !TryGetIdentity(state.packet.prototype.parentID.Value, out _))
-            {
-                if (_failedAsyncSpawnRoots.Contains(state.packet.prototype.parentID.Value))
-                    FailPendingAsyncInstantiation(rootId, state, state.result);
-                return;
-            }
-
-            ReleaseAsyncReservations(state.packet);
-
-            for (var i = 0; i < state.packet.prototype.framework.Count; i++)
-            {
-                if (!TryGetIdentity(state.packet.prototype.framework[i].id, out _))
-                    continue;
-                FailPendingAsyncInstantiation(rootId, state, state.result);
-                return;
-            }
-
-            var createdNids = DisposableList<NetworkIdentity>.Create(16);
-            if (!TryApplyPrototypeToExisting(state.result, state.packet.prototype, createdNids.list,
-                    out var shouldActivate))
-            {
-                createdNids.Dispose();
-                PurrLogger.LogError(
-                    $"`InstantiateAsync` could not apply spawn packet {state.packet.packetIdx} because the receiver got a partial or mismatched NetworkIdentity hierarchy.",
-                    state.result);
-                FailPendingAsyncInstantiation(rootId, state, state.result);
-                return;
-            }
-
-            var result = FinalizePrototypeInstance(state.result, state.packet.prototype, shouldActivate);
-            _pendingAsyncInstantiations.Remove(rootId);
-            state.result = null;
-
             _hasConfiguredPoolBypass = true;
-            bool completed = CompleteSpawnWithInstance(state.packet, state.flushData, result, createdNids);
-            if (!completed)
-            {
-                DropOrphansWaitingForAsyncParent(state.packet);
-                SendAsyncSpawnFailure(state.packet);
-            }
-            state.DisposePacket();
-        }
-
-        private void AttachOrphansWaitingForAsyncParent()
-        {
-            if (_orphansWaitingForAsyncParent.Count == 0)
-                return;
-
-            List<NetworkID> readyParents = null;
-            foreach (var pair in _orphansWaitingForAsyncParent)
-            {
-                if (!TryGetIdentity(pair.Key, out _))
-                    continue;
-                readyParents ??= ListPool<NetworkID>.Instantiate();
-                readyParents.Add(pair.Key);
-            }
-
-            if (readyParents == null)
-                return;
-
-            for (var i = 0; i < readyParents.Count; i++)
-            {
-                if (!_orphansWaitingForAsyncParent.Remove(readyParents[i], out var orphans))
-                    continue;
-
-                if (TryGetIdentity(readyParents[i], out var parent) && parent)
-                {
-                    // Same sequence as the FinalizePrototypeInstance happy path: parked children
-                    // attach in arrival (server spawn) order, so their recorded sibling indices
-                    // apply without clamping.
-                    for (var j = 0; j < orphans.Count; j++)
-                    {
-                        var orphan = orphans[j];
-                        var identity = orphan.identity;
-                        if (!identity || !identity.isSpawned)
-                            continue;
-
-                        identity.transform.SetParent(parent.transform, false);
-                        ApplyParentChange(identity, parent, orphan.path, false);
-                        SetLocalPosAndRot(identity.transform, orphan.position, orphan.rotation, orphan.scale);
-                    }
-                }
-
-                ListPool<OrphanAwaitingAsyncParent>.Destroy(orphans);
-            }
-
-            ListPool<NetworkID>.Destroy(readyParents);
-        }
-
-        private void DropOrphansWaitingForAsyncParent(SpawnPacket packet)
-        {
-            if (_orphansWaitingForAsyncParent.Count == 0)
-                return;
-
-            for (var i = 0; i < packet.prototype.framework.Count; i++)
-            {
-                if (!_orphansWaitingForAsyncParent.Remove(packet.prototype.framework[i].id, out var orphans))
-                    continue;
-
-                for (var j = 0; j < orphans.Count; j++)
-                {
-                    var identity = orphans[j].identity;
-                    if (identity)
-                    {
-                        PurrLogger.LogError(
-                            $"Failed to find parent for '{identity.name}' with id " +
-                            $"'{packet.prototype.framework[i].id}'.",
-                            identity);
-                    }
-                }
-
-                ListPool<OrphanAwaitingAsyncParent>.Destroy(orphans);
-            }
-        }
-
-        private void ProcessAsyncInstantiationsWaitingForParents()
-        {
-            if (_pendingAsyncInstantiations.Count == 0)
-                return;
-
-            var ready = ListPool<(NetworkID id, PendingAsyncInstantiation state)>.Instantiate();
-            foreach (var pair in _pendingAsyncInstantiations)
-            {
-                var state = pair.Value;
-                if (!state.result)
-                    continue;
-                if (!state.packet.prototype.parentID.HasValue ||
-                    TryGetIdentity(state.packet.prototype.parentID.Value, out _))
-                    ready.Add((pair.Key, state));
-            }
-
-            for (var i = 0; i < ready.Count; i++)
-                TryCompletePendingAsyncInstantiation(ready[i].id, ready[i].state);
-            ListPool<(NetworkID id, PendingAsyncInstantiation state)>.Destroy(ready);
-        }
-
-        private void FailPendingAsyncInstantiation(NetworkID rootId, PendingAsyncInstantiation state,
-            GameObject result)
-        {
-            _pendingAsyncInstantiations.Remove(rootId);
-            ReleaseAsyncReservations(state.packet);
-            if (result)
-                UnityProxy.DestroyDirectly(result);
-            state.result = null;
-            DropOrphansWaitingForAsyncParent(state.packet);
-            SendAsyncSpawnFailure(state.packet);
-            state.DisposePacket();
-        }
-
-        private void FailAsyncInstantiationsWaitingForParent(NetworkID failedParent)
-        {
-            if (_pendingAsyncInstantiations.Count == 0)
-                return;
-
-            var dependants = ListPool<(NetworkID id, PendingAsyncInstantiation state)>.Instantiate();
-            foreach (var pair in _pendingAsyncInstantiations)
-            {
-                if (pair.Value.packet.prototype.parentID == failedParent)
-                    dependants.Add((pair.Key, pair.Value));
-            }
-
-            for (var i = 0; i < dependants.Count; i++)
-            {
-                var dependant = dependants[i];
-                if (_pendingAsyncInstantiations.TryGetValue(dependant.id, out var current) &&
-                    current == dependant.state)
-                    FailPendingAsyncInstantiation(dependant.id, dependant.state, dependant.state.result);
-            }
-            ListPool<(NetworkID id, PendingAsyncInstantiation state)>.Destroy(dependants);
-        }
-
-        private void ReleaseAsyncReservations(SpawnPacket packet)
-        {
-            for (var i = 0; i < packet.prototype.framework.Count; i++)
-                _reservedAsyncNetworkIds.Remove(packet.prototype.framework[i].id);
-        }
-#endif
-
-        private bool TryCancelPendingAsyncInstantiation(NetworkID rootId)
-        {
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-            if (_pendingAsyncInstantiations.Count == 0)
-                return false;
-
-            if (!_pendingAsyncInstantiations.Remove(rootId, out var state))
-                return false;
-
-            state.cancelled = true;
-            var packetIdx = state.packet.packetIdx;
-            _failedAsyncSpawnRoots.Add(rootId);
-            ReleaseAsyncReservations(state.packet);
-            try
-            {
-                state.operation?.Cancel();
-            }
-            catch (Exception e)
-            {
-                PurrLogger.LogWarning($"Cancelling remote InstantiateAsync failed: {e.Message}");
-            }
-
-            if (state.result)
-                UnityProxy.DestroyDirectly(state.result);
-            state.result = null;
-            FailAsyncInstantiationsWaitingForParent(rootId);
-            _failedAsyncSpawnRoots.Remove(rootId);
-            DropOrphansWaitingForAsyncParent(state.packet);
-            state.DisposePacket();
-
-            _pendingSpawns.RemoveBufferedFinishes(packetIdx);
-            return true;
-#else
-            return false;
-#endif
+            return CompleteSpawnWithInstance(packet, flushData, instance, identities);
         }
 
         private void RollbackSpawnOnClient(PlayerID player, SpawnPacket data)
@@ -1928,11 +1438,7 @@ namespace PurrNet.Modules
                 return;
             }
 
-            if (!_asServer && _failedAsyncSpawnRoots.Count > 0 &&
-                _failedAsyncSpawnRoots.Remove(data.parentId))
-                return;
-
-            if (!_asServer && TryCancelPendingAsyncInstantiation(data.parentId))
+            if (!_asServer && _asyncSpawns.TryConsumeDespawn(data.parentId))
                 return;
 
             if (!TryGetIdentity(data.parentId, out var identity))
@@ -3182,7 +2688,7 @@ namespace PurrNet.Modules
             RevertUnauthorizedParentChanges();
             if (_asServer)
                 _asyncObservers.RetryCollateralCancelledSpawns();
-            FlushHeldAsyncSpawnReadies();
+            _asyncSpawns.FlushHeldReadies();
             if (_asServer)
                 _asyncObservers.ExpireTimedOut();
             _spawnBatches.Flush();
@@ -3551,7 +3057,7 @@ namespace PurrNet.Modules
             return FinalizePrototypeInstance(result, prototype, shouldActivate);
         }
 
-        private static bool TryApplyPrototypeToExisting(GameObject result, GameObjectPrototype prototype,
+        internal static bool TryApplyPrototypeToExisting(GameObject result, GameObjectPrototype prototype,
             List<NetworkIdentity> createdNids, out bool shouldActivate)
         {
             shouldActivate = false;
@@ -3691,7 +3197,7 @@ namespace PurrNet.Modules
             return shape;
         }
 
-        private static bool HasMatchingAsyncNetworkShape(GameObject prefab, GameObject instance,
+        internal static bool HasMatchingAsyncNetworkShape(GameObject prefab, GameObject instance,
             List<NetworkIdentity> instanceIdentities, out string mismatch)
         {
             var expected = GetPrefabAsyncNetworkShape(prefab);
@@ -3826,7 +3332,7 @@ namespace PurrNet.Modules
             }
         }
 
-        private static void ReportAsyncShapeMismatch(GameObject prefab, GameObject instance, string mismatch)
+        internal static void ReportAsyncShapeMismatch(GameObject prefab, GameObject instance, string mismatch)
         {
             if (!prefab || !_reportedAsyncShapeMismatches.Add(prefab.GetHashCode()))
                 return;
@@ -3924,30 +3430,12 @@ namespace PurrNet.Modules
                         }
                     }
 
-#if PURRNET_UNITY_INSTANTIATE_ASYNC
-                    // The parent is still being cloned by a pending InstantiateAsync on this
-                    // peer: its ids are reserved but not registered yet. Park the child and
-                    // attach it once the parent's spawn registers, instead of stranding it.
-                    if (_reservedAsyncNetworkIds.Contains(prototype.parentID.Value) &&
-                        result.TryGetComponent<NetworkIdentity>(out var orphan))
-                    {
-                        if (!_orphansWaitingForAsyncParent.TryGetValue(prototype.parentID.Value, out var orphans))
-                        {
-                            orphans = ListPool<OrphanAwaitingAsyncParent>.Instantiate();
-                            _orphansWaitingForAsyncParent.Add(prototype.parentID.Value, orphans);
-                        }
-                        orphans.Add(new OrphanAwaitingAsyncParent(orphan, prototype));
-                    }
-                    else
+                    if (!_asyncSpawns.TryParkOrphan(result, prototype))
                     {
                         PurrLogger.LogError(
                             $"Failed to find parent for '{result.name}' with id '{prototype.parentID}'.",
                             result);
                     }
-#else
-                    PurrLogger.LogError($"Failed to find parent for '{result.name}' with id '{prototype.parentID}'.",
-                        result);
-#endif
                 }
             }
             else if (prototype.defaultParentSiblingIndex.HasValue &&
