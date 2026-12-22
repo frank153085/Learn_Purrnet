@@ -165,6 +165,69 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator PromotionRosterRemovesReturningPlayersBeforeCallbacksAndSettlesOnce()
+        {
+            manager.StartHost();
+            yield return WaitForHost("login");
+            var roster = new NetworkManager.HostMigrationRoster(manager);
+            var local = manager.localPlayer;
+            roster.Capture(null);
+            CollectionAssert.AreEqual(new[] { local }, roster.pending);
+
+            var events = new List<string>();
+            manager.onHostMigrationPlayerReturned += player =>
+            {
+                events.Add(roster.Contains(player) ? "pending" : "returned");
+                roster.Depart(player);
+            };
+            manager.onHostMigrationPlayerDeparted += _ => events.Add("departed");
+            manager.onHostMigrationRosterSettled += () => events.Add("settled");
+            roster.Start();
+            roster.Returned(local);
+            roster.Returned(local);
+            roster.Start();
+            yield return null;
+
+            CollectionAssert.AreEqual(new[] { "returned", "settled" }, events);
+            Assert.IsEmpty(roster.pending);
+        }
+
+        [UnityTest]
+        public IEnumerator ConsensusRejectsStaleCallbacksAndOrdersSameTickRejoins()
+        {
+            var transport = new GameObject("Detached consensus relay");
+            transport.SetActive(false);
+            transport.transform.SetParent(_host.transform);
+            var relay = transport.AddComponent<PurrTransport>();
+            var room = new NetworkManager.ConsensusSession(manager);
+            var events = new List<string>();
+            manager.onPlayerJoined += (_, returning, _) => events.Add(returning ? "return" : "join");
+            manager.onPlayerLeft += (_, _) => events.Add("leave");
+
+            room.Begin(relay, true, false, "first", 8000, default);
+            int previous = room.Request(false).serial;
+            room.Stop();
+            room.Begin(relay, false, false, "second", 8000, (new Uri("https://example.invalid"), "test", "na"));
+            Assert.Zero(room.Request(false).serial, "only routed adapters can claim this room");
+            int current = room.Request(true).serial;
+            Assert.AreNotEqual(previous, current);
+            room.Apply(previous, 1, 1);
+            room.End(previous, DisconnectReason.ClientRequest);
+            Assert.AreEqual(ConnectionState.Connecting, relay.clientState);
+            Assert.IsEmpty(room.players);
+
+            room.Apply(current, 1, 0x03);
+            room.Apply(current, 1, 0x0203);
+            CollectionAssert.AreEqual(new[] { "join", "join", "leave", "return" }, events);
+            Assert.AreEqual(2, room.players.Count);
+            room.Stop();
+            Assert.AreEqual(ConnectionState.Disconnected, relay.clientState);
+            Assert.IsNull(room.players);
+            Assert.IsNull(room.localPlayer);
+            yield return null;
+        }
+
+        [UnityTest]
         public IEnumerator PreservedClientSurvivesDisconnectUntilReleased()
         {
             manager.StartHost();

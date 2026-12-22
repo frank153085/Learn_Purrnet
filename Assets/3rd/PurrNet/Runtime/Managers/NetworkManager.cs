@@ -927,7 +927,7 @@ namespace PurrNet
         /// <summary>
         /// Gets the current player count.
         /// </summary>
-        public int playerCount => _consensusPlayers?.Count ?? playerModule?.players.Count ?? 0;
+        public int playerCount => _consensus?.players?.Count ?? playerModule?.players.Count ?? 0;
 
         /// <summary>
         /// Gets the current player list.
@@ -937,7 +937,7 @@ namespace PurrNet
         {
             get
             {
-                if (_consensusPlayers != null) return _consensusPlayers;
+                if (_consensus?.players != null) return _consensus.players;
                 if (TryGetModule<PlayersManager>(isServer, out var playersManager))
                     return playersManager.players;
                 return Array.Empty<PlayerID>();
@@ -1040,9 +1040,9 @@ namespace PurrNet
         /// The local player of the network manager.
         /// If the local player is not set, this will return the default value of the player id.
         /// </summary>
-        public PlayerID localPlayer => _consensusPlayer ?? _clientBindings.players?.localPlayerId ?? default;
+        public PlayerID localPlayer => _consensus?.localPlayer ?? _clientBindings.players?.localPlayerId ?? default;
 
-        public bool isLocalPlayerReady => _consensusPlayer.HasValue ||
+        public bool isLocalPlayerReady => _consensus?.localPlayer.HasValue == true ||
                                           _clientBindings.players?.localPlayerId.HasValue == true && !isLoggingInToNewServer;
 
         internal bool keepsHostView => _serverBindings.players != null && _serverBindings.players.keepsHostView;
@@ -1104,7 +1104,7 @@ namespace PurrNet
             onPlayerJoined?.Invoke(player, isReconnect, asServer);
 
             if (asServer)
-                NoteHostMigrationPlayerJoined(player);
+                _roster?.Returned(player);
 
             if (!asServer && !_telemetrySentClient)
             {
@@ -1823,7 +1823,7 @@ namespace PurrNet
         {
             if (ConsensusSelected)
             {
-                StartConsensusClient(true);
+                consensusSession.Start(true);
                 return;
             }
             StartServer();
@@ -1898,7 +1898,7 @@ namespace PurrNet
         {
             if (ConsensusSelected)
             {
-                StartConsensusClient(false);
+                consensusSession.Start(false);
                 return;
             }
             clientToServerConn = null;
@@ -2085,9 +2085,9 @@ namespace PurrNet
 
         private void StopClientRole()
         {
-            if (_consensusTransport != null || ConsensusSelected)
+            if (_consensus?.active == true || ConsensusSelected)
             {
-                EndConsensus(_consensusSerial, DisconnectReason.ClientRequest);
+                _consensus?.Stop();
                 return;
             }
             _clientStopRequested = true;

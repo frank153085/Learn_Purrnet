@@ -206,7 +206,7 @@ namespace PurrNet
             // After the flag is cleared, since RunPendingCleanup keeps the modules while a promotion is running.
             if (!promoted)
             {
-                ClearHostMigrationRoster();
+                _roster?.Clear();
                 try
                 {
                     await AbortHostMigrationAsync();
@@ -224,7 +224,7 @@ namespace PurrNet
             var run = _migration.Begin(nameof(PromoteToServer));
 
             // The old session's players, while this client still sees them.
-            CaptureHostMigrationRoster(isLocalPlayerReady ? localPlayer : (PlayerID?)null);
+            migrationRoster.Capture(isLocalPlayerReady ? localPlayer : (PlayerID?)null);
 
             StopServerRole();
             StopClientRole();
@@ -270,7 +270,7 @@ namespace PurrNet
             isPromotingToServer = false;
             isPromotedHost = true;
 
-            StartHostMigrationRoster();
+            migrationRoster.Start();
 
             if (_networkRules && _networkRules.ShouldMigrateAsHost())
                 StartClient();
