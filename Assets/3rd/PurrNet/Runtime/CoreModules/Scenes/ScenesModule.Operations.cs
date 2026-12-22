@@ -8,6 +8,8 @@ namespace PurrNet.Modules
 {
     public partial class ScenesModule
     {
+        private const string SceneLogSource = nameof(ScenesModule) + ".cs";
+
         // One batch receipt or fixed update attempts the head once. Leave it in
         // place while Unity or a scene callback can re-enter the module.
         internal sealed class SceneOperations
@@ -78,7 +80,8 @@ namespace PurrNet.Modules
                 int buildIndex = BuildIndexFromScenePathHash(action.scenePathHash);
                 if (buildIndex == -1)
                 {
-                    PurrLogger.LogError($"Scene with path hash '{action.scenePathHash}' not found in build settings");
+                    PurrLogger.LogError($"Scene with path hash '{action.scenePathHash}' not found in build settings",
+                        filePath: SceneLogSource);
                     return true;
                 }
 
@@ -89,7 +92,7 @@ namespace PurrNet.Modules
                 }
                 catch (System.Exception e)
                 {
-                    PurrLogger.LogError($"Error loading scene: {e}");
+                    PurrLogger.LogError($"Error loading scene: {e}", filePath: SceneLogSource);
                     return false;
                 }
 
@@ -116,7 +119,8 @@ namespace PurrNet.Modules
 #if ADDRESSABLES_PURRNET_SUPPORT
                 _owner.ProcessLoadAddressableAction(action);
 #else
-                PurrLogger.LogError("Received LoadAddressable scene action but Addressables support is not available");
+                PurrLogger.LogError("Received LoadAddressable scene action but Addressables support is not available",
+                    filePath: SceneLogSource);
 #endif
                 return true;
             }
@@ -141,7 +145,7 @@ namespace PurrNet.Modules
 #endif
                 if (!_owner._scenes.TryGetValue(id, out var state))
                 {
-                    PurrLogger.LogError($"Couldn't find scene with index {id} to unload");
+                    PurrLogger.LogError($"Couldn't find scene with index {id} to unload", filePath: SceneLogSource);
                     return false;
                 }
 

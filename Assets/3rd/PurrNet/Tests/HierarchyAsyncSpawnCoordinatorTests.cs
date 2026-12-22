@@ -194,7 +194,7 @@ namespace PurrNet.Tests
             _host.registry.Add(Child, _identity);
             using var packet = Packet(Root);
             packet.prototype.framework.Add(new GameObjectFrameworkPiece(default, default, Child, 0, false, null));
-            LogAssert.Expect(LogType.Error, new Regex("already active or pending"));
+            LogAssert.Expect(LogType.Error, new Regex(@"^\[HierarchyV2\] .*already active or pending"));
             _coordinator.Begin(packet, false);
             Assert.IsFalse(_coordinator.TryParkOrphan(_identity.gameObject, new GameObjectPrototype { parentID = Root }));
             Assert.IsTrue(_host.registry.IsRegistered(Child, _identity));

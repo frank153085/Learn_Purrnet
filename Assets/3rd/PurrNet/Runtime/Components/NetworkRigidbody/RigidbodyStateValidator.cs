@@ -12,6 +12,8 @@ namespace PurrNet
     [DontPack]
     internal struct RigidbodyStateValidator
     {
+        private const string LogSource = "NetworkRigidbodyBase.Validation.cs";
+
         private const float HalfVectorMax = 65504f;
         private const float HalfVectorWarningThreshold = HalfVectorMax * 0.5f;
         private bool _invalidOutboundStateReported;
@@ -91,9 +93,9 @@ namespace PurrNet
                     body.GetCurrentRigidbodyState();
 
                 if (resynced)
-                    PurrLogger.Log(message, body);
+                    PurrLogger.Log(message, body, filePath: LogSource);
                 else
-                    PurrLogger.LogError(message, body);
+                    PurrLogger.LogError(message, body, filePath: LogSource);
             }
 
             if (incoming)

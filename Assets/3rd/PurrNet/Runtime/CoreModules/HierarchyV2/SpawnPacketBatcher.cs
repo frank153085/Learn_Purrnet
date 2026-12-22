@@ -347,7 +347,8 @@ namespace PurrNet.Modules
                     PurrLogger.LogError(
                         $"Failed to send spawn batch ({batch.spawnPackets.Count} spawns, {batch.despawnPackets.Count} despawns) " +
                         $"in scene {_sceneId} to {string.Join(", ", members)}. " +
-                        $"These players are missing objects and will be kicked. Error: {e.Message}");
+                        $"These players are missing objects and will be kicked. Error: {e.Message}",
+                        filePath: HierarchyV2.SpawnLogSource);
                 }
             }
         }

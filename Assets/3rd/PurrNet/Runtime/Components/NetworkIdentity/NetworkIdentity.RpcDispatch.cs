@@ -38,7 +38,8 @@ namespace PurrNet
 
                     if (isServer && !networkManager.TryGetRpcModule(false, out module))
                     {
-                        PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", this);
+                        PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", this,
+                            filePath: RpcLogSource);
                         break;
                     }
 

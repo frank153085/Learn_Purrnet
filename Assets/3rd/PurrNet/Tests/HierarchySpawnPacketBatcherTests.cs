@@ -185,7 +185,7 @@ namespace PurrNet.Tests
             _recorder.failSend = true;
             _batch.AddSpawn(A, Spawn(A, 0));
             _batch.AddSpawn(B, Spawn(B, 0));
-            LogAssert.Expect(LogType.Error, new Regex("Failed to send spawn batch.*Test send failure"));
+            LogAssert.Expect(LogType.Error, new Regex(@"^\[HierarchyV2\] Failed to send spawn batch.*Test send failure"));
             _batch.Flush();
 
             _recorder.failSend = false;

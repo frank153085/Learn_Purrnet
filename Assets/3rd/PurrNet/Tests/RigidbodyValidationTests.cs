@@ -38,7 +38,7 @@ namespace PurrNet.Tests
             bad.positionFrame = (RigidbodyPositionFrame)255;
             var valid = Sample();
 
-            LogAssert.Expect(LogType.Error, new Regex("Rejected incoming NetworkRigidbody state"));
+            LogAssert.Expect(LogType.Error, new Regex(@"^\[NetworkRigidbodyBase\.Validation\] Rejected incoming NetworkRigidbody state"));
             Assert.IsFalse(_validator.ValidateSnapshot(_body, bad, "test", incoming: true));
             Assert.IsTrue(_validator.ValidateSnapshot(_body, valid, "test", incoming: false));
             Assert.IsFalse(_validator.ValidateSnapshot(_body, bad, "test", incoming: true));

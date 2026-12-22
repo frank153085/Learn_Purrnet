@@ -23,6 +23,8 @@ namespace PurrNet.Modules
 
     public class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer, IAsyncSpawnHost
     {
+        internal const string SpawnLogSource = nameof(HierarchyV2) + ".cs";
+
         private bool _asServer;
 
         private readonly NetworkManager _manager;

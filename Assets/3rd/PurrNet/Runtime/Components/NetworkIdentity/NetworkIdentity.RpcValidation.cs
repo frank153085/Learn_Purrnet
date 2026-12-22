@@ -9,6 +9,8 @@ namespace PurrNet
 {
     public partial class NetworkIdentity
     {
+        private const string RpcLogSource = "NetworkIdentity.Broadcasting.cs";
+
         [UsedByIL]
         public bool ValidateReceivingRPC<T>(RPCInfo info, RPCSignature signature, T data, bool asServer, uint requestId, bool isAwaitable) where T : struct, IRpc
         {
@@ -28,7 +30,7 @@ namespace PurrNet
                 {
                     PurrLogger.LogError(
                         $"Rejected RPC '{signature.rpcName}' on '{name}': it arrived on the immediate lane but is not marked immediate.",
-                        this);
+                        this, filePath: RpcLogSource);
                     return false;
                 }
 
@@ -60,7 +62,8 @@ namespace PurrNet
                     if (!isAwaitable)
                         PurrLogger.LogError(
                             $"Trying to receive client RPC '{signature.rpcName}' from '{name}' on server. " +
-                            "If you want automatic forwarding use 'requireServer: false'.", this);
+                            "If you want automatic forwarding use 'requireServer: false'.", this,
+                            filePath: RpcLogSource);
                     RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.ServerRequired);
                     return false;
                 }
@@ -94,7 +97,7 @@ namespace PurrNet
             {
                 PurrLogger.LogError(
                     $"Trying to receive server RPC '{signature.rpcName}' from '{name}' on client. Aborting RPC call.",
-                    this);
+                    this, filePath: RpcLogSource);
                 return false;
             }
 
@@ -105,7 +108,7 @@ namespace PurrNet
                 if (!isAwaitable)
                     PurrLogger.LogError(
                         $"Trying to receive server RPC '{signature.rpcName}' from '{name}' but failed to get observers.",
-                        this);
+                        this, filePath: RpcLogSource);
                 RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
                 return false;
             }
@@ -116,7 +119,7 @@ namespace PurrNet
                 {
                     PurrLogger.LogError(
                         $"Trying to receive server RPC '{signature.rpcName}' from '{name}' by player '{info.sender}' which is not an observer. Aborting RPC call.",
-                        this);
+                        this, filePath: RpcLogSource);
                 }
 
                 RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
@@ -204,7 +207,7 @@ namespace PurrNet
 
                 if (!isAwaitable)
                     PurrLogger.LogError($"Trying to send TargetRPC to server `{name}`" +
-                                        $" but `NetworkRules` don't allow for this.", this);
+                                        $" but `NetworkRules` don't allow for this.", this, filePath: RpcLogSource);
                 RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.TargetServerNotAllowed);
                 return false;
             }
@@ -213,7 +216,7 @@ namespace PurrNet
             {
                 if (!isAwaitable)
                     PurrLogger.LogError($"Trying to send TargetRPC to player '{player}' which is not observing '{name}'.",
-                        this);
+                        this, filePath: RpcLogSource);
                 RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
                 return false;
             }

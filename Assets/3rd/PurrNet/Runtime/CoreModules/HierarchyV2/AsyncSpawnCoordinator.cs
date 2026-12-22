@@ -224,7 +224,8 @@ namespace PurrNet.Modules
                     for (var j = 0; j < reserved.Count; j++)
                         _reservedIds.Remove(reserved[j]);
                     ListPool<NetworkID>.Destroy(reserved);
-                    PurrLogger.LogError($"Async spawn packet {data.packetIdx} contains an identity id that is already active or pending: {id}.");
+                    PurrLogger.LogError($"Async spawn packet {data.packetIdx} contains an identity id that is already active or pending: {id}.",
+                        filePath: HierarchyV2.SpawnLogSource);
                     Reject(data);
                     return;
                 }
@@ -268,11 +269,13 @@ namespace PurrNet.Modules
                 _pending.Remove(rootId);
                 ReleaseReservations(packetCopy);
                 state.DisposePacket();
-                PurrLogger.LogError($"Failed to start remote InstantiateAsync for `{prefabData.prefab.name}`: {e.Message}");
+                PurrLogger.LogError($"Failed to start remote InstantiateAsync for `{prefabData.prefab.name}`: {e.Message}",
+                    filePath: HierarchyV2.SpawnLogSource);
                 Reject(data);
             }
 #else
-            PurrLogger.LogError("Received an asynchronous spawn on a Unity version that does not support Object.InstantiateAsync.");
+            PurrLogger.LogError("Received an asynchronous spawn on a Unity version that does not support Object.InstantiateAsync.",
+                filePath: HierarchyV2.SpawnLogSource);
             Reject(data);
 #endif
         }
@@ -303,7 +306,8 @@ namespace PurrNet.Modules
             }
             catch (Exception e)
             {
-                PurrLogger.LogError($"Remote InstantiateAsync for `{prefab.name}` failed: {e.Message}");
+                PurrLogger.LogError($"Remote InstantiateAsync for `{prefab.name}` failed: {e.Message}",
+                    filePath: HierarchyV2.SpawnLogSource);
             }
 
             if (state.cancelled ||
@@ -382,7 +386,7 @@ namespace PurrNet.Modules
                 createdNids.Dispose();
                 PurrLogger.LogError(
                     $"`InstantiateAsync` could not apply spawn packet {state.packet.packetIdx} because the receiver got a partial or mismatched NetworkIdentity hierarchy.",
-                    state.result);
+                    state.result, filePath: HierarchyV2.SpawnLogSource);
                 FailInstantiation(rootId, state, state.result);
                 return;
             }
@@ -490,7 +494,7 @@ namespace PurrNet.Modules
                         PurrLogger.LogError(
                             $"Failed to find parent for '{identity.name}' with id " +
                             $"'{packet.prototype.framework[i].id}'.",
-                            identity);
+                            identity, filePath: HierarchyV2.SpawnLogSource);
                     }
                 }
 
@@ -583,7 +587,8 @@ namespace PurrNet.Modules
             }
             catch (Exception e)
             {
-                PurrLogger.LogWarning($"Cancelling remote InstantiateAsync failed: {e.Message}");
+                PurrLogger.LogWarning($"Cancelling remote InstantiateAsync failed: {e.Message}",
+                    filePath: HierarchyV2.SpawnLogSource);
             }
 
             if (state.result)

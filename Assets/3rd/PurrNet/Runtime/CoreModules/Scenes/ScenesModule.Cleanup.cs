@@ -116,7 +116,8 @@ namespace PurrNet.Modules
                 {
                     if (manager.originalSceneBuildIndex == -1)
                     {
-                        PurrLogger.LogError("Unable to load original scene on cleanup because its index is invalid");
+                        PurrLogger.LogError("Unable to load original scene on cleanup because its index is invalid",
+                            filePath: SceneLogSource);
                         _stage = Stage.Skip;
                     }
                     else _stage = Stage.LoadOriginalSingle;

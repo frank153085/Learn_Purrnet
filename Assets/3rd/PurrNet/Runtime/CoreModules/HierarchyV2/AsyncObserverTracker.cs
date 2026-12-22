@@ -319,7 +319,7 @@ namespace PurrNet.Modules
                 PurrLogger.LogWarning(
                     $"InstantiateAsync spawn {expired[i]} did not become ready on player {pending.player} within " +
                     $"{HierarchyV2.asyncSpawnReadyTimeoutSeconds:0} seconds. The remote operation was cancelled and the spawn " +
-                    "is resent synchronously.", root);
+                    "is resent synchronously.", root, filePath: HierarchyV2.SpawnLogSource);
 
                 if (!root)
                     continue;

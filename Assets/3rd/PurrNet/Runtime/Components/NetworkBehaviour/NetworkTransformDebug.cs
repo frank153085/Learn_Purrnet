@@ -46,7 +46,7 @@ namespace PurrNet
                     $"tickRate={(manager && manager.tickModule != null ? manager.tickModule.tickRate : 0)}," +
                     $"spacing={source.adaptiveSendSpacing},owner={source.owner},isServer={source.isServer}," +
                     $"isController={isController}");
-                PurrLogger.Log($"[NT DEBUG] dumping to {path}");
+                PurrLogger.Log($"[NT DEBUG] dumping to {path}", filePath: nameof(NetworkTransform) + ".cs");
             }
 
             _writer.WriteLine(line);

@@ -204,7 +204,7 @@ namespace PurrNet.Modules
             PurrLogger.LogError(
                 $"`InstantiateAsync` could not network-spawn prefab `{prefab.name}` because its NetworkIdentity hierarchy changed during asynchronous instantiation ({mismatch}). " +
                 "Do not add, remove, destroy, reparent, reorder, or rename NetworkIdentity objects in Awake. Perform network hierarchy changes after spawning, or use regular Instantiate.",
-                instance, filePath: nameof(HierarchyV2) + ".cs");
+                instance, filePath: HierarchyV2.SpawnLogSource);
         }
     }
 }

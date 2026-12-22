@@ -8,6 +8,8 @@ namespace PurrNet
 {
     public sealed partial class NetworkManager
     {
+        private const string MigrationLogSource = nameof(NetworkManager) + ".cs";
+
         private HostMigrationState _migration;
         private bool keepClientModules => _migration.preserveClient || isPromotingToServer || isTranferingToNewServer;
 
@@ -106,13 +108,14 @@ namespace PurrNet
         {
             if (_migration.WasCancelled(run))
             {
-                PurrLogger.LogWarning($"{run.operation} cancelled.");
+                PurrLogger.LogWarning($"{run.operation} cancelled.", filePath: MigrationLogSource);
                 return true;
             }
 
             if (hostMigrationTimeout > 0 && Time.unscaledTimeAsDouble - run.startedAt > hostMigrationTimeout)
             {
-                PurrLogger.LogWarning($"{run.operation} gave up after {hostMigrationTimeout:0.#} seconds.");
+                PurrLogger.LogWarning($"{run.operation} gave up after {hostMigrationTimeout:0.#} seconds.",
+                    filePath: MigrationLogSource);
                 return true;
             }
 
@@ -175,13 +178,15 @@ namespace PurrNet
 
             if (isTranferingToNewServer)
             {
-                PurrLogger.LogError("Cannot promote to server during a transfer to a new server. Cancel it first with CancelHostMigration().");
+                PurrLogger.LogError("Cannot promote to server during a transfer to a new server. Cancel it first with CancelHostMigration().",
+                    filePath: MigrationLogSource);
                 return;
             }
 
             if (serverState != ConnectionState.Disconnected)
             {
-                PurrLogger.LogError("Cannot promote to server, you already are a server.");
+                PurrLogger.LogError("Cannot promote to server, you already are a server.",
+                    filePath: MigrationLogSource);
                 return;
             }
 
@@ -326,7 +331,8 @@ namespace PurrNet
                     break;
                 if (Time.unscaledTimeAsDouble >= giveUpAt)
                 {
-                    PurrLogger.LogWarning("Host migration abort timed out waiting for the transport to disconnect.");
+                    PurrLogger.LogWarning("Host migration abort timed out waiting for the transport to disconnect.",
+                        filePath: MigrationLogSource);
                     break;
                 }
                 await UnityLatestUpdate.NextUpdate();
@@ -352,7 +358,8 @@ namespace PurrNet
 
             if (isPromotingToServer)
             {
-                PurrLogger.LogError("Cannot transfer to a new server during a promotion to server. Cancel it first with CancelHostMigration().");
+                PurrLogger.LogError("Cannot transfer to a new server during a promotion to server. Cancel it first with CancelHostMigration().",
+                    filePath: MigrationLogSource);
                 return;
             }
 
