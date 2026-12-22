@@ -5,20 +5,11 @@ namespace PurrNet
 {
     public partial class StatisticsManager
     {
-        private const float SEND_INTERVAL = 1f;
-        private const float STATS_HISTORY_TIME = 2.5f;
-        private const int MAX_FPS_SAMPLES = 256;
-        
+        [System.NonSerialized] private ServerFrameRateWindow _frameRate = ServerFrameRateWindow.Create();
+
         private string _cachedServerAvgFpsText = "Avg FPS: 0";
         private string _cachedServerMaxFpsText = "Max FPS: 0";
         private string _cachedServerMinFpsText = "Min FPS: 0";
-        
-        private readonly float[] _fpsTimes = new float[MAX_FPS_SAMPLES];
-        private readonly float[] _fpsValues = new float[MAX_FPS_SAMPLES];
-        private int _fpsHead;
-        private int _fpsCount;
-        
-        private float _lastStatsSendTime;
         
         private int _cachedServerAvg = -1;
         private int _cachedServerMax = -1;
@@ -49,42 +40,8 @@ namespace PurrNet
 
             float now = Time.unscaledTime;
             float fps = 1f / Time.unscaledDeltaTime;
-            
-            _fpsTimes[_fpsHead] = now;
-            _fpsValues[_fpsHead] = fps;
-            _fpsHead = (_fpsHead + 1) % MAX_FPS_SAMPLES;
-            if (_fpsCount < MAX_FPS_SAMPLES)
-                _fpsCount++;
-
-            if (now - _lastStatsSendTime < SEND_INTERVAL || _fpsCount == 0)
+            if (!_frameRate.TrySample(now, fps, out var avg, out var maxInt, out var minInt))
                 return;
-
-            _lastStatsSendTime = now;
-
-            float cutoff = now - STATS_HISTORY_TIME;
-            float sum = 0f;
-            float min = float.MaxValue;
-            float max = float.MinValue;
-            int validCount = 0;
-
-            for (int i = 0; i < _fpsCount; i++)
-            {
-                if (_fpsTimes[i] >= cutoff)
-                {
-                    float val = _fpsValues[i];
-                    sum += val;
-                    if (val < min) min = val;
-                    if (val > max) max = val;
-                    validCount++;
-                }
-            }
-
-            if (validCount == 0)
-                return;
-
-            int avg = Mathf.RoundToInt(sum / validCount);
-            int maxInt = Mathf.RoundToInt(max);
-            int minInt = Mathf.RoundToInt(min);
 
             _playersServerBroadcaster?.SendToAll(new ServerStatsPacket { avgFps = avg, maxFps = maxInt, minFpx = minInt }, Channel.Unreliable);
         }
@@ -128,15 +85,8 @@ namespace PurrNet
 
         private void ResetStatistics_ServerStats()
         {
-            _fpsHead = 0;
-            _fpsCount = 0;
-            
-            for (int i = 0; i < MAX_FPS_SAMPLES; i++)
-            {
-                _fpsTimes[i] = 0;
-                _fpsValues[i] = 0;
-            }
-            
+            _frameRate.Reset();
+
             _cachedServerAvg = -1;
             _cachedServerMax = -1;
             _cachedServerMin = -1;

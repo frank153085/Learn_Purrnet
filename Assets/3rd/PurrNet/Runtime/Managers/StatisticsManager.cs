@@ -37,9 +37,9 @@ namespace PurrNet
         /// </summary>
         [PublicAPI] public bool hasPingEstimate { get; private set; }
 
-        [PublicAPI] public bool isHighPing => _isHighPing;
-        [PublicAPI] public bool isHighJitter => _isHighJitter;
-        [PublicAPI] public bool isHighPacketLoss => _isHighPacketLoss;
+        [PublicAPI] public bool isHighPing => _highPing.isActive;
+        [PublicAPI] public bool isHighJitter => _highJitter.isActive;
+        [PublicAPI] public bool isHighPacketLoss => _highPacketLoss.isActive;
         [PublicAPI] public bool isConnectionStalled { get; private set; }
 
         public delegate void HighPingChanged(bool isHigh, int ping);
@@ -63,59 +63,23 @@ namespace PurrNet
         public bool connectedServer { get; private set; }
         public bool connectedClient { get; private set; }
 
-        private const float PING_EMA_RISE_ALPHA = 0.15f;
-        private const float PING_EMA_FALL_ALPHA = 0.1f;
-        private const float JITTER_EMA_ALPHA = 0.0625f;
-        private const float WARMUP_DURATION = 1.0f;
-
-        private const int PING_WARMUP_SAMPLES = 5;
-        private const float STALL_FRAME_SECONDS = 0.25f;
-
-        private float _emaPing;
-        private float _connectionTime;
-        private int _lastRawPing;
-        private float _emaJitter;
-
-        private readonly int[] _warmupSamples = new int[PING_WARMUP_SAMPLES];
-        private readonly int[] _warmupScratch = new int[PING_WARMUP_SAMPLES];
-        private int _warmupWrites;
-        private float _lastFrameRealtime = -1f;
-        private float _lastStallRealtime = -1f;
-
-        private const int MAX_SEQUENCE_TRACKING = 256;
-        private const float PACKET_LOSS_WINDOW = 5f;
-        private const float MIN_INFLIGHT_GRACE = 0.5f;
-        private const float PACKET_LOSS_WARMUP = 3f;
         private const int DEFAULT_PACKETS_PER_SEC = 20;
         private const uint MAX_VALID_PING_MS = 60000;
 
-        private readonly uint[] _seqIds = new uint[MAX_SEQUENCE_TRACKING];
-        private readonly float[] _seqSendTimes = new float[MAX_SEQUENCE_TRACKING];
-        private readonly bool[] _seqAcked = new bool[MAX_SEQUENCE_TRACKING];
-        private int _seqHead;
-        private int _seqCount;
-        private uint _packetSequence;
+        [NonSerialized] private PingEstimator _pingEstimator = PingEstimator.Create();
+        [NonSerialized] private PacketLossWindow _packetLoss = PacketLossWindow.Create();
+        [NonSerialized] private TrafficCounter _traffic;
 
+        [NonSerialized] private NetworkQualityTransition _highPing = NetworkQualityTransition.Create();
+        [NonSerialized] private NetworkQualityTransition _highJitter = NetworkQualityTransition.Create();
+        [NonSerialized] private NetworkQualityTransition _highPacketLoss = NetworkQualityTransition.Create();
+
+        private float _connectionTime;
         private int _packetsToSendPerSec = DEFAULT_PACKETS_PER_SEC;
         private float _lastPacketSendTime;
         private float _lastPingSendTime;
 
-        private float _totalDataReceived;
-        private float _totalDataSent;
-        private float _lastDataCheckTime;
         private float _lastClientDataReceivedTime;
-
-        private bool _isHighPing;
-        private bool _isHighJitter;
-        private bool _isHighPacketLoss;
-        private float _highPingTransitionStarted = -1f;
-        private float _highJitterTransitionStarted = -1f;
-        private float _highPacketLossTransitionStarted = -1f;
-        private int _highPingTransitionTicks;
-        private int _highJitterTransitionTicks;
-        private int _highPacketLossTransitionTicks;
-
-        private const int MIN_QUALITY_TICKS = 3;
 
         private int _cachedPing = -1;
         private int _cachedJitter = -1;
@@ -450,20 +414,18 @@ namespace PurrNet
 
         private void Update()
         {
-            TrackLocalStalls();
+            _pingEstimator.TrackFrame(Time.realtimeSinceStartup);
 
-            if (Time.unscaledTime - _lastDataCheckTime >= 1f)
+            if (_traffic.IsDue(Time.unscaledTime))
             {
-                download = _totalDataReceived / 1024f;
-                upload = _totalDataSent / 1024f;
-                _totalDataReceived = 0;
-                _totalDataSent = 0;
-                _lastDataCheckTime = Time.unscaledTime;
+                _traffic.Sample(Time.unscaledTime, out var received, out var sent);
+                download = received;
+                upload = sent;
             }
 
             if (connectedClient)
             {
-                CalculatePacketLoss();
+                packetLoss = _packetLoss.Calculate(Time.unscaledTime, _connectionTime, _pingEstimator.smoothedPing);
                 UpdateNetworkQuality();
             }
 
@@ -575,24 +537,13 @@ namespace PurrNet
             ping = 0;
             jitter = 0;
             packetLoss = 0;
-            _emaPing = 0;
+            _pingEstimator.Reset();
             hasPingEstimate = false;
-            _warmupWrites = 0;
             _connectionTime = Time.unscaledTime;
-            _lastRawPing = 0;
-            _emaJitter = 0;
-            _seqHead = 0;
-            _seqCount = 0;
-            _packetSequence = 0;
             _lastPingSendTime = 0;
             _lastPacketSendTime = 0;
             _lastClientDataReceivedTime = Time.unscaledTime;
-
-            for (int i = 0; i < MAX_SEQUENCE_TRACKING; i++)
-            {
-                _seqSendTimes[i] = 0;
-                _seqAcked[i] = false;
-            }
+            _packetLoss.Reset();
 
             _cachedPing = -1;
             _cachedJitter = -1;
@@ -647,7 +598,7 @@ namespace PurrNet
                 return;
             }
 
-            if (_lastStallRealtime >= msg.realSendTime)
+            if (_pingEstimator.CrossedStall(msg.realSendTime))
                 return;
 
             uint elapsedMs = NowMilliseconds() - msg.sendTime;
@@ -655,119 +606,26 @@ namespace PurrNet
                 return;
 
             int currentPing = (int)elapsedMs;
-
             if (!hasPingEstimate)
             {
-                CollectWarmupSample(currentPing);
-                return;
+                if (!_pingEstimator.TryWarmUp(currentPing, _connectionTime))
+                    return;
+                hasPingEstimate = true;
             }
-
-            int diff = Mathf.Abs(currentPing - _lastRawPing);
-            _emaJitter += JITTER_EMA_ALPHA * (diff - _emaJitter);
-            _lastRawPing = currentPing;
-
-            float alpha = currentPing > _emaPing ? PING_EMA_RISE_ALPHA : PING_EMA_FALL_ALPHA;
-            _emaPing = alpha * currentPing + (1f - alpha) * _emaPing;
-
-            ping = Mathf.RoundToInt(_emaPing);
-            jitter = Mathf.RoundToInt(_emaJitter);
-        }
-
-        private void CollectWarmupSample(int currentPing)
-        {
-            _warmupSamples[_warmupWrites % PING_WARMUP_SAMPLES] = currentPing;
-            _warmupWrites++;
-
-            if (_warmupWrites < PING_WARMUP_SAMPLES ||
-                Time.unscaledTime - _connectionTime < WARMUP_DURATION)
+            else
             {
-                return;
+                _pingEstimator.Sample(currentPing);
             }
 
-            _emaPing = MedianWarmupSample();
-            _lastRawPing = Mathf.RoundToInt(_emaPing);
-            _emaJitter = 0f;
-            hasPingEstimate = true;
-
-            ping = Mathf.RoundToInt(_emaPing);
-            jitter = 0;
-        }
-
-        private int MedianWarmupSample()
-        {
-            Array.Copy(_warmupSamples, _warmupScratch, PING_WARMUP_SAMPLES);
-
-            for (int i = 1; i < PING_WARMUP_SAMPLES; i++)
-            {
-                int value = _warmupScratch[i];
-                int j = i - 1;
-
-                while (j >= 0 && _warmupScratch[j] > value)
-                {
-                    _warmupScratch[j + 1] = _warmupScratch[j];
-                    j--;
-                }
-
-                _warmupScratch[j + 1] = value;
-            }
-
-            return _warmupScratch[PING_WARMUP_SAMPLES / 2];
-        }
-
-        private void TrackLocalStalls()
-        {
-            float realtime = Time.realtimeSinceStartup;
-
-            if (_lastFrameRealtime >= 0f && realtime - _lastFrameRealtime >= STALL_FRAME_SECONDS)
-                _lastStallRealtime = realtime;
-
-            _lastFrameRealtime = realtime;
+            ping = Mathf.RoundToInt(_pingEstimator.smoothedPing);
+            jitter = Mathf.RoundToInt(_pingEstimator.smoothedJitter);
         }
 
         private void SendPacketCheck(float now)
         {
             _lastPacketSendTime = now;
-
-            int idx = _seqHead;
-            _seqIds[idx] = _packetSequence;
-            _seqSendTimes[idx] = now;
-            _seqAcked[idx] = false;
-            _seqHead = (_seqHead + 1) % MAX_SEQUENCE_TRACKING;
-            if (_seqCount < MAX_SEQUENCE_TRACKING)
-                _seqCount++;
-
-            _playersClientBroadcaster.SendToServer(new PacketMessage { sequenceId = _packetSequence++ }, Channel.Unreliable);
-        }
-
-        private void CalculatePacketLoss()
-        {
-            float now = Time.unscaledTime;
-            float gracePeriod = Mathf.Max(MIN_INFLIGHT_GRACE, (_emaPing / 1000f) * 3f);
-            float graceThreshold = now - gracePeriod;
-            float windowStart = now - PACKET_LOSS_WINDOW;
-
-            if (now - _connectionTime < PACKET_LOSS_WARMUP)
-            {
-                packetLoss = 0;
-                return;
-            }
-
-            int totalSettled = 0;
-            int totalLost = 0;
-
-            for (int i = 0; i < _seqCount; i++)
-            {
-                float sendTime = _seqSendTimes[i];
-
-                if (sendTime < windowStart || sendTime > graceThreshold)
-                    continue;
-
-                totalSettled++;
-                if (!_seqAcked[i])
-                    totalLost++;
-            }
-
-            packetLoss = totalSettled > 0 ? Mathf.Clamp(totalLost * 100 / totalSettled, 0, 100) : 0;
+            var sequence = _packetLoss.RecordSent(now);
+            _playersClientBroadcaster.SendToServer(new PacketMessage { sequenceId = sequence }, Channel.Unreliable);
         }
 
         private void UpdateNetworkQuality()
@@ -776,53 +634,17 @@ namespace PurrNet
 
             if (hasPingEstimate)
             {
-                if (UpdateQualityState(ping, _highPingThreshold, _highPingRecoveryThreshold, now, ref _isHighPing, ref _highPingTransitionStarted, ref _highPingTransitionTicks))
-                    onHighPingChanged?.Invoke(_isHighPing, ping);
+                if (_highPing.Update(ping, _highPingThreshold, _highPingRecoveryThreshold, now, _qualityChangeDuration))
+                    onHighPingChanged?.Invoke(_highPing.isActive, ping);
 
-                if (UpdateQualityState(jitter, _highJitterThreshold, _highJitterRecoveryThreshold, now, ref _isHighJitter, ref _highJitterTransitionStarted, ref _highJitterTransitionTicks))
-                    onHighJitterChanged?.Invoke(_isHighJitter, jitter);
+                if (_highJitter.Update(jitter, _highJitterThreshold, _highJitterRecoveryThreshold, now, _qualityChangeDuration))
+                    onHighJitterChanged?.Invoke(_highJitter.isActive, jitter);
             }
 
-            if (UpdateQualityState(packetLoss, _highPacketLossThreshold, _highPacketLossRecoveryThreshold, now, ref _isHighPacketLoss, ref _highPacketLossTransitionStarted, ref _highPacketLossTransitionTicks))
-                onHighPacketLossChanged?.Invoke(_isHighPacketLoss, packetLoss);
+            if (_highPacketLoss.Update(packetLoss, _highPacketLossThreshold, _highPacketLossRecoveryThreshold, now, _qualityChangeDuration))
+                onHighPacketLossChanged?.Invoke(_highPacketLoss.isActive, packetLoss);
 
             UpdateConnectionStall(now);
-        }
-
-        private bool UpdateQualityState(int value, int threshold, int recoveryThreshold, float now, ref bool isActive, ref float transitionStarted, ref int transitionTicks)
-        {
-            bool shouldChange = isActive ? value <= recoveryThreshold : value >= threshold;
-
-            if (!shouldChange)
-            {
-                transitionStarted = -1f;
-                transitionTicks = 0;
-                return false;
-            }
-
-            if (_qualityChangeDuration <= 0f)
-            {
-                isActive = !isActive;
-                transitionStarted = -1f;
-                transitionTicks = 0;
-                return true;
-            }
-
-            if (transitionStarted < 0f)
-            {
-                transitionStarted = now;
-                transitionTicks = 0;
-            }
-
-            transitionTicks++;
-
-            if (now - transitionStarted < _qualityChangeDuration || transitionTicks < MIN_QUALITY_TICKS)
-                return false;
-
-            isActive = !isActive;
-            transitionStarted = -1f;
-            transitionTicks = 0;
-            return true;
         }
 
         private void UpdateConnectionStall(float now)
@@ -850,30 +672,19 @@ namespace PurrNet
 
         private void ResetNetworkQuality()
         {
-            _highPingTransitionStarted = -1f;
-            _highJitterTransitionStarted = -1f;
-            _highPacketLossTransitionStarted = -1f;
-            _highPingTransitionTicks = 0;
-            _highJitterTransitionTicks = 0;
-            _highPacketLossTransitionTicks = 0;
+            // Clear all pending transitions before a change callback can re-enter.
+            _highPing.ResetTransition();
+            _highJitter.ResetTransition();
+            _highPacketLoss.ResetTransition();
 
-            if (_isHighPing)
-            {
-                _isHighPing = false;
+            if (_highPing.Deactivate())
                 onHighPingChanged?.Invoke(false, ping);
-            }
 
-            if (_isHighJitter)
-            {
-                _isHighJitter = false;
+            if (_highJitter.Deactivate())
                 onHighJitterChanged?.Invoke(false, jitter);
-            }
 
-            if (_isHighPacketLoss)
-            {
-                _isHighPacketLoss = false;
+            if (_highPacketLoss.Deactivate())
                 onHighPacketLossChanged?.Invoke(false, packetLoss);
-            }
 
             SetConnectionStalled(false, 0f);
         }
@@ -886,19 +697,12 @@ namespace PurrNet
                 return;
             }
 
-            for (int i = 0; i < _seqCount; i++)
-            {
-                if (_seqIds[i] == msg.sequenceId)
-                {
-                    _seqAcked[i] = true;
-                    break;
-                }
-            }
+            _packetLoss.Acknowledge(msg.sequenceId);
         }
 
         private void OnDataReceived(Connection conn, ByteData data, bool asServer)
         {
-            _totalDataReceived += data.length;
+            _traffic.RecordReceived(data.length);
 
             if (asServer)
                 return;
@@ -909,7 +713,7 @@ namespace PurrNet
 
         private void OnDataSent(Connection conn, ByteData data, bool asServer)
         {
-            _totalDataSent += data.length;
+            _traffic.RecordSent(data.length);
         }
 
         public struct PingMessage : Packing.IPackedAuto
