@@ -340,16 +340,16 @@ namespace PurrNet
         {
             get
             {
-                if (_lastReadData.absolutePosition.HasValue &&
+                if (_receive.latest.absolutePosition.HasValue &&
                     TryResolvePositionTransform(out var trs))
-                    return trs.ToLocal(this, _lastReadData.absolutePosition.Value);
-                return _lastReadData.position.GetValueOrDefault();
+                    return trs.ToLocal(this, _receive.latest.absolutePosition.Value);
+                return _receive.latest.position.GetValueOrDefault();
             }
         }
 
-        public Quaternion latestReadRotation => _lastReadData.rotation;
+        public Quaternion latestReadRotation => _receive.latest.rotation;
 
-        public Vector3 latestReadScale => _lastReadData.scale;
+        public Vector3 latestReadScale => _receive.latest.scale;
 
         private Transform _trs;
 #if UNITY_PHYSICS_3D
@@ -512,7 +512,7 @@ namespace PurrNet
         protected override void OnEarlySpawn()
         {
             _trs = transform;
-            _hasLivePose = false;
+            _receive.hasLivePose = false;
             InvalidateLatest();
             _resting = false;
             CacheCurrentPose();
@@ -558,7 +558,7 @@ namespace PurrNet
 
             _send.current.data = data;
             _send.latest.data = data;
-            _lastReadData = data;
+            _receive.latest = data;
             _send.lastSentDelta = data;
 
             ResetUnreliableRecvState();
@@ -813,7 +813,7 @@ namespace PurrNet
             if (!_ownerAuth || !IsControlling(info.sender, false))
                 return;
 
-            if (!ForceAdoptRecvGen(gen))
+            if (!_receive.AdoptGeneration(gen))
                 return;
 
             BumpSendGen();
@@ -862,15 +862,15 @@ namespace PurrNet
             if (!_ownerAuth || !IsControlling(info.sender, false))
                 return;
 
-            if (!ForceAdoptRecvGen(gen))
+            if (!_receive.AdoptGeneration(gen))
                 return;
 
-            if (_hasStrategy && !_cachedIsController && _hasLivePose)
+            if (_hasStrategy && !_cachedIsController && _receive.hasLivePose)
             {
                 // Teleporting to the new owner's render-delayed pose would bake a rewind into
                 // the relayed stream; keep rendering from the current pose instead. The stream
                 // stays continuous, so observer baselines stay valid without a gen bump.
-                _lastReadData = state.data;
+                _receive.latest = state.data;
                 return;
             }
 
@@ -889,7 +889,7 @@ namespace PurrNet
 
         internal bool TryApplyTargetedState(in NetworkTransformState state, bool applyPosition, byte gen)
         {
-            if (!ForceAdoptRecvGen(gen))
+            if (!_receive.AdoptGeneration(gen))
                 return false;
 
             // Adopting on the controller would briefly replace the outgoing capture with a stale pose.
@@ -897,7 +897,7 @@ namespace PurrNet
                 return true;
 
             AdoptState(state);
-            _hasLivePose = true;
+            _receive.hasLivePose = true;
 
             if (applyPosition)
             {
@@ -1076,7 +1076,7 @@ namespace PurrNet
 
             if (isController)
             {
-                _hasLivePose = true;
+                _receive.hasLivePose = true;
                 // The receive pipeline is inert while controlling; stale anchors and history
                 // must not survive into a later return to observer rendering.
                 ResetUnreliableRecvState();
@@ -1469,19 +1469,13 @@ namespace PurrNet
                 _scale.Teleport(new ScaleWithParent(p, data.scale));
         }
 
-        private NetworkTransformData _lastReadData;
+        [NonSerialized] private NetworkTransformReceiveState _receive;
 
         public void GatherState() => _send.current = _send.latest;
 
         public bool HasChanges() => !_send.current.data.Equals(_send.lastSentDelta);
 
         public void DeltaSave() => _send.lastSentDelta = _send.current.data;
-
-        private byte _recvGen;
-        private bool _hasRecvGen;
-        private bool _hasAuthoritativeRecvGen;
-        private long _lastAppliedOrder;
-        private bool _hasAppliedSeq;
 
         internal ref readonly NetworkTransformState capturedState => ref _send.captured;
         internal uint capturedRevision => _send.revision;
@@ -1550,16 +1544,10 @@ namespace PurrNet
 
         private void ResetUnreliableRecvState()
         {
-            _hasRecvGen = false;
-            _hasAuthoritativeRecvGen = false;
-            _hasAppliedSeq = false;
-            _hasLastAppliedState = false;
+            _receive.ResetStream();
             _playback.Reset();
         }
 
-        private NetworkTransformState _lastAppliedState;
-        private bool _hasLastAppliedState;
-        private bool _hasLivePose;
         [NonSerialized] private NetworkTransformPlayback _playback;
 
         internal bool needsAdaptiveRender => _hasStrategy && !_cachedIsController && _playback.needsRender;
@@ -1737,20 +1725,6 @@ namespace PurrNet
             ResetUnreliableRecvState();
         }
 
-        private bool ForceAdoptRecvGen(byte gen)
-        {
-            bool alreadyAhead = _hasRecvGen && _hasAppliedSeq && gen == _recvGen;
-
-            _recvGen = gen;
-            _hasRecvGen = true;
-            _hasAuthoritativeRecvGen = true;
-
-            if (!alreadyAhead)
-                _hasAppliedSeq = false;
-
-            return !alreadyAhead;
-        }
-
         private Transform _cachedParentTrs;
         private NetworkIdentity _cachedParentIdentity;
         private void RefreshLatestFrame()
@@ -1881,9 +1855,9 @@ namespace PurrNet
         private void AdoptState(in NetworkTransformState state)
         {
             InvalidateLatest();
-            _hasLastAppliedState = false;
+            _receive.InvalidateSample();
             _playback.Reset();
-            _lastReadData = state.data;
+            _receive.latest = state.data;
             _send.current = state;
             _send.latest = state;
         }
@@ -2179,30 +2153,10 @@ namespace PurrNet
             if (_cachedIsController)
                 return true;
 
-            if (_hasRecvGen)
-            {
-                var genDiff = (sbyte)(gen - _recvGen);
+            if (!_receive.AcceptGeneration(gen, isAbsolute))
+                return false;
 
-                switch (genDiff)
-                {
-                    case < 0 when _hasAuthoritativeRecvGen || !isAbsolute || genDiff >= -8:
-                        return false;
-                    case < 0:
-                    case > 0:
-                        _recvGen = gen;
-                        _hasAppliedSeq = false;
-                        break;
-                }
-            }
-            else
-            {
-                _recvGen = gen;
-                _hasRecvGen = true;
-                _hasAuthoritativeRecvGen = false;
-                _hasAppliedSeq = false;
-            }
-
-            if (!NTUnreliable.ShouldApplyOrder(_hasAppliedSeq, _lastAppliedOrder, packetOrder))
+            if (!_receive.ShouldApply(packetOrder))
                 return true;
 
             if (state.frame == NetworkTransformFrame.LocalIdentity && !frameParent)
@@ -2216,22 +2170,13 @@ namespace PurrNet
             };
 
             int gap = 0;
-
-            if (_hasStrategy && !isAbsolute && _hasLastAppliedState && state.SameFrame(_lastAppliedState))
-                gap = (short)(senderTick - _playback.senderTick);
-
-            var velocity = gap >= 1 && gap <= NTUnreliable.ADAPTIVE_MAX_BACKFILL
-                ? NetworkTransformVelocity.Derive(_lastAppliedState, state, gap)
+            var velocity = _hasStrategy && !isAbsolute
+                ? _receive.DeriveVelocity(state, senderTick, _playback.senderTick, out gap)
                 : default;
 
             _playback.AdvanceSenderTick(senderTick);
-            _lastAppliedOrder = packetOrder;
-            _hasAppliedSeq = true;
-            _lastReadData = state.data;
-            _lastAppliedState = state;
-            _hasLastAppliedState = true;
-            bool hadLivePose = _hasLivePose;
-            _hasLivePose = true;
+            bool hadLivePose = _receive.hasLivePose;
+            _receive.Commit(state, packetOrder);
 
             if (_hasStrategy)
             {
