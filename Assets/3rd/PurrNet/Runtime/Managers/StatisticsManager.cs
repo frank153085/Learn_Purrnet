@@ -56,8 +56,7 @@ namespace PurrNet
         private PlayersBroadcaster _playersClientBroadcaster;
         private PlayersBroadcaster _playersServerBroadcaster;
         private TickManager _tickManager;
-        private GUIStyle _labelStyle;
-        private const int PADDING = 10;
+        [NonSerialized] private StatisticsOverlay _overlay = StatisticsOverlay.Create();
         private float LineHeight => fontSize * 1.25f;
 
         public bool connectedServer { get; private set; }
@@ -80,21 +79,6 @@ namespace PurrNet
         private float _lastPingSendTime;
 
         private float _lastClientDataReceivedTime;
-
-        private int _cachedPing = -1;
-        private int _cachedJitter = -1;
-        private int _cachedPacketLoss = -1;
-        private float _cachedUpload = -1f;
-        private float _cachedDownload = -1f;
-
-        private readonly char[] _charBuffer = new char[64];
-        private string _cachedPingText = "Ping: 0ms";
-        private string _cachedJitterText = "Jitter: 0ms";
-        private string _cachedPacketLossText = "Packet Loss: 0%";
-        private string _cachedUploadText = "Upload: 0.000KB/s";
-        private string _cachedDownloadText = "Download: 0.000KB/s";
-
-        private bool _labelStyleInitialized;
 
         private void Awake()
         {
@@ -129,7 +113,7 @@ namespace PurrNet
             if (_networkManager.isClient && !connectedClient)
                 OnClientConnectionState(ConnectionState.Connected);
 
-            EnsureLabelStyle();
+            _overlay.EnsureLabelStyle(this);
         }
 
         private void OnValidate()
@@ -145,34 +129,8 @@ namespace PurrNet
 
 #if UNITY_EDITOR
             if (!Application.isPlaying)
-            {
-                _labelStyleInitialized = false;
-                EnsureLabelStyle();
-            }
+                _overlay.EnsureLabelStyle(this, reset: true);
 #endif
-        }
-
-        private void EnsureLabelStyle()
-        {
-            if (_labelStyleInitialized && _labelStyle != null)
-            {
-                _labelStyle.fontSize = Mathf.RoundToInt(fontSize);
-                _labelStyle.normal.textColor = textColor;
-                _labelStyle.alignment = (placement == StatisticsPlacement.TopRight || placement == StatisticsPlacement.BottomRight)
-                    ? TextAnchor.UpperRight
-                    : TextAnchor.UpperLeft;
-                return;
-            }
-
-            _labelStyle = new GUIStyle
-            {
-                fontSize = Mathf.RoundToInt(fontSize),
-                normal = { textColor = textColor },
-                alignment = (placement == StatisticsPlacement.TopRight || placement == StatisticsPlacement.BottomRight)
-                    ? TextAnchor.UpperRight
-                    : TextAnchor.UpperLeft
-            };
-            _labelStyleInitialized = true;
         }
 
         private void OnDestroy()
@@ -205,212 +163,7 @@ namespace PurrNet
             ClientUnsubscribe_ServerStats();
         }
 
-        private void DrawStatisticsGUI()
-        {
-            var requiredTarget = Application.isEditor ? StatisticsDisplayTarget.Editor : StatisticsDisplayTarget.Build;
-            if (!_displayTarget.HasFlag(requiredTarget))
-                return;
-
-            if (placement == StatisticsPlacement.None || (!connectedClient && !connectedServer))
-                return;
-
-            EnsureLabelStyle();
-            UpdateCachedStrings();
-
-            var labelWidth = GetStatsWidth();
-            var position = GetPosition(labelWidth);
-            Rect rect = new(position.x, position.y, labelWidth, LineHeight);
-
-            if (_displayType.HasFlag(StatisticsDisplayType.Connection))
-            {
-                if (connectedClient)
-                    DrawConnectionLabel(ref rect, _cachedClientConnectionText);
-
-                if (connectedServer)
-                    DrawConnectionLabel(ref rect, _cachedServerConnectionText);
-            }
-
-            if (connectedClient && _displayType.HasFlag(StatisticsDisplayType.Ping))
-            {
-                GUI.Label(rect, _cachedPingText, _labelStyle);
-                rect.y += LineHeight;
-                GUI.Label(rect, _cachedJitterText, _labelStyle);
-                rect.y += LineHeight;
-                GUI.Label(rect, _cachedPacketLossText, _labelStyle);
-                rect.y += LineHeight;
-            }
-
-            if (_displayType.HasFlag(StatisticsDisplayType.Usage))
-            {
-                GUI.Label(rect, _cachedUploadText, _labelStyle);
-                rect.y += LineHeight;
-                GUI.Label(rect, _cachedDownloadText, _labelStyle);
-                rect.y += LineHeight;
-            }
-
-            if (connectedClient && _displayType.HasFlag(StatisticsDisplayType.ServerStats))
-            {
-                GUI.Label(rect, "Server Stats:", _labelStyle);
-                rect.y += LineHeight;
-                GUI.Label(rect, _cachedServerMaxFpsText, _labelStyle);
-                rect.y += LineHeight;
-                GUI.Label(rect, _cachedServerAvgFpsText, _labelStyle);
-                rect.y += LineHeight;
-                GUI.Label(rect, _cachedServerMinFpsText, _labelStyle);
-                rect.y += LineHeight;
-            }
-
-            if (_displayType.HasFlag(StatisticsDisplayType.Version))
-                GUI.Label(rect, "Version: " + NetworkManager.version, _labelStyle);
-        }
-
-        private void UpdateCachedStrings()
-        {
-            if (_displayType.HasFlag(StatisticsDisplayType.Connection))
-                UpdateConnectionStrings();
-
-            if (ping != _cachedPing)
-            {
-                _cachedPing = ping;
-                _cachedPingText = FormatStat("Ping: ", ping, "ms");
-            }
-
-            if (jitter != _cachedJitter)
-            {
-                _cachedJitter = jitter;
-                _cachedJitterText = FormatStat("Jitter: ", jitter, "ms");
-            }
-
-            if (packetLoss != _cachedPacketLoss)
-            {
-                _cachedPacketLoss = packetLoss;
-                _cachedPacketLossText = FormatStat("Packet Loss: ", packetLoss, "%");
-            }
-
-            if (!Mathf.Approximately(upload, _cachedUpload))
-            {
-                _cachedUpload = upload;
-                _cachedUploadText = FormatStatFloat("Upload: ", upload, "KB/s");
-            }
-
-            if (!Mathf.Approximately(download, _cachedDownload))
-            {
-                _cachedDownload = download;
-                _cachedDownloadText = FormatStatFloat("Download: ", download, "KB/s");
-            }
-
-            UpdateCachedStrings_ServerStats();
-        }
-
-        private string FormatStat(string prefix, int value, string suffix)
-        {
-            int pos = 0;
-
-            for (int i = 0; i < prefix.Length; i++)
-                _charBuffer[pos++] = prefix[i];
-
-            pos = WriteInt(_charBuffer, pos, value);
-
-            for (int i = 0; i < suffix.Length; i++)
-                _charBuffer[pos++] = suffix[i];
-
-            return new string(_charBuffer, 0, pos);
-        }
-
-        private string FormatStatFloat(string prefix, float value, string suffix)
-        {
-            int pos = 0;
-
-            for (int i = 0; i < prefix.Length; i++)
-                _charBuffer[pos++] = prefix[i];
-
-            int intPart = (int)value;
-            int fracPart = Mathf.Abs((int)((value - intPart) * 1000));
-
-            pos = WriteInt(_charBuffer, pos, intPart);
-            _charBuffer[pos++] = '.';
-
-            if (fracPart < 100) _charBuffer[pos++] = '0';
-            if (fracPart < 10) _charBuffer[pos++] = '0';
-            pos = WriteInt(_charBuffer, pos, fracPart);
-
-            for (int i = 0; i < suffix.Length; i++)
-                _charBuffer[pos++] = suffix[i];
-
-            return new string(_charBuffer, 0, pos);
-        }
-
-        private static int WriteInt(char[] buffer, int pos, int value)
-        {
-            if (value < 0)
-            {
-                buffer[pos++] = '-';
-                value = -value;
-            }
-
-            if (value == 0)
-            {
-                buffer[pos++] = '0';
-                return pos;
-            }
-
-            int start = pos;
-            while (value > 0)
-            {
-                buffer[pos++] = (char)('0' + value % 10);
-                value /= 10;
-            }
-
-            for (int i = start, j = pos - 1; i < j; i++, j--)
-                (buffer[i], buffer[j]) = (buffer[j], buffer[i]);
-
-            return pos;
-        }
-
-        private Vector2 GetPosition(float labelWidth)
-        {
-            var x = placement switch
-            {
-                StatisticsPlacement.TopLeft or StatisticsPlacement.BottomLeft => PADDING,
-                _ => Screen.width - labelWidth - PADDING
-            };
-
-            var y = placement switch
-            {
-                StatisticsPlacement.TopLeft or StatisticsPlacement.TopRight => PADDING,
-                _ => Screen.height - GetStatsHeight(labelWidth) - PADDING
-            };
-
-            return new Vector2(x, y);
-        }
-
-        private int GetStatsHeight(float labelWidth)
-        {
-            int lines = 0;
-            float connectionHeight = 0f;
-
-            if (_displayType.HasFlag(StatisticsDisplayType.Connection))
-            {
-                if (connectedClient)
-                    connectionHeight += GetConnectionHeight(_cachedClientConnectionText, labelWidth);
-                if (connectedServer)
-                    connectionHeight += GetConnectionHeight(_cachedServerConnectionText, labelWidth);
-            }
-
-            if (connectedClient && _displayType.HasFlag(StatisticsDisplayType.Ping))
-                lines += 3;
-
-            if (_displayType.HasFlag(StatisticsDisplayType.Usage))
-                lines += 2;
-
-            if (connectedClient && _displayType.HasFlag(StatisticsDisplayType.ServerStats))
-                lines += 4;
-
-            if (_displayType.HasFlag(StatisticsDisplayType.Version))
-                lines++;
-
-            return Mathf.CeilToInt(connectionHeight + LineHeight * lines);
-        }
+        private void DrawStatisticsGUI() => _overlay.Draw(this);
 
         private void Update()
         {
@@ -545,11 +298,7 @@ namespace PurrNet
             _lastClientDataReceivedTime = Time.unscaledTime;
             _packetLoss.Reset();
 
-            _cachedPing = -1;
-            _cachedJitter = -1;
-            _cachedPacketLoss = -1;
-            _cachedUpload = -1f;
-            _cachedDownload = -1f;
+            _overlay.labels.ResetSamples();
 
             ResetNetworkQuality();
             ResetStatistics_ServerStats();

@@ -1,5 +1,4 @@
 using PurrNet.Transports;
-using UnityEngine;
 
 namespace PurrNet
 {
@@ -14,17 +13,6 @@ namespace PurrNet
         /// </summary>
         public string serverConnectionDescription => GetConnectionDescription(
             _networkManager ? _networkManager.rawTransport : null, true);
-
-        private string _cachedClientConnectionText = "Client: Disconnected";
-        private string _cachedServerConnectionText = "Server: Disconnected";
-        private string _lastClientConnectionDescription;
-        private string _lastServerConnectionDescription;
-        private float _nextConnectionRefresh;
-        private bool _cachedConnectedClient;
-        private bool _cachedConnectedServer;
-        private readonly GUIContent _connectionContent = new();
-        private GUIStyle _connectionLabelStyle;
-        private const float CONNECTION_WIDTH_MARGIN = 2f;
 
         private static string GetConnectionDescription(ITransport transport, bool asServer)
         {
@@ -71,76 +59,6 @@ namespace PurrNet
                 default:
                     return transport.GetType().Name;
             }
-        }
-
-        private void UpdateConnectionStrings()
-        {
-            if (Time.unscaledTime < _nextConnectionRefresh &&
-                connectedClient == _cachedConnectedClient && connectedServer == _cachedConnectedServer)
-                return;
-
-            _nextConnectionRefresh = Time.unscaledTime + Mathf.Max(0.05f, checkInterval);
-            _cachedConnectedClient = connectedClient;
-            _cachedConnectedServer = connectedServer;
-
-            var clientDescription = clientConnectionDescription;
-            if (clientDescription != _lastClientConnectionDescription)
-            {
-                _lastClientConnectionDescription = clientDescription;
-                _cachedClientConnectionText = "Client: " + clientDescription;
-            }
-
-            var serverDescription = serverConnectionDescription;
-            if (serverDescription != _lastServerConnectionDescription)
-            {
-                _lastServerConnectionDescription = serverDescription;
-                _cachedServerConnectionText = "Server: " + serverDescription;
-            }
-        }
-
-        private float GetStatsWidth()
-        {
-            float width = 200f;
-            if (_displayType.HasFlag(StatisticsDisplayType.Connection))
-            {
-                _connectionLabelStyle ??= new GUIStyle(_labelStyle)
-                {
-                    wordWrap = true,
-                    clipping = TextClipping.Clip
-                };
-                _connectionLabelStyle.fontSize = _labelStyle.fontSize;
-                _connectionLabelStyle.alignment = _labelStyle.alignment;
-                _connectionLabelStyle.normal.textColor = _labelStyle.normal.textColor;
-
-                if (connectedClient)
-                {
-                    _connectionContent.text = _cachedClientConnectionText;
-                    width = Mathf.Max(width, Mathf.Ceil(_connectionLabelStyle.CalcSize(_connectionContent).x) + CONNECTION_WIDTH_MARGIN);
-                }
-
-                if (connectedServer)
-                {
-                    _connectionContent.text = _cachedServerConnectionText;
-                    width = Mathf.Max(width, Mathf.Ceil(_connectionLabelStyle.CalcSize(_connectionContent).x) + CONNECTION_WIDTH_MARGIN);
-                }
-            }
-
-            return Mathf.Min(width, Mathf.Max(1f, Screen.width - 2 * PADDING));
-        }
-
-        private float GetConnectionHeight(string text, float width)
-        {
-            _connectionContent.text = text;
-            var measureWidth = Mathf.Max(1f, width - CONNECTION_WIDTH_MARGIN);
-            return Mathf.Ceil(Mathf.Max(LineHeight, _connectionLabelStyle.CalcHeight(_connectionContent, measureWidth)));
-        }
-
-        private void DrawConnectionLabel(ref Rect rect, string text)
-        {
-            rect.height = GetConnectionHeight(text, rect.width);
-            GUI.Label(rect, text, _connectionLabelStyle);
-            rect.y += rect.height;
-            rect.height = LineHeight;
         }
     }
 }
