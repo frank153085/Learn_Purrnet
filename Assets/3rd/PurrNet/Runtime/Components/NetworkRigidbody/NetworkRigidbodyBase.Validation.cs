@@ -224,7 +224,7 @@ namespace PurrNet
                     $"{GetNetworkContext(_targetParent ? _targetParent.GetComponent<NetworkIdentity>() : null, _softParent != null)}\n" +
                     $"target sync: pos={_targetPosition} rot={_targetRotation} velocity={_targetLinearVelocity} angularVelocity={_targetAngularVelocity}\n" +
                     $"target world: pos={worldTargetPosition} rot={worldTargetRotation} velocity={worldTargetLinearVelocity} angularVelocity={worldTargetAngularVelocity}\n" +
-                    $"buffer={_bufferCount}/{BUFFER_SIZE} sample={FormatBufferSampleMode()} latestRaw={_latestRawSnapshotPos}\n" +
+                    $"buffer={_snapshots.count}/{RigidbodySnapshotBuffer.Capacity} sample={FormatBufferSampleMode()} latestRaw={_latestRawSnapshotPos}\n" +
                     GetCurrentRigidbodyState(), this);
             }
 

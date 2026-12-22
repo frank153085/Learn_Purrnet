@@ -123,20 +123,6 @@ namespace PurrNet
         public bool isKinematic;
     }
 
-    struct TimestampedSnapshot
-    {
-        public double time;
-        /// <summary>Position in the sync frame: parent-local when parented,
-        /// otherwise the absolute peer-agnostic frame (origin-invariant either
-        /// way, so it survives a local origin shift).</summary>
-        public double3 position;
-        public RigidbodyPositionFrame positionFrame;
-        public Quaternion rotation;
-        public Vector3 linearVelocity;
-        public Vector3 angularVelocity;
-        public Transform parent;
-    }
-
     internal struct RigidbodyCorrectionData
     {
         public Component body;
@@ -283,7 +269,6 @@ namespace PurrNet
 
         protected bool hasBody => bodyComponent;
 
-        private const int BUFFER_SIZE = 32;
         private const float MAX_HARD_SNAP_ANGLE = 175f;
         private const float SETTLED_LINEAR_SPEED_SQR = 0.0004f;
         private const float SETTLED_ANGULAR_SPEED_SQR = 0.01f;
@@ -297,9 +282,7 @@ namespace PurrNet
         private const float SETTLE_SERVO_ENGAGE_SPEED = 0.75f;
         private const float SETTLE_SERVO_ENGAGE_ANGULAR = 3f;
         private const float SETTLE_SERVO_ROTATION_EPSILON = 0.25f;
-        private readonly TimestampedSnapshot[] _snapshotBuffer = new TimestampedSnapshot[BUFFER_SIZE];
-        private int _bufferHead;
-        private int _bufferCount;
+        [NonSerialized] private RigidbodySnapshotBuffer _snapshots = RigidbodySnapshotBuffer.Create();
 
         private double3 _targetPosition;
         private RigidbodyPositionFrame _targetPositionFrame = RigidbodyPositionFrame.World;
@@ -387,9 +370,6 @@ namespace PurrNet
         internal static double clockSkewForTests;
 
         private static double clockNow => Time.unscaledTimeAsDouble + clockSkewForTests;
-
-        private double _senderTimeOffset;
-        private bool _hasSenderTimeOffset;
 
         protected override void OnInitializeModules()
         {
@@ -1221,52 +1201,16 @@ namespace PurrNet
 
         private void ClearBuffer()
         {
-            _bufferHead = 0;
-            _bufferCount = 0;
-            _hasSenderTimeOffset = false;
+            _snapshots.Clear();
+            ResetCorrectionTimers();
+        }
+
+        private void ResetCorrectionTimers()
+        {
             _stallSettledTimer = 0f;
             _rotationStallTimer = 0f;
             _rotationRecoveryRemaining = 0f;
             _settleServoActive = false;
-        }
-
-        private double MapToLocalTimeline(double senderTime, double now)
-        {
-            if (senderTime <= 0)
-                return now;
-
-            bool hadOffset = _hasSenderTimeOffset;
-            double previousOffset = _senderTimeOffset;
-            double sample = now - senderTime;
-
-            if (!_hasSenderTimeOffset || Math.Abs(sample - _senderTimeOffset) > 0.5)
-            {
-                _senderTimeOffset = sample;
-                _hasSenderTimeOffset = true;
-            }
-            else if (sample < _senderTimeOffset)
-            {
-                _senderTimeOffset = sample;
-            }
-            else
-            {
-                _senderTimeOffset += (sample - _senderTimeOffset) * 0.02;
-            }
-
-            if (hadOffset && _senderTimeOffset != previousOffset)
-            {
-                // A clock estimate changes the origin of the whole timeline, not the
-                // spacing between captures. Rebasing only the incoming snapshot can
-                // collapse a queued batch into the monotonic timestamp clamp below.
-                double adjustment = _senderTimeOffset - previousOffset;
-                for (int i = 0; i < _bufferCount; i++)
-                {
-                    int index = (_bufferHead - _bufferCount + i + BUFFER_SIZE) % BUFFER_SIZE;
-                    _snapshotBuffer[index].time += adjustment;
-                }
-            }
-
-            return senderTime + _senderTimeOffset;
         }
 
         private void PushSnapshot(RigidbodyStateData data, bool orderAlreadyAccepted = false)
@@ -1283,32 +1227,12 @@ namespace PurrNet
             ApplyReceivedSoftParent(data.parent, data.isSoftParent);
 
             var now = clockNow;
-
-            if (_bufferCount > 0)
-            {
-                int lastIndex = (_bufferHead - 1 + BUFFER_SIZE) % BUFFER_SIZE;
-                double maxGap = Math.Max(0.5, interpolationDelay * 4.0);
-                if (now - _snapshotBuffer[lastIndex].time > maxGap)
-                    ClearBuffer();
-            }
-
-            // Legacy captures use arrival time, which cannot be rebased with the
-            // sender clock. Start a fresh buffer when the timing convention changes.
-            if (_bufferCount > 0 && (data.time > 0) != _hasSenderTimeOffset)
+            if (_snapshots.count > 0 && _snapshots.StartsNewTimeline(data.time, now, interpolationDelay))
                 ClearBuffer();
 
-            var snapshotTime = MapToLocalTimeline(data.time, now);
-
-            if (_bufferCount > 0)
-            {
-                int lastIndex = (_bufferHead - 1 + BUFFER_SIZE) % BUFFER_SIZE;
-                double lastTime = _snapshotBuffer[lastIndex].time;
-                if (snapshotTime <= lastTime)
-                    snapshotTime = lastTime + 0.0001;
-            }
-
+            var snapshotTime = _snapshots.MapToLocalTimeline(data.time, now);
             var syncPos = ExtractSyncPosition(data.positionFrame, data.position, data.absolutePosition);
-            _snapshotBuffer[_bufferHead] = new TimestampedSnapshot
+            _snapshots.Push(new TimestampedSnapshot
             {
                 time = snapshotTime,
                 position = syncPos,
@@ -1317,37 +1241,26 @@ namespace PurrNet
                 linearVelocity = data.linearVelocity,
                 angularVelocity = data.angularVelocity,
                 parent = parentTrs
-            };
-
-            _bufferHead = (_bufferHead + 1) % BUFFER_SIZE;
-            if (_bufferCount < BUFFER_SIZE)
-                _bufferCount++;
+            });
 
             _latestRawSnapshotPos = syncPos;
             _latestRawSnapshotFrame = data.positionFrame;
             _latestRawSnapshotParent = parentTrs;
         }
 
-        private TimestampedSnapshot GetSnapshot(int logicalIndex)
-        {
-            int start = (_bufferHead - _bufferCount + BUFFER_SIZE) % BUFFER_SIZE;
-            int actual = (start + logicalIndex) % BUFFER_SIZE;
-            return _snapshotBuffer[actual];
-        }
-
         private void DiscardUnavailableSnapshots()
         {
             // A Transform can become Unity-null after its snapshot was accepted. Drop the
             // unusable history, keeping any later states that already use a resolved frame.
-            for (int i = _bufferCount - 1; i >= 0; i--)
+            for (int i = _snapshots.count - 1; i >= 0; i--)
             {
-                var snapshot = GetSnapshot(i);
+                ref readonly var snapshot = ref _snapshots[i];
                 if (IsPositionFrameAvailable(snapshot.positionFrame, snapshot.parent))
                     continue;
 
-                _bufferCount -= i + 1;
-                if (_bufferCount == 0)
-                    ClearBuffer();
+                _snapshots.DiscardThrough(i);
+                if (_snapshots.count == 0)
+                    ResetCorrectionTimers();
                 _bufferSampleModeKind = BufferSampleModeKind.WaitingForValidPositionFrame;
                 break;
             }
@@ -1357,21 +1270,20 @@ namespace PurrNet
         {
             DiscardUnavailableSnapshots();
 
-            if (_bufferCount == 0)
+            if (_snapshots.count == 0)
                 return;
 
-            if (_bufferCount == 1)
+            if (_snapshots.count == 1)
             {
-                var only = GetSnapshot(0);
-                AdoptSnapshot(only);
+                AdoptSnapshot(_snapshots[0]);
                 _bufferSampleModeKind = BufferSampleModeKind.Single;
                 return;
             }
 
             double renderTime = clockNow - interpolationDelay;
 
-            var oldest = GetSnapshot(0);
-            var newest = GetSnapshot(_bufferCount - 1);
+            ref readonly var oldest = ref _snapshots[0];
+            ref readonly var newest = ref _snapshots[_snapshots.count - 1];
 
             if (renderTime <= oldest.time)
             {
@@ -1399,13 +1311,13 @@ namespace PurrNet
                 return;
             }
 
-            for (int i = 0; i < _bufferCount - 1; i++)
+            for (int i = 0; i < _snapshots.count - 1; i++)
             {
-                var a = GetSnapshot(i);
-                var b = GetSnapshot(i + 1);
-
-                if (renderTime >= a.time && renderTime <= b.time)
+                if (renderTime >= _snapshots[i].time && renderTime <= _snapshots[i + 1].time)
                 {
+                    // Keep the chosen pair stable across calls to a user position transform.
+                    var a = _snapshots[i];
+                    var b = _snapshots[i + 1];
                     float span = (float)(b.time - a.time);
                     if (span < 0.0001f)
                     {
@@ -1437,10 +1349,10 @@ namespace PurrNet
             if (newest.angularVelocity.sqrMagnitude > 1e-6f)
                 return newest.angularVelocity;
 
-            if (_bufferCount < 2)
+            if (_snapshots.count < 2)
                 return Vector3.zero;
 
-            var previous = GetSnapshot(_bufferCount - 2);
+            ref readonly var previous = ref _snapshots[_snapshots.count - 2];
             if (previous.parent != newest.parent || previous.positionFrame != newest.positionFrame)
                 return Vector3.zero;
 

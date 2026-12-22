@@ -103,12 +103,8 @@ namespace PurrNet
             float velocityMagnitude = GetLinearVelocity().magnitude;
 
             double bufferSpan = 0;
-            if (_bufferCount >= 2)
-            {
-                var oldest = GetSnapshot(0);
-                var newest = GetSnapshot(_bufferCount - 1);
-                bufferSpan = newest.time - oldest.time;
-            }
+            if (_snapshots.count >= 2)
+                bufferSpan = _snapshots[_snapshots.count - 1].time - _snapshots[0].time;
 
             float ratio = 0f;
             if (!amIController)
@@ -135,7 +131,7 @@ namespace PurrNet
                           $"Velocity: {velocityMagnitude:F2}\n" +
                           $"Correcting: {(amIController ? "-" : _lastCorrectionReason)}\n" +
                           $"---\n" +
-                          $"Buffer: {_bufferCount}/{BUFFER_SIZE}\n" +
+                          $"Buffer: {_snapshots.count}/{RigidbodySnapshotBuffer.Capacity}\n" +
                           $"Sample: {FormatBufferSampleMode()}\n" +
                           $"Span: {bufferSpan:F3}s\n" +
                           $"Delay: {interpolationDelay:F3}s\n" +
