@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
@@ -323,7 +322,7 @@ namespace PurrNet
                 maxSize = 2;
                 _adaptiveSpacing = Mathf.Clamp(
                     Mathf.RoundToInt(nm.tickModule.tickRate * _activeStrategy!.maxSendInterval), 2,
-                    CAPTURE_HISTORY_SIZE - 2);
+                    NetworkTransformCaptureHistory.Capacity - 2);
             }
             else
             {
@@ -1885,55 +1884,18 @@ namespace PurrNet
             _latestDirty = true;
         }
 
-        private const int CAPTURE_HISTORY_SIZE = 32;
+        [NonSerialized] private NetworkTransformCaptureHistory _captureHistory;
 
-        [System.NonSerialized] private NetworkTransformState[] _historyStates;
-        private ushort[] _historyTicks;
-        private bool[] _historyUsed;
-
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryGetCapturedAt(ushort tick, out NetworkTransformState state)
         {
-            int slot = tick % CAPTURE_HISTORY_SIZE;
-            if (_historyUsed != null && _historyUsed[slot] && _historyTicks[slot] == tick)
-            {
-                state = _historyStates[slot];
-                return true;
-            }
-
-            state = default;
-            return false;
+            return _captureHistory.TryGet(tick, out state);
         }
 
         internal bool IsChordInterpolable(in NetworkTransformState from, ushort fromTick, ushort currentTick,
             in NetworkTransformState current)
         {
-            int gap = (short)(currentTick - fromTick);
-            if (gap <= 1)
-                return true;
-
-            if (current.frame != from.frame || !current.parentId.Equals(from.parentId))
-                return false;
-
-            var chord = NetworkTransformVelocity.Derive(from, current, gap);
-            var strategy = _activeStrategy;
-            int shift = strategy?.toleranceVelocityShift ?? 2;
-            long cap = strategy?.toleranceCapMultiplier ?? 64;
-
-            for (int step = 1; step < gap; step++)
-            {
-                if (!TryGetCapturedAt((ushort)(fromTick + step), out var actual))
-                    return false;
-
-                if (actual.frame != from.frame || !actual.parentId.Equals(from.parentId))
-                    return false;
-
-                var expected = NetworkTransformVelocity.Predict(from, chord, step);
-                if (!NTUnreliable.PredictionMatches(expected, actual, chord, shift, cap,
-                        Mathf.Min(step, gap - step)))
-                    return false;
-            }
-
-            return true;
+            return _captureHistory.IsChordInterpolable(from, fromTick, currentTick, current, _activeStrategy);
         }
 
         internal void CaptureUnreliableState()
@@ -1978,7 +1940,7 @@ namespace PurrNet
             }
 
             if (recordHistory)
-                RecordCapturedHistory(tick);
+                _captureHistory.Record(tick, _capturedState);
         }
 
         internal void GatherAndCapture(ushort tick)
@@ -1992,7 +1954,7 @@ namespace PurrNet
 
             if (_hasCapturedState && !_latestDirty)
             {
-                RecordCapturedHistory(tick);
+                _captureHistory.Record(tick, _capturedState);
                 return;
             }
 
@@ -2002,35 +1964,10 @@ namespace PurrNet
             DeltaSave();
         }
 
-        private void RecordCapturedHistory(ushort tick)
-        {
-            if (_historyStates == null)
-            {
-                _historyStates = ArrayPool<NetworkTransformState>.Shared.Rent(CAPTURE_HISTORY_SIZE);
-                _historyTicks = ArrayPool<ushort>.Shared.Rent(CAPTURE_HISTORY_SIZE);
-                _historyUsed = ArrayPool<bool>.Shared.Rent(CAPTURE_HISTORY_SIZE);
-                Array.Clear(_historyUsed, 0, _historyUsed.Length);
-            }
-
-            int slot = tick % CAPTURE_HISTORY_SIZE;
-            _historyStates[slot] = _capturedState;
-            _historyTicks[slot] = tick;
-            _historyUsed[slot] = true;
-        }
-
         private void ReleaseUnreliableHistory()
         {
             _playback.ReleaseHistory();
-
-            if (_historyStates != null)
-            {
-                ArrayPool<NetworkTransformState>.Shared.Return(_historyStates);
-                ArrayPool<ushort>.Shared.Return(_historyTicks);
-                ArrayPool<bool>.Shared.Return(_historyUsed);
-                _historyStates = null;
-                _historyTicks = null;
-                _historyUsed = null;
-            }
+            _captureHistory.Release();
         }
 
         private bool usesNetworkFrame => _syncPosition == SyncMode.Local ||
