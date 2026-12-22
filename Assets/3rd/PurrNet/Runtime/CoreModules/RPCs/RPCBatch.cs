@@ -123,7 +123,7 @@ namespace PurrNet.Modules
         }
     }
 
-    public sealed class RPCBatch : IDisposable
+    public sealed partial class RPCBatch : IDisposable
     {
         public const int MAX_HEADER_SIZE = RPCBatchPacket.HEADER + UnionRPCHeader.MAX_SIZE;
 
@@ -152,14 +152,7 @@ namespace PurrNet.Modules
         private ulong _queueOp;
         private readonly List<PlayerID> _sendScratch = new();
 
-        // The last fan-out's targets, when they were exactly one group's members: an RPC to the
-        // same recipients (every object observed by everyone) appends once with no per-target work.
-        private PlayerID[] _lastTargets = new PlayerID[16];
-        private int _lastTargetCount;
-        private Channel _lastChannel;
-        private SharedRPCBatch _lastGroup;
-        private int _lastGroupIndex = -1;
-        private int _lastGroupMod;
+        private RecipientCache _recipients = RecipientCache.Create();
 
         public delegate void RPCReceivedDelegate(PlayerID sender, UnionRPCHeader header, BitData content, bool asServer);
         private readonly RPCReceivedDelegate _onRPCReceived;
@@ -178,15 +171,7 @@ namespace PurrNet.Modules
         internal Func<PlayerID, bool> isLocalClient;
         internal LocalBatchDelivery deliverLocally;
 
-        private struct LocalBatch
-        {
-            public Size count;
-            public BitData payload;
-        }
-
-        private readonly List<LocalBatch> _localPending = new List<LocalBatch>();
-        private readonly List<LocalBatch> _localDelivering = new List<LocalBatch>();
-        private bool _deliveringLocally;
+        private LocalDeliveryQueue _local = LocalDeliveryQueue.Create();
 
         public RPCBatch(PlayersManager playersManager, RPCReceivedDelegate callback, bool subscribeToReceives = true,
             bool sendAsImmediate = false)
@@ -284,47 +269,7 @@ namespace PurrNet.Modules
                 _nextStateVersion = 0;
             }
 
-            DeliverLocalBatches();
-        }
-
-        private void DeliverLocalBatches()
-        {
-            // A delivered RPC may flush again (a despawn, say); the outer loop picks up what it adds.
-            if (_deliveringLocally)
-                return;
-
-            _deliveringLocally = true;
-            try
-            {
-                while (_localPending.Count > 0)
-                {
-                    _localDelivering.AddRange(_localPending);
-                    _localPending.Clear();
-
-                    for (int i = 0; i < _localDelivering.Count; i++)
-                    {
-                        var local = _localDelivering[i];
-                        try
-                        {
-                            deliverLocally?.Invoke(local.count, local.payload, _sendAsImmediate);
-                        }
-                        catch (Exception e)
-                        {
-                            PurrLogger.LogException(e);
-                        }
-                        finally
-                        {
-                            local.payload.Dispose();
-                        }
-                    }
-
-                    _localDelivering.Clear();
-                }
-            }
-            finally
-            {
-                _deliveringLocally = false;
-            }
+            _local.Drain(this);
         }
 
         public void FlushChannel(Channel channel)
@@ -386,10 +331,10 @@ namespace PurrNet.Modules
 
                 _batchCount = writeIdx;
                 if (anyMoved)
-                    _lastGroup = null;
+                    _recipients.Invalidate();
             }
 
-            DeliverLocalBatches();
+            _local.Drain(this);
         }
 
         private void SendBatch(ref PendingBatchedData batch)
@@ -414,10 +359,7 @@ namespace PurrNet.Modules
             {
                 SendToHostView(count, payload, channel);
 
-                // The pending buffer is reused right after this call, so the local copy owns its bits.
-                var copy = payload.Duplicate();
-                copy.packer?.ResetMode(true);
-                _localPending.Add(new LocalBatch { count = count, payload = copy });
+                _local.Enqueue(count, payload);
                 return;
             }
 
@@ -564,34 +506,11 @@ namespace PurrNet.Modules
                 channel);
         }
 
-        private bool MatchesLastTargets(IReadOnlyList<PlayerID> targets)
-        {
-            // NetworkIdentity observers are lists. Avoid an interface call per observer on
-            // every RPC, but still compare all IDs: the list can change in place.
-            if (targets is List<PlayerID> observers)
-            {
-                for (int i = 0; i < _lastTargetCount; i++)
-                    if (observers[i] != _lastTargets[i])
-                        return false;
-            }
-            else
-            {
-                for (int i = 0; i < _lastTargetCount; i++)
-                    if (targets[i] != _lastTargets[i])
-                        return false;
-            }
-
-            return true;
-        }
-
         private bool TryQueueSameTargets(IReadOnlyList<PlayerID> targets, in UnionRPCHeader header,
             in BitData content, Channel channel)
         {
-            var group = _lastGroup;
-            if (group == null || channel != _lastChannel || targets.Count != _lastTargetCount ||
-                _lastGroupIndex < 0 || _lastGroupIndex >= _groups.Count || _groups[_lastGroupIndex] != group ||
-                group.modCount != _lastGroupMod || group.members.Count != _lastTargetCount ||
-                !MatchesLastTargets(targets))
+            var group = _recipients.Find(targets, channel, _groups);
+            if (group == null)
                 return false;
 
             // A full packet doesn't invalidate the recipient list. Flush it and encode
@@ -637,39 +556,6 @@ namespace PurrNet.Modules
             group.lastDataLen = content.bitLength;
             group.stateVersion = NextStateVersion();
             return true;
-        }
-
-        private void RememberTargets(IReadOnlyList<PlayerID> targets, Channel channel)
-        {
-            _lastGroup = null;
-            if (targets.Count < 3)
-                return;
-
-            int first = GetBatchIndex(targets[0], channel);
-            int groupPlusOne = _batches[first].groupPlusOne;
-            if (groupPlusOne == 0)
-                return;
-
-            var group = _groups[groupPlusOne - 1];
-            if (group.members.Count != targets.Count)
-                return;
-
-            for (int i = 1; i < targets.Count; i++)
-            {
-                if (_batches[GetBatchIndex(targets[i], channel)].groupPlusOne != groupPlusOne)
-                    return;
-            }
-
-            if (_lastTargets.Length < targets.Count)
-                _lastTargets = new PlayerID[Math.Max(targets.Count, _lastTargets.Length * 2)];
-            for (int i = 0; i < targets.Count; i++)
-                _lastTargets[i] = targets[i];
-
-            _lastTargetCount = targets.Count;
-            _lastChannel = channel;
-            _lastGroup = group;
-            _lastGroupIndex = groupPlusOne - 1;
-            _lastGroupMod = group.modCount;
         }
 
         private void ResetGroupContent(SharedRPCBatch group)
@@ -1239,7 +1125,7 @@ namespace PurrNet.Modules
             }
             QueueShared(_queueTargets, header, content, contentLen, channel, stateVersion, mtuOverride);
             if (!hasFilter)
-                RememberTargets(targets, channel);
+                _recipients.Remember(this, targets, channel);
 
             _queueMultiMarker.End();
         }
@@ -1348,9 +1234,7 @@ namespace PurrNet.Modules
             _batchIndexMap.Clear();
             _nextStateVersion = 0;
 
-            for (int i = 0; i < _localPending.Count; i++)
-                _localPending[i].payload.Dispose();
-            _localPending.Clear();
+            _local.ClearPending();
         }
     }
 }
