@@ -98,7 +98,7 @@ namespace PurrNet.Transports
         {
             if (!_connections.Contains(connection))
                 return SessionLink.None;
-            return HostUsesDirectWebRtc(connection.connectionId) || _p2pSessionConns.Contains(connection.connectionId)
+            return HostUsesDirectWebRtc(connection.connectionId) || _hostNat.IsDirect(connection.connectionId)
                 ? SessionLink.P2P : SessionLink.Relay;
         }
 

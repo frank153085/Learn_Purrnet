@@ -429,7 +429,7 @@ namespace PurrNet.Transports
         /// <summary>Client protocol, or None unless connected.</summary>
         public ConnectionProtocol clientConnectionProtocol => _clientState == ConnectionState.Connected
             ? (consensus ? _consensusProtocol : clientUsesDirectWebRtc ? ConnectionProtocol.WebRTC
-                : GetConnectionProtocol(_clientP2pSession ? _p2pHostPeer : _relayClientPeer, _client))
+                : GetConnectionProtocol(_clientNat.direct ? _clientNat.hostPeer : _relayClientPeer, _client))
             : ConnectionProtocol.None;
 
         /// <summary>Protocol of the local host-to-relay link, or None unless connected.</summary>
@@ -452,26 +452,26 @@ namespace PurrNet.Transports
         {
             get
             {
-                if (_clientConnPending || (_webRtcHost != null && !_webRtcHost.decided))
+                if (_clientNat.pending || (_webRtcHost != null && !_webRtcHost.decided))
                     return SessionLink.Resolving;
                 if (_clientState != ConnectionState.Connected)
                     return SessionLink.None;
-                return _clientP2pSession || clientUsesDirectWebRtc ? SessionLink.P2P : SessionLink.Relay;
+                return _clientNat.direct || clientUsesDirectWebRtc ? SessionLink.P2P : SessionLink.Relay;
             }
         }
 
         /// <summary>Number of host-side connections currently running over a direct P2P link.</summary>
-        public int p2pConnectionCount => _p2pSessionConns.Count + WebRtcP2pConnectionCount;
+        public int p2pConnectionCount => _hostNat.directCount + WebRtcP2pConnectionCount;
 
         /// <summary>Remote endpoint of a native UDP P2P link to the host, or null for other routes.</summary>
         public string p2pHostEndpoint =>
-            _clientP2pSession && _p2pHostPeer != null ? _p2pHostPeer.ToString() : null;
+            _clientNat.direct && _clientNat.hostPeer != null ? _clientNat.hostPeer.ToString() : null;
 
         /// <summary>Remote endpoint of a host-side native UDP P2P link, or null for other routes.</summary>
         public string GetP2pEndpoint(Connection conn)
         {
-            return _p2pSessionConns.Contains(conn.connectionId) &&
-                   _p2pPeersByConnId.TryGetValue(conn.connectionId, out var peer)
+            return _hostNat.IsDirect(conn.connectionId) &&
+                   _hostNat.TryGetPeer(conn.connectionId, out var peer)
                 ? peer.ToString()
                 : null;
         }
@@ -733,9 +733,9 @@ namespace PurrNet.Transports
             if (asServer ? HostUsesDirectWebRtc(conn.connectionId) : clientUsesDirectWebRtc)
                 return -1;
             if (asServer)
-                return _p2pPeersByConnId.TryGetValue(conn.connectionId, out var p2p) ? GetRoundTripTime(p2p) : -1;
+                return _hostNat.TryGetPeer(conn.connectionId, out var p2p) ? GetRoundTripTime(p2p) : -1;
 
-            var peer = _clientP2pSession && _p2pHostPeer != null ? _p2pHostPeer : _relayClientPeer;
+            var peer = _clientNat.direct && _clientNat.hostPeer != null ? _clientNat.hostPeer : _relayClientPeer;
             return GetRoundTripTime(peer);
         }
 
@@ -820,15 +820,15 @@ namespace PurrNet.Transports
             {
                 if (_clientState == ConnectionState.Connecting)
                     return _webRtcHost != null ? "Resolving P2P (WebRTC)"
-                        : _clientConnPending ? "Resolving NAT punch (UDP)" : "Connecting";
+                        : _clientNat.pending ? "Resolving NAT punch (UDP)" : "Connecting";
                 var protocol = clientConnectionProtocol;
                 if (protocol == ConnectionProtocol.None)
                     return null;
                 if (consensus) return $"Consensus via PurrLay ({_consensusProtocol})";
                 if (clientUsesDirectWebRtc)
                     return "P2P (WebRTC)";
-                if (_clientP2pSession && _p2pHostPeer != null)
-                    return $"P2P {_p2pHostPeer} (UDP)";
+                if (_clientNat.direct && _clientNat.hostPeer != null)
+                    return $"P2P {_clientNat.hostPeer} (UDP)";
                 if (_isPipeMode)
                     return $"Pipe relay ({protocol})";
                 var relay = string.IsNullOrEmpty(_region) ? "Relay" : $"Relay {_region}";
@@ -921,27 +921,13 @@ namespace PurrNet.Transports
 
         private NetPeer _relayServerPeer;
         private NetPeer _relayClientPeer;
-        private NetPeer _p2pHostPeer;
 
         private EventBasedNatPunchListener _clientNatListener;
         private EventBasedNatPunchListener _serverNatListener;
         private IPEndPoint _relayUdpEndPoint;
 
-        private readonly Dictionary<int, NetPeer> _p2pPeersByConnId = new();
-        private readonly Dictionary<NetPeer, int> _connIdByP2pPeer = new();
-
-        private readonly Dictionary<string, PunchSession> _serverPunches = new();
-        private PunchSession _clientPunch;
-        private readonly List<string> _punchScratch = new();
-
-        private bool _clientConnPending;
-        private bool _clientP2pSession;
-        private bool _p2pHostEstablished;
-        private float _clientConnDeadline;
-
-        private readonly Dictionary<int, float> _pendingHostConns = new();
-        private readonly HashSet<int> _p2pSessionConns = new();
-        private readonly List<int> _hostConnScratch = new();
+        private readonly HostNatState _hostNat = new();
+        private ClientNatState _clientNat;
 
         /// <summary>
         /// How long to wait for a NAT punch to produce a usable P2P link before falling back
@@ -957,67 +943,19 @@ namespace PurrNet.Transports
         private bool clientNatEnabled => _isUsingUDP && !_isPipeMode && _udpClient?.NatPunchEnabled == true;
         private bool serverNatEnabled => _isUsingUDP && !_isPipeMode && _udpServer?.NatPunchEnabled == true;
 
-        /// <summary>Tracks an in-flight NAT introduce handshake keyed by the relay-issued token.</summary>
-        private sealed class PunchSession
+        private void ResolveHostConn(int connId, bool direct)
         {
-            public string token;
-            public int clientConnId;
-            public float nextSendTime;
-            public float deadline;
-            public bool done;
-        }
-
-        /// <summary>True if a server-side punch handshake is currently expecting the given connId.</summary>
-        private bool HasServerPunchFor(int connId)
-        {
-            foreach (var s in _serverPunches.Values)
-                if (s.clientConnId == connId)
-                    return true;
-            return false;
-        }
-
-        /// <summary>Host-side: commit a pending connection to the relay and raise onConnected.</summary>
-        private void ResolveHostConnAsRelay(int connId)
-        {
-            _pendingHostConns.Remove(connId);
-            DropP2pPeer(connId);
-
+            _hostNat.Resolve(connId, direct);
             var conn = new Connection(connId);
             if (!_connections.Contains(conn))
                 _connections.Add(conn);
             onConnected?.Invoke(conn, true);
         }
 
-        /// <summary>Host-side: commit a pending connection to its direct P2P link and raise onConnected.</summary>
-        private void ResolveHostConnAsP2p(int connId)
-        {
-            _pendingHostConns.Remove(connId);
-            _p2pSessionConns.Add(connId);
-
-            var conn = new Connection(connId);
-            if (!_connections.Contains(conn))
-                _connections.Add(conn);
-            onConnected?.Invoke(conn, true);
-        }
-
-        /// <summary>Drops and disconnects the direct P2P peer for the given connId, if any.</summary>
-        private void DropP2pPeer(int connId)
-        {
-            if (_p2pPeersByConnId.Remove(connId, out var peer))
-            {
-                _connIdByP2pPeer.Remove(peer);
-                peer.Disconnect();
-            }
-        }
-
-        /// <summary>Client-side: commit the pending session to P2P or relay and raise onConnected.</summary>
         private void ResolveClientConn(bool p2p)
         {
-            if (!_clientConnPending)
+            if (!_clientNat.TryResolve(p2p))
                 return;
-
-            _clientConnPending = false;
-            _clientP2pSession = p2p;
 
             clientState = ConnectionState.Connected;
             onConnected?.Invoke(new Connection(0), false);
@@ -1135,10 +1073,10 @@ namespace PurrNet.Transports
             // would misparse them as a relay control frame.
             if (serverNatEnabled && !ReferenceEquals(peer, _relayServerPeer))
             {
-                if (_connIdByP2pPeer.TryGetValue(peer, out var p2pConnId))
+                if (_hostNat.TryGetConnectionId(peer, out var p2pConnId))
                 {
-                    if (_pendingHostConns.ContainsKey(p2pConnId))
-                        ResolveHostConnAsP2p(p2pConnId);
+                    if (_hostNat.IsPending(p2pConnId))
+                        ResolveHostConn(p2pConnId, direct: true);
 
                     RaiseDataReceived(new Connection(p2pConnId), data, true);
                 }
@@ -1182,17 +1120,16 @@ namespace PurrNet.Transports
                             continue;
 
                         if (serverNatEnabled && !HostUsesDirectWebRtc(clientId) &&
-                            (HasServerPunchFor(clientId) || _p2pPeersByConnId.ContainsKey(clientId)))
+                            _hostNat.HasCandidate(clientId))
                         {
-                            if (_p2pPeersByConnId.TryGetValue(clientId, out var p2p) &&
+                            if (_hostNat.TryGetPeer(clientId, out var p2p) &&
                                 p2p.ConnectionState == LiteNetLib.ConnectionState.Connected)
                             {
-                                ResolveHostConnAsP2p(clientId);
+                                ResolveHostConn(clientId, direct: true);
                             }
                             else
                             {
-                                _pendingHostConns[clientId] =
-                                    Time.realtimeSinceStartup + P2PResolveTimeout;
+                                _hostNat.WaitForPeer(clientId, Time.realtimeSinceStartup + P2PResolveTimeout);
                             }
                         }
                         else
@@ -1236,9 +1173,7 @@ namespace PurrNet.Transports
                     if (_connections.Remove(conn))
                         onDisconnected?.Invoke(conn, DisconnectReason.ClientRequest, true);
 
-                    _pendingHostConns.Remove(clientId);
-                    _p2pSessionConns.Remove(clientId);
-                    DropP2pPeer(clientId);
+                    _hostNat.RemoveConnection(clientId);
                     break;
                 }
                 case SERVER_PACKET_TYPE.SERVER_CLIENT_DATA:
@@ -1267,8 +1202,8 @@ namespace PurrNet.Transports
                         return;
                     }
 
-                    if (serverNatEnabled && _pendingHostConns.ContainsKey(connId))
-                        ResolveHostConnAsRelay(connId);
+                    if (serverNatEnabled && _hostNat.IsPending(connId))
+                        ResolveHostConn(connId, direct: false);
 
                     RaiseDataReceived(conn, new ByteData(payload), true);
                     break;
@@ -1307,19 +1242,16 @@ namespace PurrNet.Transports
                 return;
             }
 
-            if (clientNatEnabled && ReferenceEquals(peer, _p2pHostPeer))
+            if (clientNatEnabled && ReferenceEquals(peer, _clientNat.hostPeer))
             {
-                _clientPunch = null;
+                _clientNat.punch = null;
 
-                if (_clientConnPending)
-                {
-                    _p2pHostEstablished = true;
+                if (_clientNat.pending)
                     ResolveClientConn(true);
-                }
                 else
                 {
-                    var stale = _p2pHostPeer;
-                    _p2pHostPeer = null;
+                    var stale = _clientNat.hostPeer;
+                    _clientNat.hostPeer = null;
                     stale.Disconnect();
                 }
                 return;
@@ -1338,20 +1270,13 @@ namespace PurrNet.Transports
 
             if (clientNatEnabled && !ReferenceEquals(peer, _relayClientPeer))
             {
-                if (!ReferenceEquals(peer, _p2pHostPeer))
+                if (!ReferenceEquals(peer, _clientNat.hostPeer))
                     return;
 
-                _p2pHostPeer = null;
-
-                if (_p2pHostEstablished)
-                {
-                    _p2pHostEstablished = false;
+                if (_clientNat.DetachPeer())
                     Disconnect();
-                }
-                else if (_clientConnPending)
-                {
+                else
                     ResolveClientConn(false);
-                }
                 return;
             }
 
@@ -1372,13 +1297,10 @@ namespace PurrNet.Transports
             // OnClientData and get misparsed as a relay control frame.
             if (clientNatEnabled && !ReferenceEquals(peer, _relayClientPeer))
             {
-                if (ReferenceEquals(peer, _p2pHostPeer))
+                if (ReferenceEquals(peer, _clientNat.hostPeer))
                 {
-                    if (_clientConnPending)
-                    {
-                        _p2pHostEstablished = true;
+                    if (_clientNat.pending)
                         ResolveClientConn(true);
-                    }
 
                     if (clientState == ConnectionState.Connected)
                         RaiseDataReceived(new Connection(0), new ByteData(data.Array, data.Offset, data.Count), false);
@@ -1395,7 +1317,7 @@ namespace PurrNet.Transports
                 clientState == ConnectionState.Disconnecting)
                 return;
 
-            if (_clientConnPending)
+            if (_clientNat.pending)
                 ResolveClientConn(false);
 
             if (clientState == ConnectionState.Connected)
@@ -1412,10 +1334,9 @@ namespace PurrNet.Transports
             switch (type)
             {
                 case SERVER_PACKET_TYPE.SERVER_AUTHENTICATED:
-                    if (clientNatEnabled && !clientUsesDirectWebRtc && _clientPunch != null && !isPinging)
+                    if (clientNatEnabled && !clientUsesDirectWebRtc && _clientNat.punch != null && !isPinging)
                     {
-                        _clientConnPending = true;
-                        _clientConnDeadline = Time.realtimeSinceStartup + P2PResolveTimeout;
+                        _clientNat.WaitForPeer(Time.realtimeSinceStartup + P2PResolveTimeout);
                     }
                     else
                     {
@@ -1466,13 +1387,13 @@ namespace PurrNet.Transports
         {
             if (serverNatEnabled && !ReferenceEquals(peer, _relayServerPeer))
             {
-                if (_connIdByP2pPeer.TryGetValue(peer, out var p2pConnId))
+                if (_hostNat.TryGetConnectionId(peer, out var p2pConnId))
                 {
-                    if (_pendingHostConns.ContainsKey(p2pConnId))
-                        ResolveHostConnAsP2p(p2pConnId);
-                    else if (!_p2pSessionConns.Contains(p2pConnId) &&
+                    if (_hostNat.IsPending(p2pConnId))
+                        ResolveHostConn(p2pConnId, direct: true);
+                    else if (!_hostNat.IsDirect(p2pConnId) &&
                              _connections.Contains(new Connection(p2pConnId)))
-                        DropP2pPeer(p2pConnId);
+                        _hostNat.DropPeer(p2pConnId);
                 }
                 return;
             }
@@ -1533,21 +1454,19 @@ namespace PurrNet.Transports
         {
             if (serverNatEnabled && !ReferenceEquals(peer, _relayServerPeer))
             {
-                if (!_connIdByP2pPeer.Remove(peer, out var p2pConnId))
+                if (!_hostNat.TryDetachPeer(peer, out var p2pConnId, out var wasDirect))
                     return;
 
-                _p2pPeersByConnId.Remove(p2pConnId);
-
-                if (_p2pSessionConns.Remove(p2pConnId))
+                if (wasDirect)
                 {
                     var conn = new Connection(p2pConnId);
                     if (_connections.Remove(conn))
                         onDisconnected?.Invoke(conn, DisconnectReason.Timeout, true);
                     CloseConnection(conn);
                 }
-                else if (_pendingHostConns.ContainsKey(p2pConnId))
+                else if (_hostNat.IsPending(p2pConnId))
                 {
-                    ResolveHostConnAsRelay(p2pConnId);
+                    ResolveHostConn(p2pConnId, direct: false);
                 }
                 return;
             }
@@ -1759,11 +1678,7 @@ namespace PurrNet.Transports
             _server = null;
             _relayServerPeer = null;
             _relayKeepsHostView = false;
-            _p2pPeersByConnId.Clear();
-            _connIdByP2pPeer.Clear();
-            _serverPunches.Clear();
-            _pendingHostConns.Clear();
-            _p2pSessionConns.Clear();
+            _hostNat.Clear();
 
             if (listenerState is ConnectionState.Connecting or ConnectionState.Connected)
                 listenerState = ConnectionState.Disconnecting;
@@ -1796,11 +1711,7 @@ namespace PurrNet.Transports
 
             _client = null;
             _relayClientPeer = null;
-            _p2pHostPeer = null;
-            _clientPunch = null;
-            _clientConnPending = false;
-            _clientP2pSession = false;
-            _p2pHostEstablished = false;
+            _clientNat = default;
 
             if (clientState is ConnectionState.Connecting or ConnectionState.Connected)
                 clientState = ConnectionState.Disconnecting;
@@ -1944,9 +1855,9 @@ namespace PurrNet.Transports
                 return;
             }
 
-            if (serverNatEnabled && _p2pSessionConns.Contains(target.connectionId))
+            if (serverNatEnabled && _hostNat.IsDirect(target.connectionId))
             {
-                if (_p2pPeersByConnId.TryGetValue(target.connectionId, out var p2pPeer))
+                if (_hostNat.TryGetPeer(target.connectionId, out var p2pPeer))
                     p2pPeer.Send(odata.data, odata.offset, odata.length, UDPTransport.ToDeliveryMethod(method));
                 RaiseDataSent(target, odata, true);
                 return;
@@ -2023,10 +1934,10 @@ namespace PurrNet.Transports
             {
                 var deliveryMethod = UDPTransport.ToDeliveryMethod(method);
 
-                if (clientNatEnabled && _clientP2pSession)
+                if (clientNatEnabled && _clientNat.direct)
                 {
-                    if (_p2pHostPeer != null)
-                        _p2pHostPeer.Send(data.data, data.offset, data.length, deliveryMethod);
+                    if (_clientNat.hostPeer != null)
+                        _clientNat.hostPeer.Send(data.data, data.offset, data.length, deliveryMethod);
                     RaiseDataSent(default, data, false);
                     return;
                 }
@@ -2245,11 +2156,8 @@ namespace PurrNet.Transports
             if (_webRtcPeers.ContainsKey(conn.connectionId))
                 _rejectedWebRtcPeers.Add(conn.connectionId);
             RemoveHostWebRtcPeer(conn.connectionId);
-            if (serverNatEnabled && _p2pPeersByConnId.Remove(conn.connectionId, out var kickP2pPeer))
-            {
-                _connIdByP2pPeer.Remove(kickP2pPeer);
-                kickP2pPeer.Disconnect();
-            }
+            if (serverNatEnabled)
+                _hostNat.DropPeer(conn.connectionId);
 
             _packer.ResetPositionAndMode(false);
 
@@ -2275,18 +2183,7 @@ namespace PurrNet.Transports
             try { token = request.Data.GetString(); }
             catch { /* ignored */ }
 
-            if (!string.IsNullOrEmpty(token) &&
-                _serverPunches.TryGetValue(token, out var session))
-            {
-                var peer = request.Accept();
-                _p2pPeersByConnId[session.clientConnId] = peer;
-                _connIdByP2pPeer[peer] = session.clientConnId;
-                _serverPunches.Remove(token);
-            }
-            else
-            {
-                request.Reject();
-            }
+            _hostNat.AcceptOrReject(request, token);
         }
 
         /// <summary>
@@ -2299,33 +2196,21 @@ namespace PurrNet.Transports
             if (!(isServer ? serverNatEnabled : clientNatEnabled) || string.IsNullOrEmpty(token))
                 return;
 
-            var session = new PunchSession
-            {
-                token = token,
-                clientConnId = clientConnId,
-                nextSendTime = 0f,
-                deadline = Time.realtimeSinceStartup + 6f
-            };
-
             if (isServer)
-            {
-                _serverPunches.TryAdd(token, session);
-            }
+                _hostNat.BeginPunch(token, clientConnId, Time.realtimeSinceStartup);
             else
-            {
-                _clientPunch ??= session;
-            }
+                _clientNat.punch ??= new PunchSession(token, clientConnId, Time.realtimeSinceStartup);
         }
 
         /// <summary>Client side of a successful NAT introduction — connect directly to the host.</summary>
         private void OnClientNatPunchSuccess(IPEndPoint targetEndPoint, NatAddressType type, string token)
         {
-            if (!clientNatEnabled || _clientPunch == null || _clientPunch.token != token ||
-                Time.realtimeSinceStartup >= _clientPunch.deadline || _p2pHostPeer != null)
+            if (!clientNatEnabled || _clientNat.punch == null || _clientNat.punch.token != token ||
+                _clientNat.punch.Expired(Time.realtimeSinceStartup) || _clientNat.hostPeer != null)
                 return;
 
-            _clientPunch.done = true;
-            _p2pHostPeer = _udpClient.Connect(targetEndPoint, token);
+            _clientNat.punch.MarkIntroduced();
+            _clientNat.hostPeer = _udpClient.Connect(targetEndPoint, token);
         }
 
         /// <summary>
@@ -2334,8 +2219,7 @@ namespace PurrNet.Transports
         /// </summary>
         private void OnServerNatPunchSuccess(IPEndPoint targetEndPoint, NatAddressType type, string token)
         {
-            if (_serverPunches.TryGetValue(token, out var session))
-                session.done = true;
+            _hostNat.MarkIntroduced(token);
         }
 
         /// <summary>
@@ -2353,59 +2237,24 @@ namespace PurrNet.Transports
 
             float now = Time.realtimeSinceStartup;
 
-            if (_clientConnPending && now >= _clientConnDeadline)
+            if (_clientNat.TimedOut(now))
                 ResolveClientConn(false);
 
-            if (_pendingHostConns.Count > 0)
-            {
-                _hostConnScratch.Clear();
-                foreach (var kv in _pendingHostConns)
-                    if (now >= kv.Value)
-                        _hostConnScratch.Add(kv.Key);
-
-                for (var i = 0; i < _hostConnScratch.Count; i++)
-                    ResolveHostConnAsRelay(_hostConnScratch[i]);
-            }
-
+            _hostNat.ResolveTimeouts(this, now);
             if (_relayUdpEndPoint == null)
                 return;
 
-            if (_serverPunches.Count > 0)
+            _hostNat.PollPunches(now, serverNat, _relayUdpEndPoint);
+            var punch = _clientNat.punch;
+            if (punch == null)
+                return;
+
+            if (punch.Expired(now))
+                _clientNat.punch = null;
+            else if (punch.ShouldSend(now))
             {
-                _punchScratch.Clear();
-
-                foreach (var kv in _serverPunches)
-                {
-                    var session = kv.Value;
-
-                    if (now >= session.deadline)
-                    {
-                        _punchScratch.Add(kv.Key);
-                        continue;
-                    }
-
-                    if (session.done || now < session.nextSendTime)
-                        continue;
-
-                    serverNat?.SendNatIntroduceRequest(_relayUdpEndPoint, kv.Key);
-                    session.nextSendTime = now + 0.5f;
-                }
-
-                for (var i = 0; i < _punchScratch.Count; i++)
-                    _serverPunches.Remove(_punchScratch[i]);
-            }
-
-            if (_clientPunch != null)
-            {
-                if (now >= _clientPunch.deadline)
-                {
-                    _clientPunch = null;
-                }
-                else if (!_clientPunch.done && now >= _clientPunch.nextSendTime)
-                {
-                    clientNat?.SendNatIntroduceRequest(_relayUdpEndPoint, _clientPunch.token);
-                    _clientPunch.nextSendTime = now + 0.5f;
-                }
+                clientNat?.SendNatIntroduceRequest(_relayUdpEndPoint, punch.token);
+                punch.Sent(now);
             }
         }
 
@@ -2455,9 +2304,9 @@ namespace PurrNet.Transports
                 if (!_isUsingUDP)
                     return true;
 
-                if (serverNatEnabled && _p2pSessionConns.Contains(conn.connectionId))
+                if (serverNatEnabled && _hostNat.IsDirect(conn.connectionId))
                 {
-                    if (_p2pPeersByConnId.TryGetValue(conn.connectionId, out var p2pPeer))
+                    if (_hostNat.TryGetPeer(conn.connectionId, out var p2pPeer))
                         p2pPeer.FlushSends();
                     return true;
                 }
@@ -2472,9 +2321,9 @@ namespace PurrNet.Transports
             if (!_isUsingUDP)
                 return true;
 
-            if (clientNatEnabled && _clientP2pSession && _p2pHostPeer != null)
+            if (clientNatEnabled && _clientNat.direct && _clientNat.hostPeer != null)
             {
-                _p2pHostPeer.FlushSends();
+                _clientNat.hostPeer.FlushSends();
                 return true;
             }
 
