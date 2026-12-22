@@ -6,35 +6,6 @@ namespace PurrNet.Modules
 {
     public partial class NetworkTransformModule
     {
-        // Receiving a sequence number is provisional until its packet decodes.
-        // This snapshot excludes the reverse-direction ACK processed before decoding.
-        private readonly struct ReceiveWindow
-        {
-            private readonly bool _initialized;
-            private readonly ushort _sequence;
-            private readonly long _order;
-            private readonly uint _bits;
-            private readonly bool _dirty;
-
-            public ReceiveWindow(NTUnreliableRecvStream stream)
-            {
-                _initialized = stream.ackInit;
-                _sequence = stream.latestSeq;
-                _order = stream.latestOrder;
-                _bits = stream.ackBits;
-                _dirty = stream.ackDirty;
-            }
-
-            public void Restore(NTUnreliableRecvStream stream)
-            {
-                stream.ackInit = _initialized;
-                stream.latestSeq = _sequence;
-                stream.latestOrder = _order;
-                stream.ackBits = _bits;
-                stream.ackDirty = _dirty;
-            }
-        }
-
         // Header compression is chained within one packet. Entries skipped because
         // of a patch or a missing object still have to advance all three predictors.
         internal ref struct DeltaReader
@@ -121,10 +92,7 @@ namespace PurrNet.Modules
 
             ref var slot = ref stream.ring[data.seq % NTUnreliable.RING_SIZE];
             slot = new NTUnreliableSlot { used = true, seq = data.seq };
-            stream.ackDirty = true;
-            stream.packetsSinceAck++;
-            if (NTUnreliable.IsAnchorTick(data.tick))
-                stream.anchorUnacked = true;
+            stream.acks.Commit(data.tick);
         }
     }
 }

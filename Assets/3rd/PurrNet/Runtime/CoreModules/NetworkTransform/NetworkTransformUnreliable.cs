@@ -530,25 +530,10 @@ namespace PurrNet.Modules
 
     internal class NTUnreliableRecvStream
     {
-        public bool ackInit;
+        public NTReceiveAcks acks;
+        public NTReceiveClock clock = NTReceiveClock.Empty;
         public bool hasPatches;
         public ushort lastPatchTick;
-        public ushort latestSeq;
-        public long latestOrder;
-        public uint ackBits;
-        public bool ackDirty;
-        public bool anchorUnacked;
-        public byte ackDelayTicks;
-        public byte packetsSinceAck;
-        public bool offsetInit;
-        public ushort offsetRef;
-        public short devMaxA = short.MinValue;
-        public short devMaxB = short.MinValue;
-        public uint bucketStart;
-        public short frozenDevMax;
-        public bool hasFrozenDev;
-        public ushort vouchedTick;
-        public bool vouchedValid;
         // Transforms that entries arrived for before they were spawned here.
         public readonly Dictionary<NetworkID, NTUnknownWait> unknownWaiting = new();
         // Transforms whose deltas name a baseline that a repair may still bring.

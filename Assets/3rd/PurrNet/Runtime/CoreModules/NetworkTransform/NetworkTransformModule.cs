@@ -346,60 +346,6 @@ namespace PurrNet.Modules
             return stream;
         }
 
-        internal static bool MarkReceived(NTUnreliableRecvStream stream, ushort seq, out long packetOrder)
-        {
-            if (!stream.ackInit)
-            {
-                stream.ackInit = true;
-                stream.latestSeq = seq;
-                stream.latestOrder = 0;
-                stream.ackBits = 0;
-                packetOrder = 0;
-                return true;
-            }
-
-            var diff = (short)(seq - stream.latestSeq);
-
-            switch (diff)
-            {
-                case > 0:
-                {
-                    stream.ackBits = diff switch
-                    {
-                        >= 33 => 0,
-                        32 => 1u << 31,
-                        _ => (stream.ackBits << diff) | (1u << (diff - 1))
-                    };
-
-                    stream.latestOrder += diff;
-                    stream.latestSeq = seq;
-                    packetOrder = stream.latestOrder;
-                    return true;
-                }
-                case 0:
-                    packetOrder = stream.latestOrder;
-                    return false;
-            }
-
-            int d = -diff;
-            if (d > 32)
-            {
-                packetOrder = stream.latestOrder - d;
-                return false;
-            }
-
-            uint mask = 1u << (d - 1);
-            if ((stream.ackBits & mask) != 0)
-            {
-                packetOrder = stream.latestOrder - d;
-                return false;
-            }
-
-            stream.ackBits |= mask;
-            packetOrder = stream.latestOrder - d;
-            return true;
-        }
-
         internal static bool IsValidEntryBounds(int bodyStart, int bodyLength, int packetEnd)
         {
             return bodyStart >= 0 && bodyStart <= packetEnd &&
@@ -422,9 +368,9 @@ namespace PurrNet.Modules
 
             using var decodeScope = _decodeUnreliableMarker.Auto();
 
-            var window = new ReceiveWindow(stream);
+            var window = stream.acks.window;
 
-            if (!MarkReceived(stream, data.seq, out var packetOrder))
+            if (!stream.acks.window.MarkReceived(data.seq, out var packetOrder))
                 return;
 
             bool committed = false;
@@ -561,7 +507,7 @@ namespace PurrNet.Modules
                     ListPool<NTUnreliableEntry>.Destroy(decoded);
 
                 if (!committed)
-                    window.Restore(stream);
+                    stream.acks.window = window;
             }
 
             // Only sample the clock offset from packets that decoded cleanly — the
@@ -570,26 +516,8 @@ namespace PurrNet.Modules
             if (committed)
                 UpdateOffsetEstimate(stream, data.tick);
 
-            if (committed && ShouldFlushAckAfterPacket(stream))
+            if (committed && stream.acks.ShouldFlushAfterPacket())
                 SendStandaloneAck(sender, stream);
-        }
-
-        // Mid-receive acks only guard the selective-ACK window. Everything else waits for the end
-        // of the tick so a sender tick is acknowledged as a whole and peers adopt anchors together.
-
-        internal static bool ShouldFlushAckAfterPacket(NTUnreliableRecvStream stream)
-        {
-            return stream.ackDirty && stream.packetsSinceAck >= NTUnreliable.ACK_WINDOW / 2;
-        }
-
-        internal static bool ShouldFlushAckAfterTick(NTUnreliableRecvStream stream)
-        {
-            if (!stream.ackDirty)
-                return false;
-
-            stream.ackDelayTicks++;
-            return stream.anchorUnacked || stream.packetsSinceAck >= NTUnreliable.ACK_PACKET_THRESHOLD ||
-                   stream.ackDelayTicks >= NTUnreliable.ACK_INTERVAL_TICKS;
         }
 
         private void OnUnreliableAck(PlayerID player, NetworkTransformUnreliableAck data, bool asServer)
@@ -1059,16 +987,12 @@ namespace PurrNet.Modules
         {
             using var _ = _flushAckMarker.Auto();
 
-            stream.ackDirty = false;
-            stream.anchorUnacked = false;
-            stream.ackDelayTicks = 0;
-            stream.packetsSinceAck = 0;
-
+            var header = stream.acks.TakeHeader();
             var ack = new NetworkTransformUnreliableAck
             {
                 scene = _scene,
-                seq = stream.latestSeq,
-                ackBits = stream.ackBits
+                seq = header.seq,
+                ackBits = header.ackBits
             };
             _broadcaster.Send(sender, ack, Channel.Unreliable);
         }
@@ -1081,10 +1005,7 @@ namespace PurrNet.Modules
                 FlushBaselineWaits(sender, stream);
                 FlushNacks(sender, stream);
 
-                if (!stream.ackDirty)
-                    continue;
-
-                if (!ShouldFlushAckAfterTick(stream))
+                if (!stream.acks.ShouldFlushAfterTick())
                     continue;
 
                 SendStandaloneAck(sender, stream);
@@ -1671,18 +1592,8 @@ namespace PurrNet.Modules
 
             var delta = new NetworkTransformUnreliableDelta(_scene, seq, _currentTick, packer) { patch = patch };
 
-            if (_recvStreams.TryGetValue(player, out var recv) && recv.ackInit && recv.ackDirty)
-            {
-                recv.ackDirty = false;
-                recv.anchorUnacked = false;
-                recv.ackDelayTicks = 0;
-                recv.packetsSinceAck = 0;
-                delta.ack = new NetworkTransformUnreliableAckHeader
-                {
-                    seq = recv.latestSeq,
-                    ackBits = recv.ackBits
-                };
-            }
+            if (_recvStreams.TryGetValue(player, out var recv) && recv.acks.hasPending)
+                delta.ack = recv.acks.TakeHeader();
 
             SendDelta(player, delta, seq);
         }
@@ -2653,85 +2564,24 @@ namespace PurrNet.Modules
             if (tickManager == null)
                 return;
 
-            uint localTick = tickManager.localTick;
-            ushort off = (ushort)((ushort)localTick - senderTick);
-
-            if (!stream.offsetInit)
-            {
-                stream.offsetInit = true;
-                stream.offsetRef = off;
-                stream.devMaxA = 0;
-                stream.devMaxB = short.MinValue;
-                stream.bucketStart = localTick;
-                return;
-            }
-
-            short dev = (short)(off - stream.offsetRef);
-            if (stream.devMaxA == short.MinValue || dev > stream.devMaxA)
-                stream.devMaxA = dev;
-        }
-
-        private void UpdateVouchedTick(NTUnreliableRecvStream stream, uint localTick)
-        {
-            if (!stream.offsetInit)
-            {
-                stream.vouchedValid = false;
-                return;
-            }
-
-            if (_vouchBucketTicks == 0)
-                _vouchBucketTicks = System.Math.Max(_manager.tickModule.tickRate, 16);
-
-            uint elapsed = localTick - stream.bucketStart;
-            if (elapsed >= (uint)(_vouchBucketTicks * 2))
-            {
-                stream.devMaxA = short.MinValue;
-                stream.devMaxB = short.MinValue;
-                stream.bucketStart = localTick;
-            }
-            else if (elapsed >= (uint)_vouchBucketTicks)
-            {
-                stream.devMaxB = stream.devMaxA;
-                stream.devMaxA = short.MinValue;
-                stream.bucketStart += (uint)_vouchBucketTicks;
-            }
-
-            int devMax = stream.devMaxA == short.MinValue ? int.MinValue : stream.devMaxA;
-            if (stream.devMaxB != short.MinValue && stream.devMaxB > devMax)
-                devMax = stream.devMaxB;
-
-            if (devMax == int.MinValue)
-            {
-                if (!stream.hasFrozenDev)
-                {
-                    stream.vouchedValid = false;
-                    return;
-                }
-
-                devMax = stream.frozenDevMax;
-            }
-            else
-            {
-                stream.frozenDevMax = (short)devMax;
-                stream.hasFrozenDev = true;
-            }
-
-            stream.vouchedTick = (ushort)((ushort)localTick -
-                                          (ushort)(stream.offsetRef + devMax + NTUnreliable.VOUCH_SLACK_TICKS));
-            stream.vouchedValid = true;
+            stream.clock.Sample(tickManager.localTick, senderTick);
         }
 
         private void RenderAdaptiveStates(uint localTick)
         {
             foreach (var stream in _recvStreams.Values)
-                UpdateVouchedTick(stream, localTick);
+            {
+                if (stream.clock.initialized && _vouchBucketTicks == 0)
+                    _vouchBucketTicks = System.Math.Max(_manager.tickModule.tickRate, 16);
+                stream.clock.UpdateVouchedTick(localTick, _vouchBucketTicks);
+            }
 
             ushort clientVouchedTick = 0;
             bool clientHasVouched = false;
             if (!_asServer && _recvStreams.TryGetValue(PlayerID.Server, out var serverStream) &&
-                serverStream.vouchedValid)
+                serverStream.clock.vouchedValid)
             {
-                clientVouchedTick = serverStream.vouchedTick;
+                clientVouchedTick = serverStream.clock.vouchedTick;
                 clientHasVouched = true;
             }
 
@@ -2746,9 +2596,9 @@ namespace PurrNet.Modules
                 if (_asServer)
                 {
                     var sender = nt.owner.GetValueOrDefault();
-                    if (_recvStreams.TryGetValue(sender, out var stream) && stream.vouchedValid)
+                    if (_recvStreams.TryGetValue(sender, out var stream) && stream.clock.vouchedValid)
                     {
-                        vouchedTick = stream.vouchedTick;
+                        vouchedTick = stream.clock.vouchedTick;
                         hasVouched = true;
                     }
                     else
