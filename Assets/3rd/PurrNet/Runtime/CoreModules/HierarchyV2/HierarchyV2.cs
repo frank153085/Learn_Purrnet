@@ -433,7 +433,7 @@ namespace PurrNet.Modules
             }
             _pendingUnauthorizedParentReverts.Clear();
             ClearAsyncSpawnState();
-            _cachedPrefabAsyncShapes.Clear();
+            AsyncNetworkShapeValidator.shared.ClearPrefabCache();
             _pendingSpawns.ClearLocalEchoes();
             PurrNetGameObjectUtils.onGameObjectCreated -= OnGameObjectCreated;
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
@@ -2136,11 +2136,8 @@ namespace PurrNet.Modules
 
                 using (_asyncInstantiateValidateShapeMarker.Auto())
                 {
-                    if (!HasMatchingAsyncNetworkShape(data.prefab, obj, identities, out var mismatch))
-                    {
-                        ReportAsyncShapeMismatch(data.prefab, obj, mismatch);
+                    if (!AsyncNetworkShapeValidator.shared.Validate(data.prefab, obj, identities))
                         return;
-                    }
                 }
             }
             finally
@@ -2912,187 +2909,6 @@ namespace PurrNet.Modules
             return true;
         }
 
-        private readonly struct AsyncNetworkShapeEntry
-        {
-            public readonly Type type;
-            public readonly int componentIndex;
-            public readonly int[] transformPath;
-            public readonly string[] namePath;
-
-            public AsyncNetworkShapeEntry(Type type, int componentIndex, int[] transformPath, string[] namePath)
-            {
-                this.type = type;
-                this.componentIndex = componentIndex;
-                this.transformPath = transformPath;
-                this.namePath = namePath;
-            }
-        }
-
-        private static readonly HashSet<int> _reportedAsyncShapeMismatches = new();
-        private static readonly Dictionary<GameObject, List<AsyncNetworkShapeEntry>> _cachedPrefabAsyncShapes = new();
-
-        private static readonly List<AsyncNetworkShapeEntry> _emptyAsyncShape = new();
-
-        private static List<AsyncNetworkShapeEntry> GetPrefabAsyncNetworkShape(GameObject prefab)
-        {
-            if (!prefab)
-                return _emptyAsyncShape;
-
-            if (_cachedPrefabAsyncShapes.TryGetValue(prefab, out var shape))
-                return shape;
-
-            shape = new List<AsyncNetworkShapeEntry>();
-            CaptureAsyncNetworkShape(prefab, shape);
-            _cachedPrefabAsyncShapes[prefab] = shape;
-            return shape;
-        }
-
-        internal static bool HasMatchingAsyncNetworkShape(GameObject prefab, GameObject instance,
-            List<NetworkIdentity> instanceIdentities, out string mismatch)
-        {
-            var expected = GetPrefabAsyncNetworkShape(prefab);
-            int actualCount = 0;
-            if (instance)
-            {
-                for (var i = 0; i < instanceIdentities.Count; i++)
-                {
-                    if (instanceIdentities[i])
-                        ++actualCount;
-                }
-            }
-
-            if (expected.Count != actualCount)
-            {
-                mismatch = $"expected {expected.Count} NetworkIdentity components, but the result has {actualCount}";
-                return false;
-            }
-
-            if (actualCount == 0)
-            {
-                mismatch = null;
-                return true;
-            }
-
-            var root = instance.transform;
-            Transform runTransform = null;
-            int runStart = 0;
-            int shapeIndex = 0;
-
-            for (var i = 0; i < instanceIdentities.Count; i++)
-            {
-                var identity = instanceIdentities[i];
-                if (!identity)
-                    continue;
-
-                var trs = identity.transform;
-                bool startsRun = !ReferenceEquals(trs, runTransform);
-                if (startsRun)
-                {
-                    runTransform = trs;
-                    runStart = i;
-                }
-
-                var entry = expected[shapeIndex];
-                if (entry.type != identity.GetType() || entry.componentIndex != i - runStart ||
-                    (startsRun && !HasMatchingAsyncTransformPath(root, trs, entry)))
-                {
-                    mismatch = $"NetworkIdentity component {shapeIndex} changed type, component order, transform path, or name";
-                    return false;
-                }
-
-                ++shapeIndex;
-            }
-
-            mismatch = null;
-            return true;
-        }
-
-        private static bool HasMatchingAsyncTransformPath(Transform root, Transform current,
-            AsyncNetworkShapeEntry expected)
-        {
-            for (var i = expected.transformPath.Length - 1; i >= 0; i--)
-            {
-                if (!current || current == root ||
-                    current.GetSiblingIndex() != expected.transformPath[i] ||
-                    !string.Equals(current.name, expected.namePath[i], StringComparison.Ordinal))
-                    return false;
-
-                current = current.parent;
-            }
-
-            return current == root;
-        }
-
-        private static void CaptureAsyncNetworkShape(GameObject root, List<AsyncNetworkShapeEntry> result)
-        {
-            if (!root)
-                return;
-
-            var identities = ListPool<NetworkIdentity>.Instantiate();
-            root.GetComponentsInChildren(true, identities);
-            CaptureAsyncNetworkShape(root, identities, result);
-            ListPool<NetworkIdentity>.Destroy(identities);
-        }
-
-        private static void CaptureAsyncNetworkShape(GameObject root, List<NetworkIdentity> identities,
-            List<AsyncNetworkShapeEntry> result)
-        {
-            if (!root)
-                return;
-
-            Transform runTransform = null;
-            int runStart = 0;
-
-            for (var i = 0; i < identities.Count; i++)
-            {
-                var identity = identities[i];
-                if (!identity)
-                    continue;
-
-                var trs = identity.transform;
-                if (!ReferenceEquals(trs, runTransform))
-                {
-                    runTransform = trs;
-                    runStart = i;
-                }
-
-                int componentIndex = i - runStart;
-
-                var inversePath = ListPool<int>.Instantiate();
-                var inverseNames = ListPool<string>.Instantiate();
-                var current = trs;
-                while (current && current != root.transform)
-                {
-                    inversePath.Add(current.GetSiblingIndex());
-                    inverseNames.Add(current.name);
-                    current = current.parent;
-                }
-
-                var path = new int[inversePath.Count];
-                var names = new string[inversePath.Count];
-                for (var pathIndex = 0; pathIndex < inversePath.Count; pathIndex++)
-                {
-                    path[pathIndex] = inversePath[inversePath.Count - pathIndex - 1];
-                    names[pathIndex] = inverseNames[inversePath.Count - pathIndex - 1];
-                }
-                ListPool<int>.Destroy(inversePath);
-                ListPool<string>.Destroy(inverseNames);
-
-                result.Add(new AsyncNetworkShapeEntry(identity.GetType(), componentIndex, path, names));
-            }
-        }
-
-        internal static void ReportAsyncShapeMismatch(GameObject prefab, GameObject instance, string mismatch)
-        {
-            if (!prefab || !_reportedAsyncShapeMismatches.Add(prefab.GetHashCode()))
-                return;
-
-            PurrLogger.LogError(
-                $"`InstantiateAsync` could not network-spawn prefab `{prefab.name}` because its NetworkIdentity hierarchy changed during asynchronous instantiation ({mismatch}). " +
-                "Do not add, remove, destroy, reparent, reorder, or rename NetworkIdentity objects in Awake. Perform network hierarchy changes after spawning, or use regular Instantiate.",
-                instance);
-        }
-
         private GameObject CreateUnpooledPrototype(GameObjectPrototype prototype, List<NetworkIdentity> createdNids)
         {
             if (prototype.framework.Count == 0)
@@ -3131,7 +2947,7 @@ namespace PurrNet.Modules
                 {
                     var prefabId = prototype.framework[0].pid.prefabId;
                     if (_manager.prefabResolver.TryGetPrefabData(prefabId, out var prefabData))
-                        ReportAsyncShapeMismatch(prefabData.prefab, result,
+                        AsyncNetworkShapeValidator.shared.ReportMismatch(prefabData.prefab, result,
                             "the NetworkIdentity framework changed when the instance was activated");
                     else
                         PurrLogger.LogError(

@@ -336,9 +336,8 @@ namespace PurrNet.Modules
             {
                 result.GetComponentsInChildren(true, identities);
                 NetworkManager.SetupPrefabInfo(result, prefabId, false, identities);
-                if (!HierarchyV2.HasMatchingAsyncNetworkShape(prefab, result, identities, out var mismatch))
+                if (!AsyncNetworkShapeValidator.shared.Validate(prefab, result, identities))
                 {
-                    HierarchyV2.ReportAsyncShapeMismatch(prefab, result, mismatch);
                     FailInstantiation(rootId, state, result);
                     return;
                 }
