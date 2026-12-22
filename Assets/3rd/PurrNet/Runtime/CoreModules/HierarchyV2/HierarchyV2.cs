@@ -35,14 +35,10 @@ namespace PurrNet.Modules
         private readonly HierarchyPool _scenePool;
         private readonly HierarchyPool _prefabsPool;
 
-        private readonly List<NetworkIdentity> _spawnedIdentities = new();
+        private readonly SpawnedIdentityRegistry _registry = new();
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
-        internal List<NetworkIdentity> spawnedIdentities => _spawnedIdentities;
-        private readonly Dictionary<NetworkIdentity, int> _spawnedIdentityIndices = new(ReferenceIdentityComparer.instance);
-        private int _spawnedIdentityHoles;
-        const int MIN_SPAWNED_HOLES_TO_COMPACT = 32;
-        private readonly Dictionary<NetworkID, NetworkIdentity> _spawnedIdentitiesMap = new();
+        internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
 
         private ulong _nextId;
 
@@ -170,9 +166,9 @@ namespace PurrNet.Modules
                 SubscribeSpawnFlush();
 
             // catch up with the server's next id
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (identity is null)
                     continue;
 
@@ -189,9 +185,9 @@ namespace PurrNet.Modules
 
         public void PostPromoteToServerModule()
         {
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (identity is null)
                     continue;
 
@@ -211,9 +207,9 @@ namespace PurrNet.Modules
                 }
             }
 
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (identity is null)
                     continue;
 
@@ -233,9 +229,9 @@ namespace PurrNet.Modules
 
             RebuildSpawnedHierarchyLinks();
 
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (identity is null)
                     continue;
 
@@ -245,9 +241,9 @@ namespace PurrNet.Modules
 
         private void RebuildSpawnedHierarchyLinks()
         {
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (!identity || !identity.isSpawned)
                     continue;
 
@@ -255,9 +251,9 @@ namespace PurrNet.Modules
                 identity.RecalculateNearestPath();
             }
 
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (!identity || !identity.isSpawned)
                     continue;
 
@@ -469,9 +465,9 @@ namespace PurrNet.Modules
 
             var hash = HashSetPool<NetworkIdentity>.Instantiate();
 
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var nid = _spawnedIdentities[i];
+                var nid = spawnedIdentities[i];
                 if (!nid)
                     continue;
 
@@ -536,9 +532,9 @@ namespace PurrNet.Modules
 
             var hash = HashSetPool<NetworkIdentity>.Instantiate();
 
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var nid = _spawnedIdentities[i];
+                var nid = spawnedIdentities[i];
                 if (nid is null)
                     continue;
 
@@ -1329,11 +1325,11 @@ namespace PurrNet.Modules
                 return;
 
             var roots = HashSetPool<NetworkIdentity>.Instantiate();
-            var count = _spawnedIdentities.Count;
+            var count = spawnedIdentities.Count;
 
             for (var i = 0; i < count; i++)
             {
-                var id = _spawnedIdentities[i];
+                var id = spawnedIdentities[i];
 
                 if (!id) continue;
 
@@ -1742,13 +1738,9 @@ namespace PurrNet.Modules
                 }
             }
 
-            RemoveSpawnedIdentity(identity);
-            if (!identity.id.HasValue ||
-                !_spawnedIdentitiesMap.TryGetValue(identity.id.Value, out var registered) ||
-                !ReferenceEquals(registered, identity))
+            if (!_registry.Rollback(identity))
                 return;
 
-            _spawnedIdentitiesMap.Remove(identity.id.Value);
             try
             {
                 onIdentityRemoved?.Invoke(identity);
@@ -1825,7 +1817,7 @@ namespace PurrNet.Modules
             for (var i = 0; i < data.prototype.framework.Count; i++)
             {
                 var id = data.prototype.framework[i].id;
-                if (_spawnedIdentitiesMap.ContainsKey(id) || !_reservedAsyncNetworkIds.Add(id))
+                if (_registry.Contains(id) || !_reservedAsyncNetworkIds.Add(id))
                 {
                     for (var j = 0; j < reserved.Count; j++)
                         _reservedAsyncNetworkIds.Remove(reserved[j]);
@@ -2290,7 +2282,7 @@ namespace PurrNet.Modules
         public void EvaluateAllVisibilities()
         {
             if (_asServer && _scenePlayers.TryGetPlayersInScene(_sceneId, out var players))
-                _visibility.EvaluateAll(players, _spawnedIdentities);
+                _visibility.EvaluateAll(players, spawnedIdentities);
             FlushSpawnPackets();
         }
 
@@ -2306,11 +2298,11 @@ namespace PurrNet.Modules
                 CatchupClient(player);
 
             var roots = HashSetPool<NetworkIdentity>.Instantiate();
-            var count = _spawnedIdentities.Count;
+            var count = spawnedIdentities.Count;
 
             for (var i = 0; i < count; i++)
             {
-                var id = _spawnedIdentities[i];
+                var id = spawnedIdentities[i];
 
                 if (!id) continue;
 
@@ -2386,11 +2378,11 @@ namespace PurrNet.Modules
                 return;
 
             var roots = HashSetPool<NetworkIdentity>.Instantiate();
-            var count = _spawnedIdentities.Count;
+            var count = spawnedIdentities.Count;
 
             for (var i = 0; i < count; i++)
             {
-                var id = _spawnedIdentities[i];
+                var id = spawnedIdentities[i];
                 if (!id || id.isManualSpawn) continue;
                 var root = id.GetRootIdentity();
                 if (root && roots.Add(root))
@@ -4421,9 +4413,9 @@ namespace PurrNet.Modules
             if (_playersManager.keepsHostView)
                 hostViewRoots = HashSetPool<NetworkIdentity>.Instantiate();
 
-            for (var i = 0; i < _spawnedIdentities.Count; i++)
+            for (var i = 0; i < spawnedIdentities.Count; i++)
             {
-                var identity = _spawnedIdentities[i];
+                var identity = spawnedIdentities[i];
                 if (identity is null)
                     continue;
 
@@ -5039,8 +5031,7 @@ namespace PurrNet.Modules
         [PublicAPI]
         public void ManualEarlySpawn(NetworkIdentity identity, NetworkID id, BitData customData = default)
         {
-            AddSpawnedIdentity(identity);
-            _spawnedIdentitiesMap.Add(id, identity);
+            _registry.Add(id, identity);
 
             bool isHost = IsServerHost();
 
@@ -5218,8 +5209,7 @@ namespace PurrNet.Modules
         {
             if (identity && identity.id.HasValue)
             {
-                AddSpawnedIdentity(identity);
-                _spawnedIdentitiesMap.Add(identity.id.Value, identity);
+                _registry.Add(identity.id.Value, identity);
 
                 if (triggerEarlySpawn)
                     TriggerEarlySpawnForRegisteredIdentity(identity);
@@ -5249,57 +5239,13 @@ namespace PurrNet.Modules
         }
 
         static readonly ProfilerMarker UnregisterCallbacksMarker = new("PurrNet.Despawn.Unregister.Callbacks");
-        sealed class ReferenceIdentityComparer : IEqualityComparer<NetworkIdentity>
-        {
-            public static readonly ReferenceIdentityComparer instance = new();
-            public bool Equals(NetworkIdentity x, NetworkIdentity y) => ReferenceEquals(x, y);
-            public int GetHashCode(NetworkIdentity obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
-        }
-
-        private void AddSpawnedIdentity(NetworkIdentity identity)
-        {
-            if (_spawnedIdentityIndices.TryAdd(identity, _spawnedIdentities.Count))
-                _spawnedIdentities.Add(identity);
-        }
-
-        private void RemoveSpawnedIdentity(NetworkIdentity identity)
-        {
-            if (!_spawnedIdentityIndices.Remove(identity, out var index))
-                return;
-
-            _spawnedIdentities[index] = null;
-
-            if (++_spawnedIdentityHoles >= MIN_SPAWNED_HOLES_TO_COMPACT &&
-                _spawnedIdentityHoles * 2 > _spawnedIdentities.Count)
-                CompactSpawnedIdentities();
-        }
-
-        private void CompactSpawnedIdentities()
-        {
-            int count = _spawnedIdentities.Count;
-            int write = 0;
-
-            for (var read = 0; read < count; read++)
-            {
-                var identity = _spawnedIdentities[read];
-                if (identity is null)
-                    continue;
-
-                _spawnedIdentities[write] = identity;
-                _spawnedIdentityIndices[identity] = write++;
-            }
-
-            _spawnedIdentities.RemoveRange(write, count - write);
-            _spawnedIdentityHoles = 0;
-        }
 
         private void UnregisterIdentity(NetworkIdentity identity)
         {
             if (identity.id.HasValue)
             {
                 RemoveFailedAsyncObserverRoots(identity.id.Value);
-                RemoveSpawnedIdentity(identity);
-                _spawnedIdentitiesMap.Remove(identity.id.Value);
+                _registry.Remove(identity.id.Value, identity);
                 using (UnregisterCallbacksMarker.Auto())
                     onIdentityRemoved?.Invoke(identity);
             }
@@ -5330,8 +5276,7 @@ namespace PurrNet.Modules
                 return;
 
             // a proper Despawn already unregistered it; nothing left to clean up
-            if (!_spawnedIdentitiesMap.TryGetValue(nid.Value, out var registered) ||
-                !ReferenceEquals(registered, identity))
+            if (!_registry.IsRegistered(nid.Value, identity))
                 return;
 
             if (!HasActiveAsyncObserverState)
@@ -5347,8 +5292,7 @@ namespace PurrNet.Modules
                             new DespawnPacket { sceneId = _sceneId, parentId = nid.Value });
                 }
 
-                RemoveSpawnedIdentity(identity);
-                _spawnedIdentitiesMap.Remove(nid.Value);
+                _registry.Remove(nid.Value, identity);
                 onIdentityRemoved?.Invoke(identity);
                 return;
             }
@@ -5425,15 +5369,14 @@ namespace PurrNet.Modules
             ListPool<NetworkIdentity>.Destroy(destroyed);
             RemoveFailedAsyncObserverRoots(nid.Value);
 
-            RemoveSpawnedIdentity(identity);
-            _spawnedIdentitiesMap.Remove(nid.Value);
+            _registry.Remove(nid.Value, identity);
             onIdentityRemoved?.Invoke(identity);
         }
 
 
         public bool TryGetIdentity(NetworkID id, out NetworkIdentity identity)
         {
-            if (_spawnedIdentitiesMap.TryGetValue(id, out identity))
+            if (_registry.TryGet(id, out identity))
                 return identity;
 
             if (!_asServer && _manager.isServer)

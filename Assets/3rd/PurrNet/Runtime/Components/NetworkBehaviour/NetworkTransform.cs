@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using PurrNet.Logging;
 using PurrNet.Modules;
 using PurrNet.Packing;
@@ -303,7 +304,7 @@ namespace PurrNet
         private void ApplyStrategySettings()
         {
             _resting = false;
-            WakeAdaptiveRender();
+            _playback.Wake();
             _activeStrategy = _adaptiveSynchronization == AdaptiveSyncLevel.Off
                 ? null
                 : _customStrategy ?? _defaultStrategies[Mathf.Clamp((int)_adaptiveSynchronization, 1, 4) - 1];
@@ -867,12 +868,7 @@ namespace PurrNet
         public void ClearInterpolation(Vector3? targetPos, Quaternion? targetRot, Vector3? targetScale)
         {
             _resting = false;
-            _hasCorrOffset = false;
-            _corrPending = false;
-            _hasPrevAnchor = false;
-            _hasCorrPrevTarget = false;
-            _hasLastSample = false;
-            _seamOffset = Vector3.zero;
+            _playback.ClearSmoothing();
 
             var p = _trs.parent;
             if (syncPosition && targetPos.HasValue)
@@ -1105,7 +1101,7 @@ namespace PurrNet
         {
             _resting = false;
             InvalidateLatest();
-            WakeAdaptiveRender();
+            _playback.Wake();
 
             if (isController)
             {
@@ -1618,230 +1614,22 @@ namespace PurrNet
             _hasAuthoritativeRecvGen = false;
             _hasAppliedSeq = false;
             _hasLastAppliedState = false;
-            ClearAdaptiveAnchors();
+            _playback.Reset();
         }
 
         private NetworkTransformState _lastAppliedState;
-        private ushort _lastAppliedSenderTick;
         private bool _hasLastAppliedState;
-
         private bool _hasLivePose;
+        [NonSerialized] private NetworkTransformPlayback _playback;
 
-        private const float CORRECTION_DECAY = 0.65f;
-        private const float RENDER_RATE_GAIN = 0.2f;
-        private const float RENDER_RATE_MAX_SLOWDOWN = 0.5f;
-        private const float RENDER_RATE_MAX_CATCHUP = 1f;
-        private const int ADAPTIVE_RENDER_BUFFER_TICKS = 1;
+        internal bool needsAdaptiveRender => _hasStrategy && !_cachedIsController && _playback.needsRender;
 
-        private float _renderRel;
-        private bool _hasRenderTimeline;
-
-        private Vector3 _corrPosOffset;
-        private Quaternion _corrRotOffset = Quaternion.identity;
-        private Vector3 _corrScaleOffset;
-        private float _corrWeight;
-        private NetworkTransformFrame _corrFrame;
-        private NetworkID _corrParentId;
-        private bool _hasCorrOffset;
-        private bool _corrPending;
-        private double3 _corrPrevTarget;
-        private bool _hasCorrPrevTarget;
-
-        private NetworkTransformState _anchorState;
-        private NetworkTransformVelocity _anchorVelocity;
-        private uint _anchorLocalTick;
-        private ushort _anchorSenderTick;
-        private bool _hasAdaptiveAnchor;
-
-        private NetworkTransformState _prevAnchorState;
-        private NetworkTransformVelocity _prevAnchorVelocity;
-        private ushort _prevAnchorSenderTick;
-        private bool _hasPrevAnchor;
-
-        private uint _lastAdaptiveTick;
-
-        private bool _adaptiveResting;
-        private NetworkTransformState _lastAdaptiveOutput;
-        private bool _hasLastAdaptiveOutput;
-
-        internal bool needsAdaptiveRender => _hasStrategy && !_cachedIsController && _hasAdaptiveAnchor && !_adaptiveResting;
-
-        private void WakeAdaptiveRender()
-        {
-            _adaptiveResting = false;
-            _hasLastAdaptiveOutput = false;
-        }
-
-        private const int RECV_HISTORY_SIZE = 32;
-
-        [System.NonSerialized] private NetworkTransformState[] _recvStates;
-        private ushort[] _recvTicks;
-        private int _recvCount;
-        private int _recvHead;
-
-        private void PushReceivedSample(ushort senderTick, in NetworkTransformState state)
-        {
-            if (_recvStates == null)
-            {
-                _recvStates = ArrayPool<NetworkTransformState>.Shared.Rent(RECV_HISTORY_SIZE);
-                _recvTicks = ArrayPool<ushort>.Shared.Rent(RECV_HISTORY_SIZE);
-            }
-
-            _recvHead = (_recvHead + 1) % RECV_HISTORY_SIZE;
-            _recvStates[_recvHead] = state;
-            _recvTicks[_recvHead] = senderTick;
-            if (_recvCount < RECV_HISTORY_SIZE)
-                _recvCount++;
-        }
-
-        private NetworkTransformState SampleReceivedHistory(ushort targetTick)
-        {
-            NetworkTransformState upperState = default;
-            NetworkTransformState lowerState = default;
-            ushort upperTick = 0;
-            ushort lowerTick = 0;
-            bool hasUpper = false;
-            bool hasLower = false;
-
-            NetworkTransformState prevState = default;
-            ushort prevTick = 0;
-            bool hasPrev = false;
-
-            for (int i = 0; i < _recvCount; i++)
-            {
-                int idx = (_recvHead - i + RECV_HISTORY_SIZE) % RECV_HISTORY_SIZE;
-                short diff = (short)(_recvTicks[idx] - targetTick);
-
-                if (diff <= 0)
-                {
-                    lowerState = _recvStates[idx];
-                    lowerTick = _recvTicks[idx];
-                    hasLower = true;
-
-                    if (i + 1 < _recvCount)
-                    {
-                        int prevIdx = (_recvHead - i - 1 + RECV_HISTORY_SIZE) % RECV_HISTORY_SIZE;
-                        prevState = _recvStates[prevIdx];
-                        prevTick = _recvTicks[prevIdx];
-                        hasPrev = true;
-                    }
-
-                    break;
-                }
-
-                upperState = _recvStates[idx];
-                upperTick = _recvTicks[idx];
-                hasUpper = true;
-            }
-
-            if (!hasLower)
-                return hasUpper ? upperState : _anchorState;
-
-            if (!hasUpper || lowerTick == upperTick)
-                return lowerState;
-
-            short span = (short)(upperTick - lowerTick);
-            if (span <= 0)
-                return upperState;
-
-            short into = (short)(targetTick - lowerTick);
-
-            if (span > _adaptiveSpacing)
-            {
-                if (!hasPrev || prevState.frame != lowerState.frame ||
-                    !prevState.parentId.Equals(lowerState.parentId))
-                    return lowerState;
-
-                int prevGap = (short)(lowerTick - prevTick);
-                if (prevGap < 1)
-                    return lowerState;
-
-                var restChord = NetworkTransformVelocity.Derive(prevState, lowerState, prevGap);
-                int steps = into < _adaptiveSpacing ? into : _adaptiveSpacing;
-                return NetworkTransformVelocity.Predict(lowerState, restChord, steps);
-            }
-
-            if (lowerState.frame != upperState.frame || !lowerState.parentId.Equals(upperState.parentId))
-            {
-                if (!hasPrev || prevState.frame != lowerState.frame ||
-                    !prevState.parentId.Equals(lowerState.parentId))
-                    return lowerState;
-
-                int prevGap = (short)(lowerTick - prevTick);
-                if (prevGap < 1)
-                    return lowerState;
-
-                var chord = NetworkTransformVelocity.Derive(prevState, lowerState, prevGap);
-                return NetworkTransformVelocity.Predict(lowerState, chord, into);
-            }
-
-            float t = into / (float)span;
-
-            if (hasPrev && _activeStrategy != null &&
-                _activeStrategy.TryReconstructState(prevState, lowerState, upperState, t, out var shaped))
-                return shaped;
-
-            return NetworkTransformVelocity.Lerp(lowerState, upperState, t);
-        }
-
-        private bool TryStrategyExtrapolation(int back, ushort targetTick, out NetworkTransformState result)
-        {
-            result = default;
-
-            if (_recvCount < back + 3)
-                return false;
-
-            int i0 = (_recvHead - back + RECV_HISTORY_SIZE) % RECV_HISTORY_SIZE;
-            int i1 = (i0 - 1 + RECV_HISTORY_SIZE) % RECV_HISTORY_SIZE;
-            int i2 = (i1 - 1 + RECV_HISTORY_SIZE) % RECV_HISTORY_SIZE;
-
-            int span = (short)(_recvTicks[i0] - _recvTicks[i1]);
-            if (span < 2)
-                return false;
-
-            int rel = (short)(targetTick - _recvTicks[i0]);
-            if (rel <= 0)
-                return false;
-
-            float t = (span + rel) / (float)span;
-            return _activeStrategy.TryReconstructState(_recvStates[i2], _recvStates[i1], _recvStates[i0], t,
-                out result);
-        }
-
-        private void ClearAdaptiveAnchors()
-        {
-            WakeAdaptiveRender();
-            _hasAdaptiveAnchor = false;
-            _hasPrevAnchor = false;
-            _recvCount = 0;
-            _hasLastSample = false;
-            _hasRenderTimeline = false;
-            _hasCorrOffset = false;
-            _corrPending = false;
-            _hasCorrPrevTarget = false;
-            _seamOffset = Vector3.zero;
-        }
-
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetAdaptiveAnchor(in NetworkTransformState state, in NetworkTransformVelocity velocity)
         {
-            WakeAdaptiveRender();
             var nm = networkManager;
             uint localTick = nm && nm.tickModule != null ? nm.tickModule.localTick : 0u;
-
-            if (_hasAdaptiveAnchor)
-            {
-                _prevAnchorState = _anchorState;
-                _prevAnchorVelocity = _anchorVelocity;
-                _prevAnchorSenderTick = _anchorSenderTick;
-                _hasPrevAnchor = true;
-                _corrPending = true;
-            }
-
-            _anchorState = state;
-            _anchorVelocity = velocity;
-            _anchorLocalTick = localTick;
-            _anchorSenderTick = _lastAppliedSenderTick;
-            _hasAdaptiveAnchor = true;
+            _playback.SetAnchor(state, velocity, localTick);
         }
 
         private System.IO.StreamWriter _debugWriter;
@@ -1929,221 +1717,14 @@ namespace PurrNet
         internal bool TryTickAdaptiveRender(uint localTick, ushort vouchedTick, bool hasVouched,
             out NetworkTransformState state)
         {
-            state = default;
-
-            if (!_hasStrategy || _cachedIsController || !_hasAdaptiveAnchor || _adaptiveResting)
-                return false;
-
-            if (_lastAdaptiveTick == localTick)
-                return false;
-
-            _lastAdaptiveTick = localTick;
-
-            long maxAhead = _adaptiveSpacing;
-            float targetRel;
-
-            if (hasVouched)
+            if (!_hasStrategy || _cachedIsController)
             {
-                targetRel = (short)(vouchedTick - _lastAppliedSenderTick) - ADAPTIVE_RENDER_BUFFER_TICKS;
-            }
-            else
-            {
-                long age = (long)localTick - _anchorLocalTick;
-                if (age < 0)
-                    age = 0;
-                targetRel = age - _adaptiveSpacing;
-            }
-
-            if (targetRel > maxAhead)
-                targetRel = maxAhead;
-
-            if (!_hasRenderTimeline || Mathf.Abs(targetRel - _renderRel) > maxAhead + _adaptiveSpacing)
-            {
-                _renderRel = targetRel;
-                _hasRenderTimeline = true;
-            }
-            else
-            {
-                float rate = 1f + Mathf.Clamp((targetRel - _renderRel) * RENDER_RATE_GAIN,
-                    -RENDER_RATE_MAX_SLOWDOWN, RENDER_RATE_MAX_CATCHUP);
-                _renderRel += rate;
-                if (_renderRel > maxAhead)
-                    _renderRel = maxAhead;
-            }
-
-            int relFloor = Mathf.FloorToInt(_renderRel);
-            float frac = _renderRel - relFloor;
-            ushort tickA = (ushort)(_lastAppliedSenderTick + relFloor);
-            ushort tickB = (ushort)(tickA + 1);
-
-            var target = SampleAdaptiveAt(relFloor, tickA);
-            if (frac > 0f)
-            {
-                var next = SampleAdaptiveAt(relFloor + 1, tickB);
-                if (next.frame == target.frame && next.parentId.Equals(target.parentId))
-                    target = NetworkTransformVelocity.Lerp(target, next, frac);
-            }
-
-            if (_hasPrevAnchor &&
-                (_prevAnchorState.frame != _anchorState.frame ||
-                 !_prevAnchorState.parentId.Equals(_anchorState.parentId)))
-            {
-                _hasPrevAnchor = false;
-                _corrPending = false;
-            }
-
-            if (_corrPending && _hasPrevAnchor &&
-                target.frame == _anchorState.frame && target.parentId.Equals(_anchorState.parentId))
-            {
-                long prevAge = (short)(tickA - _prevAnchorSenderTick);
-
-                if (prevAge > 0)
-                {
-                    if (prevAge > maxAhead + _adaptiveSpacing)
-                        prevAge = maxAhead + _adaptiveSpacing;
-
-                    var old = SampleOldAnchorAt(tickA, (int)prevAge);
-                    if (frac > 0f)
-                    {
-                        var oldNext = SampleOldAnchorAt(tickB, (int)prevAge + 1);
-                        if (oldNext.frame == old.frame && oldNext.parentId.Equals(old.parentId))
-                            old = NetworkTransformVelocity.Lerp(old, oldNext, frac);
-                    }
-
-                    if (old.frame == target.frame && old.parentId.Equals(target.parentId))
-                        CaptureCorrectionOffset(old, target);
-                }
-            }
-
-            _corrPending = false;
-            _hasPrevAnchor = false;
-
-            if (_hasCorrOffset && (target.frame != _corrFrame || !target.parentId.Equals(_corrParentId)))
-                _hasCorrOffset = false;
-
-            if (_hasCorrOffset)
-            {
-                float posStep = 0f;
-                double3 curTarget = default;
-                bool hasCurTarget = true;
-
-                if (target.data.position.HasValue)
-                {
-                    var tp = target.data.position.Value;
-                    curTarget = new double3(tp.x.value, tp.y.value, tp.z.value);
-                }
-                else if (target.data.absolutePosition.HasValue)
-                {
-                    curTarget = target.data.absolutePosition.Value;
-                }
-                else
-                {
-                    hasCurTarget = false;
-                }
-
-                if (hasCurTarget)
-                {
-                    if (_hasCorrPrevTarget)
-                        posStep = (float)math.length(curTarget - _corrPrevTarget);
-                    _corrPrevTarget = curTarget;
-                    _hasCorrPrevTarget = true;
-                }
-
-                // Cap the shrink at the target's own speed so a seam slows the render down
-                // instead of playing the motion backwards.
-                var nmc = networkManager;
-                float corrTickDelta = nmc && nmc.tickModule != null ? nmc.tickModule.tickDelta : 1f / 30f;
-                float posCap = Mathf.Max(posStep, corrTickDelta * 0.25f);
-                float posMag = _corrPosOffset.magnitude;
-                if (posMag > 0f)
-                {
-                    float shrink = Mathf.Min(posMag * (1f - CORRECTION_DECAY), posCap);
-                    _corrPosOffset *= (posMag - shrink) / posMag;
-                }
-
-                _corrWeight *= CORRECTION_DECAY;
-                if (_corrWeight < 0.02f && _corrPosOffset.sqrMagnitude < 1e-8f)
-                    _hasCorrOffset = false;
-                else
-                    ApplyCorrectionOffset(ref target);
-            }
-
-            if (_adaptiveDebugDump)
-            {
-                string vouchRel = hasVouched ? ((short)(vouchedTick - _lastAppliedSenderTick)).ToString() : "na";
-                string newestRel = _recvCount > 0
-                    ? ((short)(_recvTicks[_recvHead] - _lastAppliedSenderTick)).ToString()
-                    : "na";
-                DebugDumpLine(
-                    $"render,localTick={localTick},anchor={_lastAppliedSenderTick},rel={_renderRel:F2},target={targetRel:F2}," +
-                    $"vouchRel={vouchRel},newestRel={newestRel},recvCount={_recvCount},extrap={relFloor >= 0}," +
-                    $"corr={(_hasCorrOffset ? _corrWeight : 0f):F3},corrPosMag={_corrPosOffset.magnitude:F4}," +
-                    $"pos={DebugPos(target)}");
-            }
-
-            if (_hasLastAdaptiveOutput && !_hasCorrOffset && _renderRel >= maxAhead &&
-                _seamOffset.Equals(Vector3.zero) && target.Equals(_lastAdaptiveOutput))
-            {
-                _adaptiveResting = true;
+                state = default;
                 return false;
             }
 
-            _lastAdaptiveOutput = target;
-            _hasLastAdaptiveOutput = true;
-            state = target;
-            return true;
+            return _playback.TryRender(this, localTick, vouchedTick, hasVouched, out state);
         }
-
-        private void CaptureCorrectionOffset(in NetworkTransformState old, in NetworkTransformState target)
-        {
-            var posDelta = Vector3.zero;
-            if (old.data.position.HasValue && target.data.position.HasValue)
-            {
-                var op = old.data.position.Value;
-                var tp = target.data.position.Value;
-                posDelta = new Vector3(op.x.value - tp.x.value, op.y.value - tp.y.value, op.z.value - tp.z.value);
-            }
-            else if (old.data.absolutePosition.HasValue && target.data.absolutePosition.HasValue)
-            {
-                var d = old.data.absolutePosition.Value - target.data.absolutePosition.Value;
-                posDelta = new Vector3((float)d.x, (float)d.y, (float)d.z);
-            }
-
-            var oRot = old.data.rotation;
-            var tRot = target.data.rotation;
-            var rotDelta = new Quaternion(oRot.x, oRot.y, oRot.z, oRot.w).normalized *
-                           Quaternion.Inverse(new Quaternion(tRot.x, tRot.y, tRot.z, tRot.w).normalized);
-
-            var oScale = old.data.scale;
-            var tScale = target.data.scale;
-            var scaleDelta = new Vector3(oScale.x.value - tScale.x.value, oScale.y.value - tScale.y.value,
-                oScale.z.value - tScale.z.value);
-
-            if (_hasCorrOffset)
-            {
-                posDelta += _corrPosOffset;
-                rotDelta = Quaternion.Slerp(Quaternion.identity, _corrRotOffset, _corrWeight) * rotDelta;
-                scaleDelta += _corrScaleOffset * _corrWeight;
-            }
-
-            if (posDelta.sqrMagnitude > MAX_SEAM_DISTANCE * MAX_SEAM_DISTANCE)
-            {
-                _hasCorrOffset = false;
-                _hasCorrPrevTarget = false;
-                return;
-            }
-
-            _corrPosOffset = posDelta;
-            _corrRotOffset = rotDelta;
-            _corrScaleOffset = scaleDelta;
-            _corrWeight = 1f;
-            _corrFrame = target.frame;
-            _corrParentId = target.parentId;
-            _hasCorrOffset = true;
-        }
-
-        // Beyond this seam size the pose is treated as an intentional teleport and snaps instead.
-        private const float MAX_SEAM_DISTANCE = 10f;
 
         private void SeedSeamCorrection(in NetworkTransformState state, Transform p)
         {
@@ -2172,7 +1753,7 @@ namespace PurrNet
                 return;
             }
 
-            if (posOffset.sqrMagnitude > MAX_SEAM_DISTANCE * MAX_SEAM_DISTANCE)
+            if (NetworkTransformCorrection.IsTeleport(posOffset))
                 return;
 
             var renderedRot = _syncRotation == SyncMode.Local && p
@@ -2182,80 +1763,13 @@ namespace PurrNet
             var rotOffset = renderedRot *
                             Quaternion.Inverse(new Quaternion(tr.x, tr.y, tr.z, tr.w).normalized);
 
-            _corrPosOffset = posOffset;
-            _corrRotOffset = rotOffset;
-            _corrScaleOffset = Vector3.zero;
-            _corrWeight = 1f;
-            _corrFrame = state.frame;
-            _corrParentId = state.parentId;
-            _hasCorrOffset = true;
-            _hasCorrPrevTarget = false;
+            _playback.SeedCorrection(state, posOffset, rotOffset);
         }
-
-        private void ApplyCorrectionOffset(ref NetworkTransformState target)
-        {
-            if (target.data.position.HasValue && _corrPosOffset != Vector3.zero)
-            {
-                var p = target.data.position.Value;
-                var pos = new Vector3(p.x.value, p.y.value, p.z.value) + _corrPosOffset;
-                target.data.position = (CompressedVector3)pos;
-            }
-            else if (target.data.absolutePosition.HasValue && _corrPosOffset != Vector3.zero)
-            {
-                var ap = target.data.absolutePosition.Value;
-                target.data.absolutePosition = new double3(
-                    ap.x + _corrPosOffset.x, ap.y + _corrPosOffset.y, ap.z + _corrPosOffset.z);
-            }
-
-            if (Mathf.Abs(_corrRotOffset.w) < 0.9999999f)
-            {
-                var r = target.data.rotation;
-                var rot = Quaternion.Slerp(Quaternion.identity, _corrRotOffset, _corrWeight) *
-                          new Quaternion(r.x, r.y, r.z, r.w);
-                r.x = new NormalizedFloat(rot.x);
-                r.y = new NormalizedFloat(rot.y);
-                r.z = new NormalizedFloat(rot.z);
-                r.w = new NormalizedFloat(rot.w);
-                target.data.rotation = r;
-            }
-
-            if (_corrScaleOffset != Vector3.zero)
-            {
-                var s = target.data.scale;
-                var scale = new Vector3(s.x.value, s.y.value, s.z.value) + _corrScaleOffset * _corrWeight;
-                target.data.scale = scale;
-            }
-        }
-
-        private NetworkTransformState SampleAdaptiveAt(int rel, ushort tick)
-        {
-            if (rel < 0)
-                return SampleReceivedHistory(tick);
-
-            return TryStrategyExtrapolation(0, tick, out var shaped)
-                ? shaped
-                : NetworkTransformVelocity.Predict(_anchorState, _anchorVelocity, rel);
-        }
-
-        private NetworkTransformState SampleOldAnchorAt(ushort tick, int prevAge)
-        {
-            return TryStrategyExtrapolation(1, tick, out var shaped)
-                ? shaped
-                : NetworkTransformVelocity.Predict(_prevAnchorState, _prevAnchorVelocity, prevAge);
-        }
-
-        private const float SEAM_OFFSET_DECAY = 0.8f;
-
-        private NetworkTransformFrame _lastSampleFrame;
-        private NetworkID _lastSampleParentId;
-        private Vector3 _lastSampleWorldPos;
-        private Vector3 _seamOffset;
-        private bool _hasLastSample;
 
         internal void ApplyAdaptiveSample(in NetworkTransformState state, NetworkIdentity frameParent)
         {
             if (_adaptiveDebugDump)
-                DebugDumpLine($"sample,pos={DebugPos(state)},seam={_seamOffset.magnitude:F4}");
+                DebugDumpLine($"sample,pos={DebugPos(state)},seam={_playback.seamMagnitude:F4}");
 
             var p = state.frame switch
             {
@@ -2271,29 +1785,13 @@ namespace PurrNet
                 bool isLocal = _syncPosition == SyncMode.Local && p;
                 var world = isLocal ? p.TransformPoint(localPos) : localPos;
 
-                if (_hasLastSample &&
-                    (state.frame != _lastSampleFrame || !state.parentId.Equals(_lastSampleParentId)))
-                    _seamOffset += _lastSampleWorldPos - world;
-
-                _lastSampleFrame = state.frame;
-                _lastSampleParentId = state.parentId;
-
-                if (_seamOffset.sqrMagnitude > 0.000001f)
+                if (_playback.BlendFrameChange(state, ref world))
                 {
-                    _seamOffset *= SEAM_OFFSET_DECAY;
-                    world += _seamOffset;
-
                     var adjusted = state;
                     adjusted.data.position = (CompressedVector3)(isLocal ? p.InverseTransformPoint(world) : world);
-                    _lastSampleWorldPos = world;
-                    _hasLastSample = true;
                     AddStateToBuffers(adjusted, p);
                     return;
                 }
-
-                _seamOffset = Vector3.zero;
-                _lastSampleWorldPos = world;
-                _hasLastSample = true;
             }
 
             AddStateToBuffers(state, p);
@@ -2522,16 +2020,7 @@ namespace PurrNet
 
         private void ReleaseUnreliableHistory()
         {
-            if (_recvStates != null)
-            {
-                ArrayPool<NetworkTransformState>.Shared.Return(_recvStates);
-                ArrayPool<ushort>.Shared.Return(_recvTicks);
-                _recvStates = null;
-                _recvTicks = null;
-            }
-
-            _recvCount = 0;
-            _recvHead = 0;
+            _playback.ReleaseHistory();
 
             if (_historyStates != null)
             {
@@ -2569,7 +2058,7 @@ namespace PurrNet
         {
             InvalidateLatest();
             _hasLastAppliedState = false;
-            ClearAdaptiveAnchors();
+            _playback.Reset();
             _lastReadData = state.data;
             _currentData = state.data;
             _latestData = state.data;
@@ -2908,20 +2397,18 @@ namespace PurrNet
 
             int gap = 0;
 
-            if (_hasStrategy && !isAbsolute && _hasLastAppliedState &&
-                state.frame == _lastAppliedState.frame && state.parentId.Equals(_lastAppliedState.parentId))
-                gap = (short)(senderTick - _lastAppliedSenderTick);
+            if (_hasStrategy && !isAbsolute && _hasLastAppliedState && state.SameFrame(_lastAppliedState))
+                gap = (short)(senderTick - _playback.senderTick);
 
-            var previous = _lastAppliedState;
+            var velocity = gap >= 1 && gap <= NTUnreliable.ADAPTIVE_MAX_BACKFILL
+                ? NetworkTransformVelocity.Derive(_lastAppliedState, state, gap)
+                : default;
 
-            if (_hasRenderTimeline && _hasLastAppliedState)
-                _renderRel -= (short)(senderTick - _lastAppliedSenderTick);
-
+            _playback.AdvanceSenderTick(senderTick);
             _lastAppliedOrder = packetOrder;
             _hasAppliedSeq = true;
             _lastReadData = state.data;
             _lastAppliedState = state;
-            _lastAppliedSenderTick = senderTick;
             _hasLastAppliedState = true;
             bool hadLivePose = _hasLivePose;
             _hasLivePose = true;
@@ -2936,21 +2423,15 @@ namespace PurrNet
 
                     if (!smooth)
                     {
-                        ClearAdaptiveAnchors();
+                        _playback.Reset();
                         SetAdaptiveAnchor(state, default);
                         TeleportBuffers(state, p);
                     }
-                    else if (_hasAdaptiveAnchor)
-                    {
-                        SetAdaptiveAnchor(state, default);
-                    }
                     else
                     {
-                        SeedSeamCorrection(state, p);
+                        if (!_playback.hasAnchor)
+                            SeedSeamCorrection(state, p);
                         SetAdaptiveAnchor(state, default);
-                        _corrPending = false;
-                        _hasPrevAnchor = false;
-                        _hasRenderTimeline = false;
                     }
 
                     if (_adaptiveDebugDump)
@@ -2959,10 +2440,6 @@ namespace PurrNet
                 }
                 else
                 {
-                    int velocityGap = gap >= 1 && gap <= NTUnreliable.ADAPTIVE_MAX_BACKFILL ? gap : 0;
-                    var velocity = velocityGap >= 1
-                        ? NetworkTransformVelocity.Derive(previous, state, velocityGap)
-                        : default;
                     SetAdaptiveAnchor(state, velocity);
 
                     if (_adaptiveDebugDump)
@@ -2970,7 +2447,7 @@ namespace PurrNet
                                       $"velY={velocity.posY},pos={DebugPos(state)}");
                 }
 
-                PushReceivedSample(senderTick, state);
+                _playback.RecordSample(senderTick, state);
                 return true;
             }
 

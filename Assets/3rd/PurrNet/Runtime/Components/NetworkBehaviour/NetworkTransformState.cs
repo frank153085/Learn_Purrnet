@@ -21,9 +21,12 @@ namespace PurrNet
         public NetworkTransformFrame frame;
         public NetworkID parentId;
 
+        internal bool SameFrame(in NetworkTransformState other) =>
+            frame == other.frame && parentId.Equals(other.parentId);
+
         public bool Equals(NetworkTransformState other)
         {
-            return frame == other.frame && parentId.Equals(other.parentId) && data.Equals(other.data);
+            return SameFrame(other) && data.Equals(other.data);
         }
 
         public override bool Equals(object obj) => obj is NetworkTransformState other && Equals(other);

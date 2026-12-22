@@ -137,7 +137,7 @@ namespace PurrNet
                     return;
                 }
 
-                if (_serverTickManager != null || _clientTickManager != null)
+                if (IsTickingTransport())
                 {
                     PurrLogger.LogError("Failed to update tick rate since a tick manager is already running.");
                     return;
@@ -162,7 +162,7 @@ namespace PurrNet
                     return;
                 }
 
-                if (_serverTickManager != null || _clientTickManager != null)
+                if (IsTickingTransport())
                 {
                     PurrLogger.LogError("Failed to update max ticks per frame since a tick manager is already running.");
                     return;
@@ -408,7 +408,7 @@ namespace PurrNet
             _transport.externalPump = IsTickingTransport;
         }
 
-        private bool IsTickingTransport() => _serverTickManager != null || _clientTickManager != null;
+        private bool IsTickingTransport() => _serverBindings.ticks != null || _clientBindings.ticks != null;
 
         private void TeardownTransportLayer()
         {
@@ -1016,34 +1016,34 @@ namespace PurrNet
         /// Defaults to the server scene module if the server is active.
         /// Otherwise it defaults to the client scene module.
         /// </summary>
-        public ScenesModule sceneModule => _serverSceneModule ?? _clientSceneModule;
+        public ScenesModule sceneModule => _serverBindings.scenes ?? _clientBindings.scenes;
 
         /// <summary>
         /// The players manager of the network manager.
         /// Defaults to the server players manager if the server is active.
         /// Otherwise it defaults to the client players manager.
         /// </summary>
-        public PlayersManager playerModule => _serverPlayersManager ?? _clientPlayersManager;
+        public PlayersManager playerModule => _serverBindings.players ?? _clientBindings.players;
 
         /// <summary>
         /// The tick manager of the network manager.
         /// Defaults to the server tick manager if the server is active.
         /// Otherwise it defaults to the client tick manager.
         /// </summary>
-        public TickManager tickModule => _serverTickManager ?? _clientTickManager;
+        public TickManager tickModule => _serverBindings.ticks ?? _clientBindings.ticks;
 
         /// <summary>
         /// The players broadcaster of the network manager.
         /// Defaults to the server players broadcaster if the server is active.
         /// Otherwise it defaults to the client players broadcaster.
         /// </summary>
-        public PlayersBroadcaster broadcastModule => _serverPlayersBroadcast ?? _clientPlayersBroadcast;
+        public PlayersBroadcaster broadcastModule => _serverBindings.playersBroadcast ?? _clientBindings.playersBroadcast;
 
-        public BroadcastModule connectionBroadcaster => _serverBroadcast ?? _clientBroadcast;
+        public BroadcastModule connectionBroadcaster => _serverBindings.broadcast ?? _clientBindings.broadcast;
 
         public BroadcastModule GetConnectionBroadcaster(bool asServer)
         {
-            return asServer ? _serverBroadcast : _clientBroadcast;
+            return asServer ? _serverBindings.broadcast : _clientBindings.broadcast;
         }
 
         /// <summary>
@@ -1051,7 +1051,7 @@ namespace PurrNet
         /// Defaults to the server scene players module if the server is active.
         /// Otherwise it defaults to the client scene players module.
         /// </summary>
-        public ScenePlayersModule scenePlayersModule => _serverScenePlayersModule ?? _clientScenePlayersModule;
+        public ScenePlayersModule scenePlayersModule => _serverBindings.scenePlayers ?? _clientBindings.scenePlayers;
 
         public DeltaModule deltaModule => _serverDeltaModule ?? _clientDeltaModule;
 
@@ -1060,18 +1060,18 @@ namespace PurrNet
         /// Defaults to the server module if the server is active.
         /// Otherwise it defaults to the client module.
         /// </summary>
-        public NetworkLODFactory lodModule => _serverLODModule ?? _clientLODModule;
+        public NetworkLODFactory lodModule => _serverBindings.lod ?? _clientBindings.lod;
 
         /// <summary>
         /// The local player of the network manager.
         /// If the local player is not set, this will return the default value of the player id.
         /// </summary>
-        public PlayerID localPlayer => _consensusPlayer ?? _clientPlayersManager?.localPlayerId ?? default;
+        public PlayerID localPlayer => _consensusPlayer ?? _clientBindings.players?.localPlayerId ?? default;
 
         public bool isLocalPlayerReady => _consensusPlayer.HasValue ||
-                                          _clientPlayersManager?.localPlayerId.HasValue == true && !isLoggingInToNewServer;
+                                          _clientBindings.players?.localPlayerId.HasValue == true && !isLoggingInToNewServer;
 
-        internal bool keepsHostView => _serverPlayersManager != null && _serverPlayersManager.keepsHostView;
+        internal bool keepsHostView => _serverBindings.players != null && _serverBindings.players.keepsHostView;
 
         public AuthenticationLayer authenticator
         {
@@ -1088,29 +1088,11 @@ namespace PurrNet
             }
         }
 
-        private ScenesModule _clientSceneModule;
-        private ScenesModule _serverSceneModule;
-
-        private PlayersManager _clientPlayersManager;
-        private PlayersManager _serverPlayersManager;
-
-        private TickManager _clientTickManager;
-        private TickManager _serverTickManager;
-
-        private BroadcastModule _clientBroadcast;
-        private BroadcastModule _serverBroadcast;
-
-        private PlayersBroadcaster _clientPlayersBroadcast;
-        private PlayersBroadcaster _serverPlayersBroadcast;
-
-        private ScenePlayersModule _clientScenePlayersModule;
-        private ScenePlayersModule _serverScenePlayersModule;
+        private readonly ModuleBindings _serverBindings = new(asServer: true);
+        private readonly ModuleBindings _clientBindings = new(asServer: false);
 
         internal DeltaModule _clientDeltaModule;
         internal DeltaModule _serverDeltaModule;
-
-        private NetworkLODFactory _clientLODModule;
-        private NetworkLODFactory _serverLODModule;
 
         private AuthModule _serverAuthModule;
 
@@ -1268,40 +1250,12 @@ namespace PurrNet
             var connBroadcaster = new BroadcastModule(this, asServer);
             var tickManager = new TickManager(_tickRate, this, connBroadcaster, asServer, _maxTicksPerFrame);
 
+            var bindings = asServer ? _serverBindings : _clientBindings;
+            bindings.BindTicks(this, tickManager);
             if (asServer)
-            {
-                if (_serverTickManager != null)
-                {
-                    _serverTickManager.onPreTick -= OnServerPreTick;
-                    _serverTickManager.onTick -= OnServerTick;
-                    _serverTickManager.onPostTick -= OnServerPostTick;
-                }
-
-                _serverTickManager = tickManager;
                 _isServerTicking = true;
-                _serverTickManager.onPreTick += OnServerPreTick;
-                _serverTickManager.onTick += OnServerTick;
-                _serverTickManager.onPostTick += OnServerPostTick;
-            }
-            else
-            {
-                if (_clientTickManager != null)
-                {
-                    _clientTickManager.onPreTick -= OnClientPreTick;
-                    _clientTickManager.onTick -= OnClientTick;
-                    _clientTickManager.onPostTick -= OnClientPostTick;
-                }
 
-                _clientTickManager = tickManager;
-                _clientTickManager.onPreTick += OnClientPreTick;
-                _clientTickManager.onTick += OnClientTick;
-                _clientTickManager.onPostTick += OnClientPostTick;
-            }
-
-
-            if (asServer)
-                _serverBroadcast = connBroadcaster;
-            else _clientBroadcast = connBroadcaster;
+            bindings.broadcast = connBroadcaster;
 
             var networkCookies = new CookiesModule(_cookieScope, asServer);
             if (!asServer)
@@ -1311,90 +1265,18 @@ namespace PurrNet
             authModule.SetPlayerModule(playersManager);
 
             if (asServer)
-            {
-                if (_serverAuthModule != null)
-                    _serverAuthModule.onAuthenticationDenied -= OnAuthenticationDenied;
+                BindServerAuth(authModule);
 
-                _serverAuthModule = authModule;
-                _serverAuthModule.onAuthenticationDenied += OnAuthenticationDenied;
-
-                if (_serverPlayersManager != null)
-                {
-                    _serverPlayersManager.onPlayerJoined -= OnPlayerJoined;
-                    _serverPlayersManager.onPlayerLeft -= OnPlayerLeft;
-                    _serverPlayersManager.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-                }
-
-                _serverPlayersManager = playersManager;
-
-                _serverPlayersManager.onPlayerJoined += OnPlayerJoined;
-                _serverPlayersManager.onPlayerLeft += OnPlayerLeft;
-                _serverPlayersManager.onLocalPlayerReceivedID += OnLocalPlayerReceivedID;
-            }
-            else
-            {
-                if (_clientPlayersManager != null)
-                {
-                    _clientPlayersManager.onPlayerJoined -= OnPlayerJoined;
-                    _clientPlayersManager.onPlayerLeft -= OnPlayerLeft;
-                    _clientPlayersManager.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-                }
-
-                _clientPlayersManager = playersManager;
-
-                _clientPlayersManager.onPlayerJoined += OnPlayerJoined;
-                _clientPlayersManager.onPlayerLeft += OnPlayerLeft;
-                _clientPlayersManager.onLocalPlayerReceivedID += OnLocalPlayerReceivedID;
-            }
+            bindings.BindPlayers(this, playersManager);
 
             var playersBroadcast = new PlayersBroadcaster(connBroadcaster, playersManager);
-
-            if (asServer)
-                _serverPlayersBroadcast = playersBroadcast;
-            else _clientPlayersBroadcast = playersBroadcast;
+            bindings.playersBroadcast = playersBroadcast;
 
             var scenesModule = new ScenesModule(this, playersManager);
-
-            if (asServer)
-                _serverSceneModule = scenesModule;
-            else _clientSceneModule = scenesModule;
+            bindings.scenes = scenesModule;
 
             var scenePlayers = new ScenePlayersModule(this, scenesModule, playersManager);
-
-            if (asServer)
-            {
-                if (_serverScenePlayersModule != null)
-                {
-                    _serverScenePlayersModule.onPlayerJoinedScene -= OnPlayerJoinedScene;
-                    _serverScenePlayersModule.onPlayerLoadedScene -= OnPlayerLoadedScene;
-                    _serverScenePlayersModule.onPlayerUnloadedScene -= OnPlayerUnloadedScene;
-                    _serverScenePlayersModule.onPlayerLeftScene -= OnPlayerLeftScene;
-                }
-
-                _serverScenePlayersModule = scenePlayers;
-
-                _serverScenePlayersModule.onPlayerJoinedScene += OnPlayerJoinedScene;
-                _serverScenePlayersModule.onPlayerLoadedScene += OnPlayerLoadedScene;
-                _serverScenePlayersModule.onPlayerUnloadedScene += OnPlayerUnloadedScene;
-                _serverScenePlayersModule.onPlayerLeftScene += OnPlayerLeftScene;
-            }
-            else
-            {
-                if (_clientScenePlayersModule != null)
-                {
-                    _clientScenePlayersModule.onPlayerJoinedScene -= OnPlayerJoinedScene;
-                    _clientScenePlayersModule.onPlayerLoadedScene -= OnPlayerLoadedScene;
-                    _clientScenePlayersModule.onPlayerUnloadedScene -= OnPlayerUnloadedScene;
-                    _clientScenePlayersModule.onPlayerLeftScene -= OnPlayerLeftScene;
-                }
-
-                _clientScenePlayersModule = scenePlayers;
-
-                _clientScenePlayersModule.onPlayerJoinedScene += OnPlayerJoinedScene;
-                _clientScenePlayersModule.onPlayerLoadedScene += OnPlayerLoadedScene;
-                _clientScenePlayersModule.onPlayerUnloadedScene += OnPlayerUnloadedScene;
-                _clientScenePlayersModule.onPlayerLeftScene += OnPlayerLeftScene;
-            }
+            bindings.BindScenePlayers(this, scenePlayers);
 
             var newDeltaModule = new DeltaModule(playersManager, playersBroadcast);
             if (asServer) _serverDeltaModule = newDeltaModule;
@@ -1426,12 +1308,8 @@ namespace PurrNet
             var colliderRollback = new ColliderRollbackFactory(this, tickManager, scenesModule);
             var networkLOD = new NetworkLODFactory(this, scenesModule, scenePlayers);
 
-            if (asServer) _serverLODModule = networkLOD;
-            else _clientLODModule = networkLOD;
-
-            if (asServer)
-                _serverRpcModule = rpcModule;
-            else _clientRpcModule = rpcModule;
+            bindings.lod = networkLOD;
+            bindings.rpc = rpcModule;
 
             if (asServer)
                 for (int i = 0; i < _clientSpawnValidators.Count; i++)
@@ -1468,85 +1346,33 @@ namespace PurrNet
 
         private void RebindPromotedServerModules()
         {
-            if (_clientTickManager != null)
-            {
-                _clientTickManager.onPreTick -= OnClientPreTick;
-                _clientTickManager.onTick -= OnClientTick;
-                _clientTickManager.onPostTick -= OnClientPostTick;
-            }
+            // Promotion moves the same instances between collections. Detach the
+            // client role first. A migrated module can also carry an old listener
+            // even when it is no longer in either role's cache.
+            _clientBindings.BindTicks(this, null);
+            _serverModules.TryGetModule(out TickManager ticks);
+            _serverBindings.BindTicks(this, ticks);
+            _isServerTicking = ticks != null;
 
-            if (_serverTickManager != null)
-            {
-                _serverTickManager.onPreTick -= OnServerPreTick;
-                _serverTickManager.onTick -= OnServerTick;
-                _serverTickManager.onPostTick -= OnServerPostTick;
-            }
+            _clientBindings.BindPlayers(this, null);
+            _serverModules.TryGetModule(out PlayersManager players);
+            UnsubscribePlayerModuleEvents(players);
+            _serverBindings.BindPlayers(this, players);
 
-            if (_serverModules.TryGetModule(out TickManager tickManager))
-            {
-                _serverTickManager = tickManager;
-                _isServerTicking = true;
-                _serverTickManager.onPreTick += OnServerPreTick;
-                _serverTickManager.onTick += OnServerTick;
-                _serverTickManager.onPostTick += OnServerPostTick;
-            }
-            else
-            {
-                _serverTickManager = null;
-                _isServerTicking = false;
-            }
+            _clientBindings.BindScenePlayers(this, null);
+            _serverModules.TryGetModule(out ScenePlayersModule scenePlayers);
+            UnsubscribeScenePlayersModuleEvents(scenePlayers);
+            _serverBindings.BindScenePlayers(this, scenePlayers);
 
-            UnsubscribePlayerModuleEvents(_clientPlayersManager);
-            UnsubscribePlayerModuleEvents(_serverPlayersManager);
+            _serverModules.TryGetModule(out AuthModule auth);
+            BindServerAuth(auth);
 
-            if (_serverModules.TryGetModule(out PlayersManager playersManager))
-            {
-                _serverPlayersManager = playersManager;
-                SubscribePlayerModuleEvents(_serverPlayersManager);
-            }
-            else
-            {
-                _serverPlayersManager = null;
-            }
-
-            UnsubscribeScenePlayersModuleEvents(_clientScenePlayersModule);
-            UnsubscribeScenePlayersModuleEvents(_serverScenePlayersModule);
-
-            if (_serverModules.TryGetModule(out ScenePlayersModule scenePlayersModuleInstance))
-            {
-                _serverScenePlayersModule = scenePlayersModuleInstance;
-                SubscribeScenePlayersModuleEvents(_serverScenePlayersModule);
-            }
-            else
-            {
-                _serverScenePlayersModule = null;
-            }
-
-            if (_serverAuthModule != null)
-                _serverAuthModule.onAuthenticationDenied -= OnAuthenticationDenied;
-
-            if (_serverModules.TryGetModule(out AuthModule authModule))
-            {
-                _serverAuthModule = authModule;
-                _serverAuthModule.onAuthenticationDenied += OnAuthenticationDenied;
-            }
-            else
-            {
-                _serverAuthModule = null;
-            }
-
-            if (!_serverModules.TryGetModule(out _serverBroadcast))
-                _serverBroadcast = null;
-            if (!_serverModules.TryGetModule(out _serverPlayersBroadcast))
-                _serverPlayersBroadcast = null;
-            if (!_serverModules.TryGetModule(out _serverSceneModule))
-                _serverSceneModule = null;
-            if (!_serverModules.TryGetModule(out _serverDeltaModule))
-                _serverDeltaModule = null;
-            if (!_serverModules.TryGetModule(out _serverRpcModule))
-                _serverRpcModule = null;
-            if (!_serverModules.TryGetModule(out _serverLODModule))
-                _serverLODModule = null;
+            _serverModules.TryGetModule(out _serverBindings.broadcast);
+            _serverModules.TryGetModule(out _serverBindings.playersBroadcast);
+            _serverModules.TryGetModule(out _serverBindings.scenes);
+            _serverModules.TryGetModule(out _serverDeltaModule);
+            _serverModules.TryGetModule(out _serverBindings.rpc);
+            _serverModules.TryGetModule(out _serverBindings.lod);
 
             if (_clientSpawnValidators.Count > 0 &&
                 _serverModules.TryGetModule(out HierarchyFactory hierarchyFactory))
@@ -1559,67 +1385,13 @@ namespace PurrNet
                 }
             }
 
-            _clientTickManager = null;
-            _clientBroadcast = null;
-            _clientPlayersManager = null;
-            _clientPlayersBroadcast = null;
-            _clientSceneModule = null;
-            _clientScenePlayersModule = null;
+            _clientBindings.broadcast = null;
+            _clientBindings.playersBroadcast = null;
+            _clientBindings.scenes = null;
             _clientDeltaModule = null;
-            _clientRpcModule = null;
-            _clientLODModule = null;
+            _clientBindings.rpc = null;
+            _clientBindings.lod = null;
             _isCleaningClient = false;
-        }
-
-        private void SubscribePlayerModuleEvents(PlayersManager playersManager)
-        {
-            if (playersManager == null)
-                return;
-
-            playersManager.onPlayerJoined -= OnPlayerJoined;
-            playersManager.onPlayerLeft -= OnPlayerLeft;
-            playersManager.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-
-            playersManager.onPlayerJoined += OnPlayerJoined;
-            playersManager.onPlayerLeft += OnPlayerLeft;
-            playersManager.onLocalPlayerReceivedID += OnLocalPlayerReceivedID;
-        }
-
-        private void UnsubscribePlayerModuleEvents(PlayersManager playersManager)
-        {
-            if (playersManager == null)
-                return;
-
-            playersManager.onPlayerJoined -= OnPlayerJoined;
-            playersManager.onPlayerLeft -= OnPlayerLeft;
-            playersManager.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-        }
-
-        private void SubscribeScenePlayersModuleEvents(ScenePlayersModule scenePlayersModule)
-        {
-            if (scenePlayersModule == null)
-                return;
-
-            scenePlayersModule.onPlayerJoinedScene -= OnPlayerJoinedScene;
-            scenePlayersModule.onPlayerLoadedScene -= OnPlayerLoadedScene;
-            scenePlayersModule.onPlayerUnloadedScene -= OnPlayerUnloadedScene;
-            scenePlayersModule.onPlayerLeftScene -= OnPlayerLeftScene;
-
-            scenePlayersModule.onPlayerJoinedScene += OnPlayerJoinedScene;
-            scenePlayersModule.onPlayerLoadedScene += OnPlayerLoadedScene;
-            scenePlayersModule.onPlayerUnloadedScene += OnPlayerUnloadedScene;
-            scenePlayersModule.onPlayerLeftScene += OnPlayerLeftScene;
-        }
-
-        private void UnsubscribeScenePlayersModuleEvents(ScenePlayersModule scenePlayersModule)
-        {
-            if (scenePlayersModule == null)
-                return;
-
-            scenePlayersModule.onPlayerJoinedScene -= OnPlayerJoinedScene;
-            scenePlayersModule.onPlayerLoadedScene -= OnPlayerLoadedScene;
-            scenePlayersModule.onPlayerUnloadedScene -= OnPlayerUnloadedScene;
-            scenePlayersModule.onPlayerLeftScene -= OnPlayerLeftScene;
         }
 
         private void OnServerPreTick() => onPreTick?.Invoke(true);
@@ -1825,8 +1597,8 @@ namespace PurrNet
 
         private void SetReceiveDeferral(bool defer)
         {
-            _serverBroadcast?.SetDeferNonImmediate(defer);
-            _clientBroadcast?.SetDeferNonImmediate(defer);
+            _serverBindings.broadcast?.SetDeferNonImmediate(defer);
+            _clientBindings.broadcast?.SetDeferNonImmediate(defer);
         }
 
         private bool _sendFlushRequested;
@@ -1978,8 +1750,8 @@ namespace PurrNet
 
                 try
                 {
-                    _serverBroadcast?.DrainDeferred();
-                    _clientBroadcast?.DrainDeferred();
+                    _serverBindings.broadcast?.DrainDeferred();
+                    _clientBindings.broadcast?.DrainDeferred();
 
                     if (_transportLayer != null)
                         _transportLayer.ReceiveMessages(delta);
@@ -2078,13 +1850,13 @@ namespace PurrNet
                 {
                     // drain while the PlayersBroadcaster bridge is still attached;
                     // module Disable order would detach it before the broadcaster's own drain
-                    _clientBroadcast?.DrainDeferred();
+                    _clientBindings.broadcast?.DrainDeferred();
                     _clientModules.UnregisterModules();
                 }
 
                 if (serverState != ConnectionState.Disconnected)
                 {
-                    _serverBroadcast?.DrainDeferred();
+                    _serverBindings.broadcast?.DrainDeferred();
                     _isServerTicking = false;
                     _serverModules.UnregisterModules();
                 }
@@ -2656,27 +2428,8 @@ namespace PurrNet
 
         private void CleanupServerModules()
         {
-            if (_serverTickManager != null)
-            {
-                _serverTickManager.onPreTick -= OnServerPreTick;
-                _serverTickManager.onTick -= OnServerTick;
-                _serverTickManager.onPostTick -= OnServerPostTick;
-                _serverTickManager = null;
-            }
-
-            if (_serverPlayersManager != null)
-            {
-                _serverPlayersManager.onPlayerJoined -= OnPlayerJoined;
-                _serverPlayersManager.onPlayerLeft -= OnPlayerLeft;
-                _serverPlayersManager.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-                _serverPlayersManager = null;
-            }
-
-            _serverSceneModule = null;
-            _serverScenePlayersModule = null;
+            _serverBindings.ClearAfterDisconnect(this);
             _serverDeltaModule = null;
-            _serverRpcModule = null;
-            _serverLODModule = null;
         }
 
         public void InternalUnregisterClientModules()
@@ -2690,27 +2443,8 @@ namespace PurrNet
 
         private void CleanupClientModules()
         {
-            if (_clientTickManager != null)
-            {
-                _clientTickManager.onPreTick -= OnClientPreTick;
-                _clientTickManager.onTick -= OnClientTick;
-                _clientTickManager.onPostTick -= OnClientPostTick;
-                _clientTickManager = null;
-            }
-
-            if (_clientPlayersManager != null)
-            {
-                _clientPlayersManager.onPlayerJoined -= OnPlayerJoined;
-                _clientPlayersManager.onPlayerLeft -= OnPlayerLeft;
-                _clientPlayersManager.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-                _clientPlayersManager = null;
-            }
-
-            _clientSceneModule = null;
-            _clientScenePlayersModule = null;
+            _clientBindings.ClearAfterDisconnect(this);
             _clientDeltaModule = null;
-            _clientRpcModule = null;
-            _clientLODModule = null;
         }
 
         private Coroutine _clientCoroutine;
@@ -2780,12 +2514,12 @@ namespace PurrNet
 
             if (asServer)
             {
-                _serverBroadcast?.DrainDeferred(conn);
+                _serverBindings.broadcast?.DrainDeferred(conn);
                 _serverModules.OnLostConnection(conn, true);
             }
             else
             {
-                _clientBroadcast?.DrainDeferred();
+                _clientBindings.broadcast?.DrainDeferred();
                 clientToServerConn = null;
                 _clientModules.OnLostConnection(conn, false);
                 RaiseClientDisconnected(conn, reason);
@@ -2962,17 +2696,15 @@ namespace PurrNet
                 _transportLayer.CloseConnection(conn);
         }
 
-        private RPCModule _clientRpcModule;
-        private RPCModule _serverRpcModule;
-
         public int GetMTU(PlayerID playerId, Channel channel, bool asServer)
         {
-            return asServer ? _serverPlayersManager.GetMTU(playerId, channel, true) : _clientPlayersManager.GetMTU(playerId, channel, false);
+            var players = asServer ? _serverBindings.players : _clientBindings.players;
+            return players.GetMTU(playerId, channel, asServer);
         }
 
         public bool TryGetRpcModule(bool asServer, out RPCModule module)
         {
-            module = asServer ? _serverRpcModule : _clientRpcModule;
+            module = asServer ? _serverBindings.rpc : _clientBindings.rpc;
             return module != null;
         }
     }

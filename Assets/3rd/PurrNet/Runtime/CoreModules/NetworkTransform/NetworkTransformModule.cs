@@ -7,7 +7,7 @@ using Unity.Profiling;
 namespace PurrNet.Modules
 {
     [PackerDependencies]
-    public class NetworkTransformModule : INetworkModule, IPromoteToServerModule
+    public partial class NetworkTransformModule : INetworkModule, IPromoteToServerModule
     {
         public static long entriesWrittenCount;
         public static long adaptiveHoldCount;
@@ -3129,23 +3129,14 @@ namespace PurrNet.Modules
             if (NTUnreliable.IsAnchorTick(_currentTick))
                 KeepRepairs(g);
 
-            _peerSlots.Clear();
-            _peerSlotPass++;
+            _peerSlots.BeginPass();
             for (var i = 0; i < players.Count; i++)
             {
                 var player = players[i];
                 if (player == localPlayer || !_sendStreams.TryGetValue(player, out var peer) || peer.leader != g)
                     continue;
 
-                int slot = _peerSlots.Count;
-                _peerSlots[player] = slot;
-                ulong id = player.id.value;
-                if (id < PEER_SLOT_TABLE)
-                {
-                    _peerSlotById[id] = slot;
-                    _peerSlotPlayer[id] = player;
-                    _peerSlotStamp[id] = _peerSlotPass;
-                }
+                _peerSlots.Add(player);
             }
 
             int peerCount = g.followers.Count;
@@ -3162,25 +3153,8 @@ namespace PurrNet.Modules
             }
         }
 
-        private const int PEER_SLOT_TABLE = 4096;
-        private readonly Dictionary<PlayerID, int> _peerSlots = new();
-        private readonly int[] _peerSlotById = new int[PEER_SLOT_TABLE];
-        private readonly int[] _peerSlotStamp = new int[PEER_SLOT_TABLE];
-        private readonly PlayerID[] _peerSlotPlayer = new PlayerID[PEER_SLOT_TABLE];
-        private int _peerSlotPass;
+        private readonly NTPeerSlotIndex _peerSlots = new();
         private int _botCount;
-
-        private bool TryGetPeerSlot(PlayerID player, out int slot)
-        {
-            ulong id = player.id.value;
-            if (id < PEER_SLOT_TABLE)
-            {
-                slot = _peerSlotById[id];
-                return _peerSlotStamp[id] == _peerSlotPass && _peerSlotPlayer[id] == player;
-            }
-
-            return _peerSlots.TryGetValue(player, out slot);
-        }
 
         // Which peers observe which entries of a shared packet. Packets whose transforms every
         // peer observes (the common case) are left unmarked and replayed as they are.
@@ -3233,7 +3207,7 @@ namespace PurrNet.Modules
                 int observerCount = observers?.Count ?? 0;
                 for (int o = 0; o < observerCount; o++)
                 {
-                    if (!TryGetPeerSlot(observers[o], out int slot))
+                    if (!_peerSlots.TryGetSlot(observers[o], out int slot))
                         continue;
                     record.rows[slot * words + (e >> 6)] |= bit;
                     record.visible[slot]++;
@@ -3252,14 +3226,17 @@ namespace PurrNet.Modules
             peer.lastSendTick = _currentTick;
             peer.hasSent = true;
 
+            var observed = new ObservedPacketWriter(this, player, peer);
             _globalForced.Clear();
             _globalForcedSet.Clear();
             for (int p = 0; p < g.tickPackets.Count; p++)
             {
                 var record = _sharePackets[g.tickPackets[p]];
-                if (record.mixed && record.visible[slot] + record.allCount < record.entries.Count)
+                int visibleCount = record.mixed ? record.visible[slot] + record.allCount : record.entries.Count;
+                if (visibleCount < record.entries.Count)
                 {
-                    CopyObservedEntries(player, peer, record, slot);
+                    if (visibleCount > 0)
+                        observed.CopyVisible(record, slot);
                     continue;
                 }
 
@@ -3292,139 +3269,10 @@ namespace PurrNet.Modules
                 CommitPacket(player, peer, record.packet, record.entries, excluded);
             }
 
-            FlushObservedEntries(player, peer);
+            observed.Flush();
 
             if (peer.overrides.Count > 0)
                 EncodeGlobalPatches(player, peer, localPlayer);
-        }
-
-        private BitPacker _observedPacker;
-        private NTSharedEntries _observedEntries;
-        private int _observedCount;
-        private int _observedCountPos;
-        private int _observedLastDist;
-        private NetworkID _observedLastNid;
-        private PackedInt _observedLastLen;
-
-        // The entries of a shared packet this peer observes and takes from the shared stream,
-        // copied into the peer's own packet. The shared stream made every send decision and holds
-        // their baselines; a peer that loses one of these packets takes its transforms over, like
-        // any other lost shared anchor.
-        private void CopyObservedEntries(PlayerID player, NTUnreliableSendStream peer, NTSharePacket record, int slot)
-        {
-            var refs = record.refs;
-            var source = record.packet;
-            int count = record.entries.Count;
-            int words = record.words;
-            int row = slot * words;
-            bool anyOverride = peer.overrides.Count > 0;
-            long budgetBits = peer.budgetBits;
-
-            for (int w = 0; w < words; w++)
-            {
-                ulong bits = record.rows[row + w] | record.all[w];
-                while (bits != 0)
-                {
-                    int e = (w << 6) + LowestBit(bits);
-                    bits &= bits - 1;
-                    if (e >= count)
-                        break;
-
-                    ref var entryRef = ref refs[e];
-                    if (anyOverride && peer.IsOverridden(entryRef.index))
-                        continue;
-
-                    bool sameDist = !entryRef.absolute && entryRef.dist == _observedLastDist;
-                    int entryBits = (entryRef.absolute ? 9 : 2 + (sameDist ? 0 : NTUnreliable.DISTANCE_BITS)) +
-                                    entryRef.bodyBits;
-
-                    if (_observedPacker != null &&
-                        _observedPacker.positionInBits + entryBits + ENTRY_HEADER_BITS > budgetBits)
-                    {
-                        FlushObservedEntries(player, peer);
-                        sameDist = false;
-                        entryBits = (entryRef.absolute ? 9 : 2 + NTUnreliable.DISTANCE_BITS) + entryRef.bodyBits;
-                    }
-
-                    var packer = _observedPacker;
-                    if (packer == null)
-                    {
-                        packer = _observedPacker = BitPackerPool.Get();
-                        // Only missing anchors can trigger repairs. Other packets need a
-                        // count on the wire but no per-transform snapshot list.
-                        _observedEntries = NTUnreliable.IsAnchorTick(_currentTick) ? NTSharedEntries.Rent() : null;
-                        _observedCount = 0;
-                        _observedCountPos = packer.positionInBits;
-                        Packer<int>.Write(packer, 0);
-                        _observedLastDist = 0;
-                        _observedLastNid = default;
-                        _observedLastLen = default;
-                        sameDist = false;
-                        entryBits = (entryRef.absolute ? 9 : 2 + NTUnreliable.DISTANCE_BITS) + entryRef.bodyBits;
-                    }
-
-                    PackedInt length = entryBits;
-                    DeltaPacker<PackedInt>.Write(packer, _observedLastLen, length);
-                    _observedLastLen = length;
-                    DeltaPacker<NetworkID>.Write(packer, _observedLastNid, entryRef.nid);
-                    _observedLastNid = entryRef.nid;
-
-                    WriteEntryHeader(packer, entryRef.absolute, entryRef.gen, sameDist, entryRef.dist);
-                    if (entryRef.absolute)
-                    {
-                        if (_observedEntries != null)
-                            _observedEntries.hasAbsolute = true;
-                    }
-                    else
-                    {
-                        _observedLastDist = entryRef.dist;
-                    }
-
-                    packer.WriteBitsFrom(source, entryRef.bodyStart, entryRef.bodyBits);
-                    // The shared stream holds these baselines: the peer's record only has to name
-                    // the transforms, for the case where the packet is lost.
-                    _observedCount++;
-                    _observedEntries?.Add(new NTUnreliableEntry
-                    {
-                        nid = entryRef.nid,
-                        tick = _currentTick,
-                        transform = entryRef.transform,
-                        life = entryRef.life
-                    });
-                    entriesWrittenCount++;
-                }
-            }
-        }
-
-        private static int LowestBit(ulong bits)
-        {
-            int index = 0;
-            if ((bits & 0xFFFFFFFFUL) == 0) { bits >>= 32; index += 32; }
-            if ((bits & 0xFFFFUL) == 0) { bits >>= 16; index += 16; }
-            if ((bits & 0xFFUL) == 0) { bits >>= 8; index += 8; }
-            if ((bits & 0xFUL) == 0) { bits >>= 4; index += 4; }
-            if ((bits & 0x3UL) == 0) { bits >>= 2; index += 2; }
-            if ((bits & 0x1UL) == 0) index += 1;
-            return index;
-        }
-
-        private void FlushObservedEntries(PlayerID player, NTUnreliableSendStream peer)
-        {
-            var packer = _observedPacker;
-            if (packer == null)
-                return;
-
-            var entries = _observedEntries;
-            _observedPacker = null;
-            _observedEntries = null;
-
-            var lastPos = packer.positionInBits;
-            packer.SetBitPosition(_observedCountPos);
-            Packer<int>.Write(packer, _observedCount);
-            packer.SetBitPosition(lastPos);
-
-            CommitPacket(player, peer, packer, entries, null, false, true);
-            packer.Dispose();
         }
 
         // The peer's own transforms: the ones it still has to send, and the ones the shared
