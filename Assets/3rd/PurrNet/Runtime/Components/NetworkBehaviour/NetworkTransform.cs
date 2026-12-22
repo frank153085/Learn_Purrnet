@@ -233,11 +233,7 @@ namespace PurrNet
 
         private void OnValidate()
         {
-            if (_frameUpdateList != null)
-            {
-                UnregisterFrameUpdate();
-                RegisterFrameUpdate();
-            }
+            _updates.RefreshFrame(_interpolationTiming);
 
             if (!Application.isPlaying || !isSpawned)
             {
@@ -359,13 +355,7 @@ namespace PurrNet
         public Quaternion rotation { get; private set; }
         public Vector3 localScale { get; private set; }
 
-        private Action _onFrameUpdate;
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-        private Action _onLateFixedUpdate;
-        private int _lateFixedUpdateHandle = PurrAction<Action>.InvalidHandle;
-#endif
-        private PurrAction<Action> _frameUpdateList;
-        private int _frameUpdateHandle = PurrAction<Action>.InvalidHandle;
+        [NonSerialized] private UpdateSubscriptions _updates;
 
         private bool _resting;
         [NonSerialized] private NetworkTransformSendState _send;
@@ -393,10 +383,7 @@ namespace PurrNet
 
         private void Awake()
         {
-            _onFrameUpdate = OnFrameUpdate;
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-            _onLateFixedUpdate = LateFixedUpdate;
-#endif
+            _updates = new UpdateSubscriptions(this);
             _trs = transform;
             _observerPose.Bind(this);
             CacheCurrentPose();
@@ -406,11 +393,7 @@ namespace PurrNet
         {
             CacheCurrentPose();
             _resting = false;
-            RegisterFrameUpdate();
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-            if (_observerPose.hasBody)
-                _lateFixedUpdateHandle = UnityLatestUpdate.fixedUpdate.Add(_onLateFixedUpdate);
-#endif
+            _updates.Enable(this);
 
             if (!_trs)
                 return;
@@ -429,33 +412,7 @@ namespace PurrNet
             }
         }
 
-        private void OnDisable()
-        {
-            UnregisterFrameUpdate();
-#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
-            if (_lateFixedUpdateHandle != PurrAction<Action>.InvalidHandle)
-                UnityLatestUpdate.fixedUpdate.RemoveAt(_lateFixedUpdateHandle, _onLateFixedUpdate);
-            _lateFixedUpdateHandle = PurrAction<Action>.InvalidHandle;
-#endif
-        }
-
-        private void RegisterFrameUpdate()
-        {
-            _frameUpdateList = _interpolationTiming switch
-            {
-                InterpolationTiming.LateUpdate => UnityUpdate.lateUpdate,
-                InterpolationTiming.LateLateUpdate => UnityLatestUpdate.latestUpdate,
-                _ => UnityUpdate.update
-            };
-            _frameUpdateHandle = _frameUpdateList.Add(_onFrameUpdate);
-        }
-
-        private void UnregisterFrameUpdate()
-        {
-            _frameUpdateList?.RemoveAt(_frameUpdateHandle, _onFrameUpdate);
-            _frameUpdateList = null;
-            _frameUpdateHandle = PurrAction<Action>.InvalidHandle;
-        }
+        private void OnDisable() => _updates.Disable();
 
         protected override void OnEarlySpawn()
         {
