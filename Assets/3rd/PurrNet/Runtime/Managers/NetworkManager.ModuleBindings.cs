@@ -105,7 +105,7 @@ namespace PurrNet
                     manager._clientDeltaModule = null;
 
                 // Shutdown listeners still see Disconnecting until all cleanup has finished.
-                manager.TriggerUnsubscribeEvents(_asServer);
+                manager._subscriptions.NotifyShutdown(manager, _asServer);
                 cleanupPending = false;
             }
 

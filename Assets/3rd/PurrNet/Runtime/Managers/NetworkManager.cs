@@ -344,8 +344,7 @@ namespace PurrNet
             onNetworkStartedSimple = null;
             onNetworkShutdownSimple = null;
 
-            _serverPendingSubscriptions.Clear();
-            _clientPendingSubscriptions.Clear();
+            _subscriptions.ClearBroadcasts();
         }
 
         public ITransport currentTransport => _transport ? _transport.transport : null;
@@ -1307,15 +1306,14 @@ namespace PurrNet
             }
 #endif
 
-            RenewSubscriptions(asServer);
+            _subscriptions.Replay(this, asServer);
         }
 
         private void RegisterPromotedServerModules(ModulesCollection modules)
         {
             modules.MigrateFrom(_clientModules);
             RebindPromotedServerModules();
-            DropClientSubscriptions();
-            RenewSubscriptions(true);
+            _subscriptions.Promote(this);
         }
 
         private void RebindPromotedServerModules()
@@ -1842,8 +1840,7 @@ namespace PurrNet
 
             _isServerTicking = false;
             _serverModules.RegisterModules();
-            _isSubscribedServer = true;
-            TriggerSubscribeEvents(true);
+            _subscriptions.Start(this, true);
         }
 
         /// <summary>
@@ -1856,8 +1853,7 @@ namespace PurrNet
                 Awake();
 
             _clientModules.RegisterModules();
-            _isSubscribedClient = true;
-            TriggerSubscribeEvents(false);
+            _subscriptions.Start(this, false);
         }
 
         internal void TriggerConnectionLeft(Connection connection, bool asServer)
@@ -1867,26 +1863,11 @@ namespace PurrNet
             else _clientModules.OnLostConnection(connection, false);
         }
 
-        bool _isSubscribedClient;
-        bool _isSubscribedServer;
-
         public void InternalUnregisterServerModules()
-        {
-            if (!_isSubscribedServer)
-                return;
-
-            _isSubscribedServer = false;
-            TriggerUnsubscribeEvents(true);
-        }
+            => _subscriptions.Stop(this, true);
 
         public void InternalUnregisterClientModules()
-        {
-            if (!_isSubscribedClient)
-                return;
-
-            _isSubscribedClient = false;
-            TriggerUnsubscribeEvents(false);
-        }
+            => _subscriptions.Stop(this, false);
 
         private Coroutine _clientCoroutine;
 

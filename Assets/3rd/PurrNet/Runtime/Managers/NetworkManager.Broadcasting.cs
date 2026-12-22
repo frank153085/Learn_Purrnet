@@ -4,7 +4,6 @@ using JetBrains.Annotations;
 using PurrNet.Logging;
 using PurrNet.Modules;
 using PurrNet.Transports;
-using UnityEngine;
 
 namespace PurrNet
 {
@@ -23,14 +22,7 @@ namespace PurrNet
 
     public sealed partial class NetworkManager
     {
-        readonly List<RegisterEventsDelegate> _subscribeEvents = new List<RegisterEventsDelegate>();
-        readonly List<RegisterEventsDelegate> _unsubscribeEvents = new List<RegisterEventsDelegate>();
-
-        private readonly Dictionary<Type, List<object>> _serverPendingSubscriptions =
-            new Dictionary<Type, List<object>>();
-
-        private readonly Dictionary<Type, List<object>> _clientPendingSubscriptions =
-            new Dictionary<Type, List<object>>();
+        private readonly NetworkSubscriptions _subscriptions = new();
 
         /// <summary>
         /// Event called when the network is started.
@@ -60,54 +52,6 @@ namespace PurrNet
         /// </summary>
         public event OnSubscribeSimpleDelegate onNetworkShutdownSimple;
 
-        bool _isSubscribed;
-
-        private void TriggerSubscribeEvents(bool asServer)
-        {
-            if (!_isSubscribed)
-            {
-                _isSubscribed = true;
-                onNetworkStartedSimple?.Invoke(this);
-            }
-
-            onNetworkStarted?.Invoke(this, asServer);
-
-            for (var i = 0; i < _subscribeEvents.Count; i++)
-            {
-                try
-                {
-                    _subscribeEvents[i](this, asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-        }
-
-        private void TriggerUnsubscribeEvents(bool asServer)
-        {
-            if (_isSubscribed)
-            {
-                _isSubscribed = false;
-                onNetworkShutdownSimple?.Invoke(this);
-            }
-
-            onNetworkShutdown?.Invoke(this, asServer);
-
-            for (var i = 0; i < _unsubscribeEvents.Count; i++)
-            {
-                try
-                {
-                    _unsubscribeEvents[i](this, asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-        }
-
         /// <summary>
         /// Register events to be called when the manager is initialized.
         /// This ensures the modules are present and ready to be used.
@@ -116,24 +60,7 @@ namespace PurrNet
         /// <param name="subscribe">Subscribe callback</param>
         /// <param name="unsubscribe">Unsubscribe callback</param>
         public void RegisterEvents(RegisterEventsDelegate subscribe, RegisterEventsDelegate unsubscribe)
-        {
-            if (subscribe != null)
-            {
-                bool serverConnected = serverState == ConnectionState.Connected;
-                bool clientConnected = clientState == ConnectionState.Connected;
-
-                _subscribeEvents.Add(subscribe);
-
-                if (serverConnected)
-                    subscribe(this, true);
-
-                if (clientConnected)
-                    subscribe(this, false);
-            }
-
-            if (unsubscribe != null)
-                _unsubscribeEvents.Add(unsubscribe);
-        }
+            => _subscriptions.Register(this, subscribe, unsubscribe);
 
         /// <summary>
         /// Unregister events from the manager.
@@ -141,13 +68,7 @@ namespace PurrNet
         /// <param name="subscribe">Subscribe callback</param>
         /// <param name="unsubscribe">Unsubscribe callback</param>
         public void UnregisterEvents(RegisterEventsDelegate subscribe, RegisterEventsDelegate unsubscribe)
-        {
-            if (subscribe != null)
-                _subscribeEvents.Remove(subscribe);
-
-            if (unsubscribe != null)
-                _unsubscribeEvents.Remove(unsubscribe);
-        }
+            => _subscriptions.Unregister(subscribe, unsubscribe);
 
         /// <summary>
         /// Register events to be called when the manager is initialized.
@@ -177,24 +98,7 @@ namespace PurrNet
         /// <typeparam name="T">The data type to broadcast</typeparam>
         [UsedImplicitly]
         public void Subscribe<T>(PlayerBroadcastDelegate<T> callback, bool asServer) where T : new()
-        {
-            var pendingDict = asServer ? _serverPendingSubscriptions : _clientPendingSubscriptions;
-            var type = typeof(T);
-
-            if (!pendingDict.TryGetValue(type, out var subscriptions))
-            {
-                subscriptions = new List<object>();
-                pendingDict[type] = subscriptions;
-            }
-
-            var subscription = new PendingSubscription<T>(callback);
-            subscriptions.Add(subscription);
-
-            if (TryGetModule(out PlayersBroadcaster broadcaster, asServer))
-            {
-                broadcaster.Subscribe(callback);
-            }
-        }
+            => _subscriptions.Subscribe(this, callback, asServer);
 
         /// <summary>
         /// Subscribe to a broadcast
@@ -209,39 +113,6 @@ namespace PurrNet
         }
 
         /// <summary>
-        /// A promoted server takes over the client's broadcaster, with the handlers that only asked for client messages.
-        /// </summary>
-        private void DropClientSubscriptions()
-        {
-            if (!TryGetModule(out PlayersBroadcaster broadcaster, true))
-                return;
-
-            foreach (var subscriptions in _clientPendingSubscriptions.Values)
-            {
-                foreach (var subscription in subscriptions)
-                    ((IPendingSubscription)subscription).Unsubscribe(broadcaster);
-            }
-        }
-
-        private void RenewSubscriptions(bool asServer)
-        {
-            if (!TryGetModule(out PlayersBroadcaster broadcaster, asServer))
-            {
-                return;
-            }
-
-            var pendingDict = asServer ? _serverPendingSubscriptions : _clientPendingSubscriptions;
-
-            foreach (var subscriptionList in pendingDict.Values)
-            {
-                foreach (var subscription in subscriptionList)
-                {
-                    ((IPendingSubscription)subscription).Subscribe(broadcaster);
-                }
-            }
-        }
-
-        /// <summary>
         /// Unsubscribe to a broadcast
         /// </summary>
         /// <param name="callback">The callback of the broadcast upon receiving data</param>
@@ -249,20 +120,7 @@ namespace PurrNet
         /// <typeparam name="T">The data type to broadcast</typeparam>
         [UsedImplicitly]
         public void Unsubscribe<T>(PlayerBroadcastDelegate<T> callback, bool asServer) where T : new()
-        {
-            var pendingDict = asServer ? _serverPendingSubscriptions : _clientPendingSubscriptions;
-            var type = typeof(T);
-
-            if (pendingDict.TryGetValue(type, out var subscriptions))
-            {
-                subscriptions.RemoveAll(s => ((PendingSubscription<T>)s).Callback == callback);
-            }
-
-            if (TryGetModule(out PlayersBroadcaster broadcaster, asServer))
-            {
-                broadcaster.Unsubscribe(callback);
-            }
-        }
+            => _subscriptions.Unsubscribe(this, callback, asServer);
 
         /// <summary>
         /// Unsubscribe from a broadcast
@@ -354,32 +212,6 @@ namespace PurrNet
 
             var broadcaster = GetModule<PlayersBroadcaster>(true);
             broadcaster.SendToAll(data, method);
-        }
-
-        private interface IPendingSubscription
-        {
-            void Subscribe(PlayersBroadcaster broadcaster);
-            void Unsubscribe(PlayersBroadcaster broadcaster);
-        }
-
-        private class PendingSubscription<T> : IPendingSubscription where T : new()
-        {
-            public PlayerBroadcastDelegate<T> Callback { get; }
-
-            public PendingSubscription(PlayerBroadcastDelegate<T> callback)
-            {
-                Callback = callback;
-            }
-
-            public void Subscribe(PlayersBroadcaster broadcaster)
-            {
-                broadcaster.Subscribe(Callback);
-            }
-
-            public void Unsubscribe(PlayersBroadcaster broadcaster)
-            {
-                broadcaster.Unsubscribe(Callback);
-            }
         }
     }
 }

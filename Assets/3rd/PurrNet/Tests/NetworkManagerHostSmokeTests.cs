@@ -165,6 +165,38 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator HostSubscriptionsPreserveRoleOrderAndReplayBroadcastsOnRestart()
+        {
+            var starts = new List<string>();
+            var received = new List<int>();
+            manager.onNetworkStartedSimple += _ => starts.Add("first");
+            manager.onNetworkStarted += (_, server) => starts.Add(server ? "server" : "client");
+            manager.RegisterEvents((_, server) => starts.Add(server ? "registered server" : "registered client"), null);
+
+            void Removed(PlayerID _, int value, bool server) => received.Add(-value);
+            manager.Subscribe<int>(Removed, true);
+            manager.Subscribe<int>((_, value, _) => received.Add(value), true);
+            manager.Subscribe<int>(Removed, true);
+            manager.Unsubscribe<int>(Removed, true);
+
+            for (int run = 1; run <= 2; run++)
+            {
+                starts.Clear();
+                manager.StartHost();
+                yield return WaitForHost("subscription replay");
+                CollectionAssert.AreEqual(new[] { "first", "server", "registered server", "client", "registered client" }, starts);
+                manager.SendToServer(run);
+                yield return WaitFor(manager, () => received.Count >= run, "server broadcast");
+                manager.StopClient();
+                manager.StopServer();
+                yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected &&
+                    manager.serverState == ConnectionState.Disconnected, "subscription cleanup");
+            }
+
+            CollectionAssert.AreEqual(new[] { 1, 2 }, received);
+        }
+
+        [UnityTest]
         public IEnumerator PromotionRosterRemovesReturningPlayersBeforeCallbacksAndSettlesOnce()
         {
             manager.StartHost();
