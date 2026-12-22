@@ -1,8 +1,6 @@
-using System.Collections.Generic;
 using JetBrains.Annotations;
 using PurrNet.Collections;
 using PurrNet.Logging;
-using PurrNet.Pooling;
 using UnityEngine;
 
 namespace PurrNet
@@ -12,20 +10,16 @@ namespace PurrNet
         [SerializeField, HideInInspector] private NetworkRules _networkRules;
         [SerializeField, HideInInspector] private NetworkVisibilityRuleSet _visitiblityRules;
 
-        private readonly PurrHashSet<PlayerID> _whitelist = new PurrHashSet<PlayerID>();
-
-        private readonly PurrHashSet<PlayerID> _blacklist = new PurrHashSet<PlayerID>();
-
         /// <summary>
         /// Whitelist of players that can interact with this identity.
         /// This doesn't block visibility for others but rather enforces visibility for these players.
         /// </summary>
-        [UsedImplicitly] public IReadonlyHashSet<PlayerID> whitelist => _whitelist;
+        [UsedImplicitly] public IReadonlyHashSet<PlayerID> whitelist => _observerState.whitelist;
 
         /// <summary>
         /// Blacklist of players that can't interact with this identity.
         /// </summary>
-        [UsedImplicitly] public IReadonlyHashSet<PlayerID> blacklist => _blacklist;
+        [UsedImplicitly] public IReadonlyHashSet<PlayerID> blacklist => _observerState.blacklist;
 
         public bool WhitelistPlayer(PlayerID player)
         {
@@ -36,7 +30,7 @@ namespace PurrNet
                 return false;
             }
 
-            if (_whitelist.Add(player))
+            if (_observerState.whitelist.Add(player))
             {
                 _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
@@ -53,7 +47,7 @@ namespace PurrNet
                 return false;
             }
 
-            if (_blacklist.Add(player))
+            if (_observerState.blacklist.Add(player))
             {
                 _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
@@ -70,7 +64,7 @@ namespace PurrNet
                 return false;
             }
 
-            if (_whitelist.Remove(player))
+            if (_observerState.whitelist.Remove(player))
             {
                 _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
@@ -87,7 +81,7 @@ namespace PurrNet
                 return false;
             }
 
-            if (_blacklist.Remove(player))
+            if (_observerState.blacklist.Remove(player))
             {
                 _subscriptions.MarkVisibilityDirty(this, player);
                 return true;
@@ -235,27 +229,27 @@ namespace PurrNet
 
         internal bool TryAddObserver(PlayerID player)
         {
-            if (_observerSet.Contains(player) || _pendingObservers?.Contains(player) == true)
+            if (_observerState.members.Contains(player) || _observerState.pending?.Contains(player) == true)
                 return false;
 
-            if (_observers.Count == 0 && networkManager)
+            if (_observerState.active.Count == 0 && networkManager)
             {
                 int players = networkManager.playerCount;
-                if (_observers.Capacity < players)
-                    _observers.Capacity = players;
+                if (_observerState.active.Capacity < players)
+                    _observerState.active.Capacity = players;
             }
 
-            _observers.Add(player);
-            _observerSet.Add(player);
+            _observerState.active.Add(player);
+            _observerState.members.Add(player);
             observersVersion++;
             return true;
         }
 
         internal bool TryRemoveObserver(PlayerID player)
         {
-            if (_observerSet.Remove(player))
+            if (_observerState.members.Remove(player))
             {
-                _observers.Remove(player);
+                _observerState.active.Remove(player);
                 observersVersion++;
                 return true;
             }
@@ -263,61 +257,34 @@ namespace PurrNet
             return TryRemovePendingObserver(player);
         }
 
-        /// <summary>
-        /// Marks a player that still has this GameObject through a sibling identity after this one
-        /// stopped observing them, so the removal isn't reported a second time when the object goes.
-        /// </summary>
-        internal void SetMutedObserver(PlayerID player, bool muted)
-        {
-            if (!muted)
-            {
-                _mutedObservers?.Remove(player);
-                return;
-            }
+        internal void SetMutedObserver(PlayerID player, bool muted) => _observerState.SetMuted(player, muted);
 
-            _mutedObservers ??= new List<PlayerID>();
-            if (!_mutedObservers.Contains(player))
-                _mutedObservers.Add(player);
-        }
-
-        internal bool TryRemoveMutedObserver(PlayerID player)
-        {
-            return _mutedObservers != null && _mutedObservers.Remove(player);
-        }
+        internal bool TryRemoveMutedObserver(PlayerID player) => _observerState.TryRemoveMuted(player);
 
         internal bool TryMoveObserverToPending(PlayerID player)
         {
-            if (!_observerSet.Remove(player))
+            if (!_observerState.members.Remove(player))
                 return false;
 
-            _observers.Remove(player);
+            _observerState.active.Remove(player);
             observersVersion++;
-            _pendingObservers ??= ListPool<PlayerID>.Instantiate();
-            _pendingObservers.Add(player);
+            _observerState.AddPending(player);
             return true;
         }
 
         internal bool TryPromotePendingObserver(PlayerID player)
         {
-            if (_pendingObservers == null || !_pendingObservers.Remove(player))
+            if (!_observerState.TryRemovePending(player))
                 return false;
 
-            ReleasePendingObserversIfEmpty();
-            if (_observerSet.Add(player))
+            if (_observerState.members.Add(player))
             {
-                _observers.Add(player);
+                _observerState.active.Add(player);
                 observersVersion++;
             }
             return true;
         }
 
-        internal bool TryRemovePendingObserver(PlayerID player)
-        {
-            if (_pendingObservers == null || !_pendingObservers.Remove(player))
-                return false;
-
-            ReleasePendingObserversIfEmpty();
-            return true;
-        }
+        internal bool TryRemovePendingObserver(PlayerID player) => _observerState.TryRemovePending(player);
     }
 }

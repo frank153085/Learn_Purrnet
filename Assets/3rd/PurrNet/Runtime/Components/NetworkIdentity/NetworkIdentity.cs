@@ -306,7 +306,7 @@ namespace PurrNet
 
         public bool isClient => isSpawned && networkManager.isClient;
 
-        public bool isClientAndObserving => isClient && _observerSet.Contains(localPlayerForced);
+        public bool isClientAndObserving => isClient && _observerState.members.Contains(localPlayerForced);
 
         public bool isHost => isSpawned && networkManager.isHost;
 
@@ -431,26 +431,21 @@ namespace PurrNet
         [UsedByIL]
         public PlayerID localPlayerForced => localPlayer ?? default;
 
-        private readonly List<PlayerID> _observers = new List<PlayerID>(4);
+        [NonSerialized] private IdentityObservers _observerState = new IdentityObservers(4);
 
-        // Mirrors _observers for membership checks, which run once per observer of every spawn.
-        private readonly HashSet<PlayerID> _observerSet = new HashSet<PlayerID>();
-        [System.NonSerialized] private List<PlayerID> _pendingObservers;
-        [System.NonSerialized] private List<PlayerID> _mutedObservers;
-
-        public IReadOnlyList<PlayerID> observers => _observers;
+        public IReadOnlyList<PlayerID> observers => _observerState.active;
 
         /// <summary>Goes up whenever <see cref="observers"/> changes.</summary>
         internal int observersVersion;
 
         internal IReadOnlyList<PlayerID> pendingObservers =>
-            _pendingObservers != null ? _pendingObservers : Array.Empty<PlayerID>();
+            _observerState.pending != null ? _observerState.pending : Array.Empty<PlayerID>();
 
-        internal bool hasPendingObservers => _pendingObservers is { Count: > 0 };
+        internal bool hasPendingObservers => _observerState.pending is { Count: > 0 };
 
-        internal bool pendingObserverStorageAllocated => _pendingObservers != null;
+        internal bool pendingObserverStorageAllocated => _observerState.pending != null;
 
-        public bool IsObserver(PlayerID player) => _observerSet.Contains(player);
+        public bool IsObserver(PlayerID player) => _observerState.members.Contains(player);
 
         internal bool TryGetSendTarget(PlayerID observer, bool skipOwner, out PlayerID target)
         {
@@ -466,25 +461,7 @@ namespace PurrNet
         }
 
         internal bool IsObserverOrPending(PlayerID player) =>
-            _observerSet.Contains(player) || _pendingObservers?.Contains(player) == true;
-
-        private void ReleasePendingObserversIfEmpty()
-        {
-            if (_pendingObservers is not { Count: 0 })
-                return;
-
-            ReleasePendingObservers();
-        }
-
-        private void ReleasePendingObservers()
-        {
-            if (_pendingObservers == null)
-                return;
-
-            var cached = _pendingObservers;
-            _pendingObservers = null;
-            ListPool<PlayerID>.Destroy(cached);
-        }
+            _observerState.members.Contains(player) || _observerState.pending?.Contains(player) == true;
 
         [UsedByIL, UsedImplicitly]
         public virtual void OnReceivedRpc(int id, RPCPacket packet, RPCInfo info, bool asServer) { }
@@ -881,9 +858,7 @@ namespace PurrNet
             isInPool = true;
             _wasEarlySpawned = false;
             isManualSpawn = false;
-            _whitelist.Clear();
-            _blacklist.Clear();
-            _mutedObservers?.Clear();
+            _observerState.ResetOverrides();
         }
 
         private void OnChildDespawned(NetworkIdentity networkIdentity)
@@ -1147,7 +1122,7 @@ namespace PurrNet
             finally
             {
                 InvalidateSiblingIdentities();
-                ReleasePendingObservers();
+                _observerState.ReleasePending();
             }
         }
 
@@ -1735,13 +1710,7 @@ namespace PurrNet
             }
         }
 
-        internal void ClearObservers()
-        {
-            _observers.Clear();
-            _observerSet.Clear();
-            observersVersion++;
-            ReleasePendingObservers();
-        }
+        internal void ClearObservers() => _observerState.Clear(ref observersVersion);
 
         public void SetID(NetworkID networkID)
         {
