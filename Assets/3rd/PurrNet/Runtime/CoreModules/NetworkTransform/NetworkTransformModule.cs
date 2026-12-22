@@ -427,11 +427,7 @@ namespace PurrNet.Modules
 
             using var decodeScope = _decodeUnreliableMarker.Auto();
 
-            bool oldAckInit = stream.ackInit;
-            ushort oldLatestSeq = stream.latestSeq;
-            long oldLatestOrder = stream.latestOrder;
-            uint oldAckBits = stream.ackBits;
-            bool oldAckDirty = stream.ackDirty;
+            var window = new ReceiveWindow(stream);
 
             if (!MarkReceived(stream, data.seq, out var packetOrder))
                 return;
@@ -447,53 +443,14 @@ namespace PurrNet.Modules
                 long packetEndLong = packet.positionInBits + data.packet.length * 8L;
                 if (packetEndLong > int.MaxValue)
                     return;
-                int packetEnd = (int)packetEndLong;
-
-                int ntCount = default;
-                int lastDist = 0;
-                NetworkID lastNid = default;
-                PackedInt lastLen = default;
-
-                Packer<int>.Read(packet, ref ntCount);
-
-                // Every entry consumes at least one body bit in addition to its framing.
-                // This rejects hostile counts before they can turn a tiny packet into a long loop.
-                if (ntCount < 0 || ntCount > packetEnd - packet.positionInBits)
+                var reader = new DeltaReader(packet, (int)packetEndLong);
+                if (!reader.TryReadCount(out int ntCount))
                     return;
 
-                for (var i = 0; i < ntCount; i++)
+                for (int i = 0; i < ntCount; i++)
                 {
-                    PackedInt length = default;
-                    DeltaPacker<PackedInt>.Read(packet, lastLen, ref length);
-                    lastLen = length;
-                    DeltaPacker<NetworkID>.Read(packet, lastNid, ref lastNid);
-
-                    int bodyStart = packet.positionInBits;
-                    if (!IsValidEntryBounds(bodyStart, length.value, packetEnd))
-                        return;
-                    int bodyEnd = bodyStart + length.value;
-
-                    // The abs/gen/dist header is fixed-layout and MUST be consumed even for entries
-                    // that get skipped: the dist chain is cross-entry decoder state.
-                    bool isAbsolute = packet.ReadBits(1) == 1;
-                    byte gen = default;
-                    int dist = 0;
-
-                    if (isAbsolute)
-                    {
-                        Packer<byte>.Read(packet, ref gen);
-                    }
-                    else if (packet.ReadBits(1) == 1)
-                    {
-                        dist = lastDist;
-                    }
-                    else
-                    {
-                        dist = (int)packet.ReadBits(NTUnreliable.DISTANCE_BITS) + 1;
-                        lastDist = dist;
-                    }
-
-                    if (packet.positionInBits > bodyEnd)
+                    if (!reader.TryReadHeader(out var lastNid, out int bodyEnd, out bool isAbsolute,
+                            out byte gen, out int dist))
                         return;
 
                     bool recorded = false;
@@ -593,32 +550,7 @@ namespace PurrNet.Modules
                     packet.SetBitPosition(bodyEnd);
                 }
 
-                if (data.patch)
-                {
-                    stream.hasPatches = true;
-                    stream.lastPatchTick = data.tick;
-                }
-
-                if (data.repair)
-                    stream.sendsRepairs = true;
-
-                for (int i = 0; i < decoded.Count; i++)
-                {
-                    var entry = decoded[i];
-                    var history = entry.transform.unreliableRecvHistory ??= new NTRecvHistory();
-                    history.Store(entry.tick, entry.state, entry.velocity, entry.gen, data.patch);
-
-                    if (data.patch && stream.pendingNacks.TryGetValue(entry.nid, out var nackTick) &&
-                        nackTick == entry.tick)
-                        stream.pendingNacks.Remove(entry.nid);
-                }
-
-                ref var slot = ref stream.ring[data.seq % NTUnreliable.RING_SIZE];
-                slot = new NTUnreliableSlot { used = true, seq = data.seq };
-                stream.ackDirty = true;
-                stream.packetsSinceAck++;
-                if (NTUnreliable.IsAnchorTick(data.tick))
-                    stream.anchorUnacked = true;
+                CommitDecodedPacket(stream, data, decoded);
                 committed = true;
             }
             catch (System.Exception exception) when (exception is System.IndexOutOfRangeException or
@@ -634,13 +566,7 @@ namespace PurrNet.Modules
                     ListPool<NTUnreliableEntry>.Destroy(decoded);
 
                 if (!committed)
-                {
-                    stream.ackInit = oldAckInit;
-                    stream.latestSeq = oldLatestSeq;
-                    stream.latestOrder = oldLatestOrder;
-                    stream.ackBits = oldAckBits;
-                    stream.ackDirty = oldAckDirty;
-                }
+                    window.Restore(stream);
             }
 
             // Only sample the clock offset from packets that decoded cleanly — the
