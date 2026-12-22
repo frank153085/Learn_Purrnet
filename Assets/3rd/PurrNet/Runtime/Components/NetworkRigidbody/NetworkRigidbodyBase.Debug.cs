@@ -25,9 +25,9 @@ namespace PurrNet
 
             if (!amIController && isSpawned)
             {
-                if (!TryToWorldPosition(_targetPosition, _targetParent, _targetPositionFrame, out var worldTargetPos))
+                if (!TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos))
                     return;
-                Quaternion worldTargetRot = ToWorldRotation(_targetRotation, _targetParent);
+                Quaternion worldTargetRot = ToWorldRotation(_target.rotation, _target.parent);
 
                 Gizmos.color = new Color(1f, 1f, 1f, 0.3f);
                 if (TryToWorldPosition(_latestRawSnapshotPos, _latestRawSnapshotParent, _latestRawSnapshotFrame, out var rawPosition))
@@ -51,8 +51,8 @@ namespace PurrNet
             if (!hasBody || !isSpawned || IsController(_ownerAuth))
                 return;
 
-            if (!TryToWorldPosition(_prePredictionTarget, _targetParent, _targetPositionFrame, out var worldPrePred) ||
-                !TryToWorldPosition(_targetPosition, _targetParent, _targetPositionFrame, out var worldTargetPos))
+            if (!TryToWorldPosition(_prePredictionTarget, _target.parent, _target.positionFrame, out var worldPrePred) ||
+                !TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos))
                 return;
 
             Gizmos.color = Color.yellow;
@@ -97,9 +97,9 @@ namespace PurrNet
             screenPos.y = Screen.height - screenPos.y;
 
             bool amIController = IsController(_ownerAuth);
-            bool targetAvailable = TryToWorldPosition(_targetPosition, _targetParent, _targetPositionFrame, out var worldTargetPos);
+            bool targetAvailable = TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos);
             float posError = targetAvailable ? GetPositionError(worldTargetPos) : 0f;
-            float rotError = targetAvailable ? Quaternion.Angle(bodyRotation, NormalizeQuaternion(ToWorldRotation(_targetRotation, _targetParent))) : 0f;
+            float rotError = targetAvailable ? Quaternion.Angle(bodyRotation, NormalizeQuaternion(ToWorldRotation(_target.rotation, _target.parent))) : 0f;
             float velocityMagnitude = GetLinearVelocity().magnitude;
 
             double bufferSpan = 0;
@@ -129,7 +129,7 @@ namespace PurrNet
                           $"Rot Error: {(targetAvailable ? $"{rotError:F1}deg" : "Unavailable")}\n" +
                           $"Ratio: {ratio:F3}\n" +
                           $"Velocity: {velocityMagnitude:F2}\n" +
-                          $"Correcting: {(amIController ? "-" : _lastCorrectionReason)}\n" +
+                          $"Correcting: {(amIController ? "-" : _correction.lastReason)}\n" +
                           $"---\n" +
                           $"Buffer: {_snapshots.count}/{RigidbodySnapshotBuffer.Capacity}\n" +
                           $"Sample: {FormatBufferSampleMode()}\n" +

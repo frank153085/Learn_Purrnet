@@ -274,7 +274,6 @@ namespace PurrNet
         private const float SETTLED_ANGULAR_SPEED_SQR = 0.01f;
         private const float ROTATION_STALL_MIN_ERROR = 20f;
         private const float ROTATION_RECOVERY_DEGREES_PER_SECOND = 540f;
-        private const float ROTATION_RECOVERY_MAX_DURATION = 2f;
         private const float SETTLE_SERVO_CLOSING_TIME = 0.5f;
         private const float SETTLE_SERVO_MAX_SPEED = 1.5f;
         private const float SETTLE_SERVO_MAX_ANGULAR = 4f;
@@ -283,30 +282,11 @@ namespace PurrNet
         private const float SETTLE_SERVO_ENGAGE_ANGULAR = 3f;
         private const float SETTLE_SERVO_ROTATION_EPSILON = 0.25f;
         [NonSerialized] private RigidbodySnapshotBuffer _snapshots = RigidbodySnapshotBuffer.Create();
-
-        private double3 _targetPosition;
-        private RigidbodyPositionFrame _targetPositionFrame = RigidbodyPositionFrame.World;
-        private Quaternion _targetRotation = Quaternion.identity;
-        private Vector3 _targetLinearVelocity;
-        private Vector3 _targetAngularVelocity;
-        /// <summary>Parent required by a ParentLocal target, even if Unity later destroys it.</summary>
-        private Transform _targetParent;
-
-        private double3 _lastSyncedPosition;
-        private Quaternion _lastSyncedRotation;
-        private Vector3 _lastSyncedLinearVelocity;
-        private Vector3 _lastSyncedAngularVelocity;
-        private Transform _lastSyncedParent;
-        private bool _lastSyncedWasSettled;
-
-        private bool _hasPendingTeleport;
+        [NonSerialized] private RigidbodySyncTarget _target = RigidbodySyncTarget.Create();
+        [NonSerialized] private RigidbodySendState _send = RigidbodySendState.Create();
+        [NonSerialized] private RigidbodyCorrectionState _correction = RigidbodyCorrectionState.Create();
         private bool _isIgnoringParentChanges;
 
-        private double _forceSyncWindowEndTime = double.NegativeInfinity;
-        private bool _forceSyncOneShot;
-        private bool _wasInForceSyncWindow;
-
-        private string _lastCorrectionReason = "No";
         private double3 _latestRawSnapshotPos;
         private RigidbodyPositionFrame _latestRawSnapshotFrame = RigidbodyPositionFrame.World;
         private Transform _latestRawSnapshotParent;
@@ -347,11 +327,6 @@ namespace PurrNet
         private double _lastLogTime;
         private float _predictionOffset;
 
-        private float _stallSettledTimer;
-        private float _rotationStallTimer;
-        private float _rotationRecoveryRemaining;
-        private bool _settleServoActive;
-
         /// <summary>
         /// Process-wide fallback used when a NetworkRigidbody has no runtime override
         /// and no sibling component implementing <see cref="INetworkRigidbodyPositionTransform"/>.
@@ -363,9 +338,6 @@ namespace PurrNet
         private bool _positionTransformExplicit;
 
         private NetworkIdentity _softParent;
-
-        private RigidbodySettingsData _lastBroadcastSettings;
-        private bool _hasBroadcastSettings;
 
         internal static double clockSkewForTests;
 
@@ -397,23 +369,13 @@ namespace PurrNet
             var linVel = ReadLinearVelocity(parentTrs);
             var angVel = ReadAngularVelocity(parentTrs);
 
-            _targetPosition = pos;
-            _targetRotation = rot;
-            _targetLinearVelocity = linVel;
-            _targetAngularVelocity = angVel;
-            _targetParent = parentTrs;
-            _targetPositionFrame = GetPositionFrame(parentTrs);
-
-            _lastSyncedPosition = pos;
-            _lastSyncedRotation = rot;
-            _lastSyncedLinearVelocity = linVel;
-            _lastSyncedAngularVelocity = angVel;
-            _lastSyncedParent = parentTrs;
-            _lastSyncedWasSettled = IsSettledForSync();
+            _target.Set(pos, rot, linVel, angVel, parentTrs, GetPositionFrame(parentTrs));
+            _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
+            _send.wasSettled = IsSettledForSync();
 
             _latestRawSnapshotPos = pos;
             _latestRawSnapshotParent = parentTrs;
-            _latestRawSnapshotFrame = _targetPositionFrame;
+            _latestRawSnapshotFrame = _target.positionFrame;
             ClearBuffer();
 
             EnsureSettingsInstance();
@@ -471,7 +433,7 @@ namespace PurrNet
             _positionTransformExplicit = false;
             _softParent = null;
             ClearParentBodyCache();
-            _hasBroadcastSettings = false;
+            _send.ForgetSettings();
             ResetStateOrdering();
         }
 
@@ -502,9 +464,7 @@ namespace PurrNet
             if (oldOwner == localPlayer && newOwner != localPlayer)
             {
                 ClearBuffer();
-                _forceSyncOneShot = false;
-                _forceSyncWindowEndTime = double.NegativeInfinity;
-                _wasInForceSyncWindow = false;
+                _send.ResetForceSyncWindow();
             }
         }
 
@@ -522,22 +482,22 @@ namespace PurrNet
 
         private RigidbodyStateData CaptureTargetState()
         {
-            if (!IsPositionFrameAvailable(_targetPositionFrame, _targetParent))
+            if (!IsPositionFrameAvailable(_target.positionFrame, _target.parent))
                 return CaptureCurrentState();
 
-            var parentIdentity = _targetParent ? _targetParent.GetComponent<NetworkIdentity>() : null;
+            var parentIdentity = _target.parent ? _target.parent.GetComponent<NetworkIdentity>() : null;
             var isSoft = parentIdentity && _softParent == parentIdentity;
 
-            var frame = _targetPositionFrame;
+            var frame = _target.positionFrame;
 
             return new RigidbodyStateData
             {
-                position = frame == RigidbodyPositionFrame.Absolute ? default : (CompressedVector3)ToV3(_targetPosition),
-                absolutePosition = frame == RigidbodyPositionFrame.Absolute ? _targetPosition : default,
+                position = frame == RigidbodyPositionFrame.Absolute ? default : (CompressedVector3)ToV3(_target.position),
+                absolutePosition = frame == RigidbodyPositionFrame.Absolute ? _target.position : default,
                 positionFrame = frame,
-                rotation = _targetRotation,
-                linearVelocity = _targetLinearVelocity,
-                angularVelocity = _targetAngularVelocity,
+                rotation = _target.rotation,
+                linearVelocity = _target.linearVelocity,
+                angularVelocity = _target.angularVelocity,
                 parent = parentIdentity,
                 isSoftParent = isSoft,
                 time = clockNow
@@ -574,18 +534,8 @@ namespace PurrNet
             var linVel = ReadLinearVelocity(parentTrs);
             var angVel = ReadAngularVelocity(parentTrs);
 
-            _targetPosition = pos;
-            _targetRotation = rot;
-            _targetLinearVelocity = linVel;
-            _targetAngularVelocity = angVel;
-            _targetParent = parentTrs;
-            _targetPositionFrame = wireFrame;
-
-            _lastSyncedPosition = pos;
-            _lastSyncedRotation = rot;
-            _lastSyncedLinearVelocity = linVel;
-            _lastSyncedAngularVelocity = angVel;
-            _lastSyncedParent = parentTrs;
+            _target.Set(pos, rot, linVel, angVel, parentTrs, wireFrame);
+            _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
 
             _latestRawSnapshotPos = pos;
             _latestRawSnapshotParent = parentTrs;
@@ -668,7 +618,7 @@ namespace PurrNet
             var parentIdentity = GetSyncParentIdentity();
             var parentTrs = parentIdentity ? parentIdentity.transform : null;
             bool isSettled = IsSettledForSync();
-            bool shouldSendSettledState = isSettled && !_lastSyncedWasSettled;
+            bool shouldSendSettledState = isSettled && !_send.wasSettled;
 
             if (!isInForceSyncWindow && !shouldSendSettledState && !HasStateChanged(parentTrs) && !ShouldSyncWhenStopped())
                 return;
@@ -694,12 +644,7 @@ namespace PurrNet
             var linVel = zeroVelocities ? Vector3.zero : ReadLinearVelocity(parentTrs);
             var angVel = zeroVelocities ? Vector3.zero : ReadAngularVelocity(parentTrs);
 
-            _targetPosition = pos;
-            _targetRotation = rot;
-            _targetLinearVelocity = linVel;
-            _targetAngularVelocity = angVel;
-            _targetParent = parentTrs;
-            _targetPositionFrame = wireFrame;
+            _target.Set(pos, rot, linVel, angVel, parentTrs, wireFrame);
 
             var stateData = new RigidbodyStateData
             {
@@ -722,12 +667,9 @@ namespace PurrNet
             if (!sent)
                 return;
 
-            _lastSyncedPosition = pos;
-            _lastSyncedRotation = rot;
-            _lastSyncedLinearVelocity = linVel;
-            _lastSyncedAngularVelocity = angVel;
-            _lastSyncedParent = parentTrs;
-            _lastSyncedWasSettled = IsSettledState(linVel, angVel);
+            // A local RPC callback may already have changed the live target.
+            _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
+            _send.wasSettled = IsSettledState(linVel, angVel);
         }
 
         private bool SendUnreliableState(RigidbodyStateData stateData)
@@ -764,16 +706,16 @@ namespace PurrNet
 
         private void NonControllerTick()
         {
-            if (_hasPendingTeleport)
+            if (_correction.hasPendingTeleport)
                 return;
 
             SampleBuffer();
-            _prePredictionTarget = _targetPosition;
+            _prePredictionTarget = _target.position;
 
             if (_predictionFactor > 0f)
             {
                 float compensation = interpolationDelay * _predictionFactor;
-                _targetPosition += ToD3(_targetLinearVelocity * compensation);
+                _target.position += ToD3(_target.linearVelocity * compensation);
                 _predictionOffset = compensation;
             }
             else
@@ -784,22 +726,22 @@ namespace PurrNet
 
         private void FixedUpdate()
         {
-            if (!isFullySpawned || IsController(_ownerAuth) || _hasPendingTeleport)
+            if (!isFullySpawned || IsController(_ownerAuth) || _correction.hasPendingTeleport)
                 return;
 
             if (!hasBody)
                 return;
 
-            if (!IsPositionFrameAvailable(_targetPositionFrame, _targetParent))
+            if (!IsPositionFrameAvailable(_target.positionFrame, _target.parent))
             {
-                _lastCorrectionReason = "Waiting for valid position frame";
+                _correction.lastReason = "Waiting for valid position frame";
                 return;
             }
             // Keep non-finite converter output in the existing correction validation below.
-            TryToWorldPosition(_targetPosition, _targetParent, _targetPositionFrame, out var worldTargetPos);
-            Quaternion worldTargetRot = ToWorldRotation(_targetRotation, _targetParent);
-            Vector3 worldTargetLinVel = ToWorldLinearVelocity(_targetLinearVelocity, _targetParent, worldTargetPos);
-            Vector3 worldTargetAngVel = ToWorldAngularVelocity(_targetAngularVelocity, _targetParent);
+            TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos);
+            Quaternion worldTargetRot = ToWorldRotation(_target.rotation, _target.parent);
+            Vector3 worldTargetLinVel = ToWorldLinearVelocity(_target.linearVelocity, _target.parent, worldTargetPos);
+            Vector3 worldTargetAngVel = ToWorldAngularVelocity(_target.angularVelocity, _target.parent);
 
             if (!TryGetCorrectionErrors(
                     worldTargetPos,
@@ -816,9 +758,9 @@ namespace PurrNet
 
             if (IsRestingAtSettledTarget(in ctx))
             {
-                _lastCorrectionReason = "No (Settled)";
-                _stallSettledTimer = 0f;
-                _settleServoActive = false;
+                _correction.lastReason = "No (Settled)";
+                _correction.stallSettledTimer = 0f;
+                _correction.settleServoActive = false;
                 return;
             }
 
@@ -831,7 +773,7 @@ namespace PurrNet
             {
                 if (_settingsInstance.ShouldTeleport(in ctx))
                 {
-                    _lastCorrectionReason = "Hard (Distance)";
+                    _correction.lastReason = "Hard (Distance)";
                     _settingsInstance.ApplyHardCorrection(in ctx);
                     _settingsInstance.OnReset(in ctx);
                     RaiseTeleportCorrection(in ctx);
@@ -841,7 +783,7 @@ namespace PurrNet
                 bool hardSnapRotation = !rotationRecovery && _settingsInstance.ShouldSnapRotation(in ctx);
                 if (hardSnapRotation)
                 {
-                    _lastCorrectionReason = "Hard (Rotation)";
+                    _correction.lastReason = "Hard (Rotation)";
                     MoveBodyRotation(NormalizeQuaternion(worldTargetRot));
                     SetAngularVelocity(worldTargetAngVel);
                     _settingsInstance.OnReset(in ctx);
@@ -854,25 +796,25 @@ namespace PurrNet
 
                 if (rotationRecovery)
                 {
-                    _lastCorrectionReason = "Rotation (Stall Recovery)";
+                    _correction.lastReason = "Rotation (Stall Recovery)";
                 }
                 else if (!hardSnapRotation)
                 {
                     bool correctingRot = _settingsInstance.ShouldCorrectRotation(in ctx);
-                    _lastCorrectionReason = correctingRot
+                    _correction.lastReason = correctingRot
                         ? "Position+Rotation (Override)"
                         : positionError > 0.001f ? "Position (Override)" : "No";
                 }
                 else if (positionError > 0.001f)
                 {
-                    _lastCorrectionReason = "Hard (Rotation) + Position";
+                    _correction.lastReason = "Hard (Rotation) + Position";
                 }
             }
             else
             {
                 if (positionError >= _hardSnapDistance)
                 {
-                    _lastCorrectionReason = "Hard (Distance)";
+                    _correction.lastReason = "Hard (Distance)";
                     HardCorrect(worldTargetPos, worldTargetRot, worldTargetLinVel, worldTargetAngVel);
                     RaiseTeleportCorrection(in ctx);
                     return;
@@ -888,7 +830,7 @@ namespace PurrNet
                                       && rotationError > snapAngle;
                 if (hardSnapRotation)
                 {
-                    _lastCorrectionReason = "Hard (Rotation)";
+                    _correction.lastReason = "Hard (Rotation)";
                     MoveBodyRotation(NormalizeQuaternion(worldTargetRot));
                     SetAngularVelocity(_resetAngularVelocityOnSnap ? Vector3.zero : worldTargetAngVel);
                 }
@@ -899,7 +841,7 @@ namespace PurrNet
                                              && _acceptableRotationError >= 0
                                              && rotationError > _acceptableRotationError));
 
-                _lastCorrectionReason = rotationRecovery
+                _correction.lastReason = rotationRecovery
                     ? "Rotation (Stall Recovery)"
                     : hardSnapRotation
                         ? (positionError > 0.001f ? "Hard (Rotation) + Position" : "Hard (Rotation)")
@@ -918,8 +860,8 @@ namespace PurrNet
             if (!CanApplyDynamicMotion())
                 return false;
 
-            if (_targetLinearVelocity.sqrMagnitude > SETTLED_LINEAR_SPEED_SQR
-                || _targetAngularVelocity.sqrMagnitude > SETTLED_ANGULAR_SPEED_SQR)
+            if (_target.linearVelocity.sqrMagnitude > SETTLED_LINEAR_SPEED_SQR
+                || _target.angularVelocity.sqrMagnitude > SETTLED_ANGULAR_SPEED_SQR)
                 return false;
 
             if ((GetLinearVelocity() - ctx.targetLinearVelocity).sqrMagnitude > SETTLED_LINEAR_SPEED_SQR
@@ -939,12 +881,12 @@ namespace PurrNet
         {
             if (!_hardSnapOnStall || _stallRecoveryDelay < 0f || !CanApplyDynamicMotion())
             {
-                _stallSettledTimer = 0f;
+                _correction.stallSettledTimer = 0f;
                 return false;
             }
 
-            bool targetSettled = _targetLinearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
-                              && _targetAngularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
+            bool targetSettled = _target.linearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
+                              && _target.angularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
 
             bool bodySettled = (GetLinearVelocity() - ctx.targetLinearVelocity).sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
                             && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
@@ -957,19 +899,14 @@ namespace PurrNet
 
             if (!targetSettled || !bodySettled || !poseMismatch)
             {
-                _stallSettledTimer = 0f;
+                _correction.stallSettledTimer = 0f;
                 return false;
             }
 
-            _stallSettledTimer += Time.fixedDeltaTime;
-            if (_stallSettledTimer < _stallRecoveryDelay)
+            if (!_correction.TickSettledStall(Time.fixedDeltaTime, _stallRecoveryDelay))
                 return false;
 
-            _stallSettledTimer = 0f;
-            _rotationStallTimer = 0f;
-            _rotationRecoveryRemaining = 0f;
-            _settleServoActive = false;
-            _lastCorrectionReason = "Hard (Settled Stall)";
+            _correction.lastReason = "Hard (Settled Stall)";
 
             if (_settingsInstance != null)
             {
@@ -989,15 +926,15 @@ namespace PurrNet
         {
             if (_stallRecoveryDelay < 0f || !CanApplyDynamicMotion())
             {
-                _settleServoActive = false;
+                _correction.settleServoActive = false;
                 return;
             }
 
-            bool targetSettled = _targetLinearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
-                              && _targetAngularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
+            bool targetSettled = _target.linearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
+                              && _target.angularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
             if (!targetSettled)
             {
-                _settleServoActive = false;
+                _correction.settleServoActive = false;
                 return;
             }
 
@@ -1016,27 +953,27 @@ namespace PurrNet
 
             if (positionDone && rotationDone)
             {
-                _settleServoActive = false;
+                _correction.settleServoActive = false;
                 return;
             }
 
-            if (!_settleServoActive)
+            if (!_correction.settleServoActive)
             {
                 if (relativeVelocity.magnitude > SETTLE_SERVO_ENGAGE_SPEED
                     || relativeAngularVelocity.magnitude > SETTLE_SERVO_ENGAGE_ANGULAR)
                     return;
 
-                _settleServoActive = true;
+                _correction.settleServoActive = true;
             }
             else if (relativeVelocity.magnitude > SETTLE_SERVO_ENGAGE_SPEED + SETTLE_SERVO_MAX_SPEED
                      || relativeAngularVelocity.magnitude > SETTLE_SERVO_ENGAGE_ANGULAR + SETTLE_SERVO_MAX_ANGULAR)
             {
-                _settleServoActive = false;
+                _correction.settleServoActive = false;
                 return;
             }
 
             float blend = Mathf.Clamp01(Time.fixedDeltaTime / SETTLE_SERVO_RESPONSE);
-            _lastCorrectionReason = "Settle Servo";
+            _correction.lastReason = "Settle Servo";
 
             if (!positionDone)
             {
@@ -1066,38 +1003,27 @@ namespace PurrNet
         {
             if (_stallRecoveryDelay < 0f || !CanApplyDynamicMotion() || ctx.useKinematicRotation || _acceptableRotationError < 0f)
             {
-                _rotationStallTimer = 0f;
-                _rotationRecoveryRemaining = 0f;
+                _correction.ResetRotationRecovery();
                 return false;
             }
 
-            if (_rotationRecoveryRemaining <= 0f)
+            if (_correction.rotationRecoveryRemaining <= 0f)
             {
                 bool rotationStalled = ctx.rotationError > ROTATION_STALL_MIN_ERROR
                     && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
 
                 if (!rotationStalled)
                 {
-                    _rotationStallTimer = 0f;
+                    _correction.rotationStallTimer = 0f;
                     return false;
                 }
 
-                _rotationStallTimer += Time.fixedDeltaTime;
-                if (_rotationStallTimer < _stallRecoveryDelay)
+                if (!_correction.TickRotationStall(Time.fixedDeltaTime, _stallRecoveryDelay))
                     return false;
-
-                _rotationStallTimer = 0f;
-                _rotationRecoveryRemaining = ROTATION_RECOVERY_MAX_DURATION;
             }
 
-            _rotationRecoveryRemaining -= Time.fixedDeltaTime;
-
-            float rotationEpsilon = Mathf.Max(_acceptableRotationError, 1f);
-            if (ctx.rotationError <= rotationEpsilon || _rotationRecoveryRemaining <= 0f)
-            {
-                _rotationRecoveryRemaining = 0f;
+            if (!_correction.TickRotationRecovery(Time.fixedDeltaTime, ctx.rotationError, _acceptableRotationError))
                 return false;
-            }
 
             var step = Quaternion.RotateTowards(
                 bodyRotation,
@@ -1202,15 +1128,7 @@ namespace PurrNet
         private void ClearBuffer()
         {
             _snapshots.Clear();
-            ResetCorrectionTimers();
-        }
-
-        private void ResetCorrectionTimers()
-        {
-            _stallSettledTimer = 0f;
-            _rotationStallTimer = 0f;
-            _rotationRecoveryRemaining = 0f;
-            _settleServoActive = false;
+            _correction.ResetTimers();
         }
 
         private void PushSnapshot(RigidbodyStateData data, bool orderAlreadyAccepted = false)
@@ -1260,7 +1178,7 @@ namespace PurrNet
 
                 _snapshots.DiscardThrough(i);
                 if (_snapshots.count == 0)
-                    ResetCorrectionTimers();
+                    _correction.ResetTimers();
                 _bufferSampleModeKind = BufferSampleModeKind.WaitingForValidPositionFrame;
                 break;
             }
@@ -1275,7 +1193,7 @@ namespace PurrNet
 
             if (_snapshots.count == 1)
             {
-                AdoptSnapshot(_snapshots[0]);
+                _target.Adopt(_snapshots[0]);
                 _bufferSampleModeKind = BufferSampleModeKind.Single;
                 return;
             }
@@ -1287,7 +1205,7 @@ namespace PurrNet
 
             if (renderTime <= oldest.time)
             {
-                AdoptSnapshot(oldest);
+                _target.Adopt(oldest);
                 _bufferSampleModeKind = BufferSampleModeKind.ClampOld;
                 return;
             }
@@ -1299,12 +1217,12 @@ namespace PurrNet
                 float extrapolationTime = Mathf.Min(overshoot, maxExtrapolation);
                 bool clamped = overshoot > maxExtrapolation;
 
-                _targetPosition = newest.position + ToD3(newest.linearVelocity * extrapolationTime);
-                _targetRotation = IntegrateRotation(newest.rotation, GetExtrapolationAngularVelocity(newest), extrapolationTime);
-                _targetLinearVelocity = clamped ? Vector3.zero : newest.linearVelocity;
-                _targetAngularVelocity = clamped ? Vector3.zero : newest.angularVelocity;
-                _targetParent = newest.parent;
-                _targetPositionFrame = newest.positionFrame;
+                _target.position = newest.position + ToD3(newest.linearVelocity * extrapolationTime);
+                _target.rotation = IntegrateRotation(newest.rotation, GetExtrapolationAngularVelocity(newest), extrapolationTime);
+                _target.linearVelocity = clamped ? Vector3.zero : newest.linearVelocity;
+                _target.angularVelocity = clamped ? Vector3.zero : newest.angularVelocity;
+                _target.parent = newest.parent;
+                _target.positionFrame = newest.positionFrame;
                 _bufferSampleModeKind = clamped ? BufferSampleModeKind.ExtrapClamped : BufferSampleModeKind.Extrap;
                 _bufferSampleModeParam = overshoot;
                 _predictionOffset = extrapolationTime;
@@ -1321,7 +1239,7 @@ namespace PurrNet
                     float span = (float)(b.time - a.time);
                     if (span < 0.0001f)
                     {
-                        AdoptSnapshot(b);
+                        _target.Adopt(b);
                         return;
                     }
 
@@ -1336,7 +1254,7 @@ namespace PurrNet
                 }
             }
 
-            AdoptSnapshot(newest);
+            _target.Adopt(newest);
         }
 
         /// <summary>
@@ -1403,16 +1321,6 @@ namespace PurrNet
             return Quaternion.AngleAxis(magnitude * time * Mathf.Rad2Deg, angularVelocity / magnitude) * rotation;
         }
 
-        private void AdoptSnapshot(TimestampedSnapshot snap)
-        {
-            _targetPosition = snap.position;
-            _targetRotation = snap.rotation;
-            _targetLinearVelocity = snap.linearVelocity;
-            _targetAngularVelocity = snap.angularVelocity;
-            _targetParent = snap.parent;
-            _targetPositionFrame = snap.positionFrame;
-        }
-
         private void HermiteInterpolate(TimestampedSnapshot a, TimestampedSnapshot b, float dt, float t)
         {
             float t2 = t * t;
@@ -1425,16 +1333,16 @@ namespace PurrNet
 
             if (a.parent == b.parent && a.positionFrame == b.positionFrame)
             {
-                _targetPosition = h00 * a.position
-                                + ToD3(a.linearVelocity * (h10 * dt))
-                                + h01 * b.position
-                                + ToD3(b.linearVelocity * (h11 * dt));
+                _target.position = h00 * a.position
+                                 + ToD3(a.linearVelocity * (h10 * dt))
+                                 + h01 * b.position
+                                 + ToD3(b.linearVelocity * (h11 * dt));
 
-                _targetLinearVelocity = Vector3.Lerp(a.linearVelocity, b.linearVelocity, t);
-                _targetRotation = Quaternion.Slerp(a.rotation, b.rotation, t);
-                _targetAngularVelocity = ResolveInterpolatedAngularVelocity(a, b, dt, t);
-                _targetParent = a.parent;
-                _targetPositionFrame = a.positionFrame;
+                _target.linearVelocity = Vector3.Lerp(a.linearVelocity, b.linearVelocity, t);
+                _target.rotation = Quaternion.Slerp(a.rotation, b.rotation, t);
+                _target.angularVelocity = ResolveInterpolatedAngularVelocity(a, b, dt, t);
+                _target.parent = a.parent;
+                _target.positionFrame = a.positionFrame;
             }
             else
             {
@@ -1452,13 +1360,13 @@ namespace PurrNet
                                     + aWorldLinVel * (h10 * dt)
                                     + h01 * bWorldPos
                                     + bWorldLinVel * (h11 * dt);
-                _targetPosition = WorldToSyncNoParent(worldResult);
+                _target.position = WorldToSyncNoParent(worldResult);
 
-                _targetLinearVelocity = Vector3.Lerp(aWorldLinVel, bWorldLinVel, t);
-                _targetRotation = Quaternion.Slerp(aWorldRot, bWorldRot, t);
-                _targetAngularVelocity = Vector3.Lerp(aWorldAngVel, bWorldAngVel, t);
-                _targetParent = null;
-                _targetPositionFrame = GetPositionFrame(null);
+                _target.linearVelocity = Vector3.Lerp(aWorldLinVel, bWorldLinVel, t);
+                _target.rotation = Quaternion.Slerp(aWorldRot, bWorldRot, t);
+                _target.angularVelocity = Vector3.Lerp(aWorldAngVel, bWorldAngVel, t);
+                _target.parent = null;
+                _target.positionFrame = GetPositionFrame(null);
             }
         }
 
@@ -1852,10 +1760,10 @@ namespace PurrNet
 
         private float GetPositionError(Vector3 worldTargetPos)
         {
-            if (_useParentFramePositionError && _targetParent)
+            if (_useParentFramePositionError && _target.parent)
             {
-                Vector3 localCurrent = ParentInverseTransformPoint(_targetParent, bodyPosition);
-                return Vector3.Distance(localCurrent, ToV3(_targetPosition));
+                Vector3 localCurrent = ParentInverseTransformPoint(_target.parent, bodyPosition);
+                return Vector3.Distance(localCurrent, ToV3(_target.position));
             }
 
             return Vector3.Distance(bodyPosition, worldTargetPos);
@@ -1915,13 +1823,13 @@ namespace PurrNet
 
         private bool HasStateChanged(Transform parent)
         {
-            if (parent != _lastSyncedParent)
+            if (parent != _send.parent)
                 return true;
 
-            double positionDelta = math.distance(ReadSyncPosition(parent), _lastSyncedPosition);
-            float rotationDelta = Quaternion.Angle(ReadRotation(parent), _lastSyncedRotation);
-            float linearVelocityDelta = Vector3.Distance(ReadLinearVelocity(parent), _lastSyncedLinearVelocity);
-            float angularVelocityDelta = Vector3.Distance(ReadAngularVelocity(parent), _lastSyncedAngularVelocity);
+            double positionDelta = math.distance(ReadSyncPosition(parent), _send.position);
+            float rotationDelta = Quaternion.Angle(ReadRotation(parent), _send.rotation);
+            float linearVelocityDelta = Vector3.Distance(ReadLinearVelocity(parent), _send.linearVelocity);
+            float angularVelocityDelta = Vector3.Distance(ReadAngularVelocity(parent), _send.angularVelocity);
 
             return positionDelta > _positionChangeThreshold
                 || rotationDelta > _rotationChangeThreshold
@@ -1978,22 +1886,8 @@ namespace PurrNet
                 return;
 
             var settings = GetCurrentSettings();
-            if (_hasBroadcastSettings && SettingsEqual(in _lastBroadcastSettings, in settings))
-                return;
-
-            _lastBroadcastSettings = settings;
-            _hasBroadcastSettings = true;
-            SyncSettings(settings);
-        }
-
-        private static bool SettingsEqual(in RigidbodySettingsData a, in RigidbodySettingsData b)
-        {
-            return a.mass.rawValue == b.mass.rawValue
-                && a.drag.rawValue == b.drag.rawValue
-                && a.angularDrag.rawValue == b.angularDrag.rawValue
-                && a.useGravity == b.useGravity
-                && a.gravityScale.rawValue == b.gravityScale.rawValue
-                && a.isKinematic == b.isKinematic;
+            if (_send.TryRecordSettings(in settings))
+                SyncSettings(settings);
         }
 
         private void ApplyForce(AppliedForce force)
@@ -2220,19 +2114,9 @@ namespace PurrNet
             var syncLinVel = ReadLinearVelocity(parentTrs);
             var syncAngVel = ReadAngularVelocity(parentTrs);
 
-            _targetPosition = syncPos;
-            _targetRotation = syncRot;
-            _targetLinearVelocity = syncLinVel;
-            _targetAngularVelocity = syncAngVel;
-            _targetParent = parentTrs;
-            _targetPositionFrame = GetPositionFrame(parentTrs);
-
-            _lastSyncedPosition = syncPos;
-            _lastSyncedRotation = syncRot;
-            _lastSyncedLinearVelocity = syncLinVel;
-            _lastSyncedAngularVelocity = syncAngVel;
-            _lastSyncedParent = parentTrs;
-            _lastSyncedWasSettled = IsSettledState(syncLinVel, syncAngVel);
+            _target.Set(syncPos, syncRot, syncLinVel, syncAngVel, parentTrs, GetPositionFrame(parentTrs));
+            _send.SetBaseline(syncPos, syncRot, syncLinVel, syncAngVel, parentTrs);
+            _send.wasSettled = IsSettledState(syncLinVel, syncAngVel);
 
             ClearBuffer();
         }
@@ -2246,9 +2130,9 @@ namespace PurrNet
         {
             get
             {
-                if (_forceSyncOneShot)
+                if (_send.forceSyncOneShot)
                     return true;
-                return clockNow < _forceSyncWindowEndTime;
+                return clockNow < _send.forceSyncWindowEndTime;
             }
         }
 
@@ -2257,9 +2141,9 @@ namespace PurrNet
         {
             get
             {
-                if (_forceSyncOneShot || _forceSyncWindowEndTime <= 0)
+                if (_send.forceSyncOneShot || _send.forceSyncWindowEndTime <= 0)
                     return 0f;
-                return Mathf.Max(0f, (float)(_forceSyncWindowEndTime - clockNow));
+                return Mathf.Max(0f, (float)(_send.forceSyncWindowEndTime - clockNow));
             }
         }
 
@@ -2301,35 +2185,29 @@ namespace PurrNet
             bool wasOpen = isInForceSyncWindow;
 
             if (seconds < 0f)
-            {
-                _forceSyncOneShot = true;
-            }
+                _send.forceSyncOneShot = true;
             else
-            {
-                double newEnd = clockNow + seconds;
-                if (newEnd > _forceSyncWindowEndTime)
-                    _forceSyncWindowEndTime = newEnd;
-            }
+                _send.ExtendForceSyncWindow(clockNow + seconds);
 
             bool isOpen = isInForceSyncWindow;
             if (!wasOpen && isOpen)
                 onForceSyncWindowOpened?.Invoke();
-            _wasInForceSyncWindow = isOpen;
+            _send.wasInForceSyncWindow = isOpen;
         }
 
         private void TickForceSyncWindow()
         {
-            bool wasOpen = _wasInForceSyncWindow;
+            bool wasOpen = _send.wasInForceSyncWindow;
 
-            if (_forceSyncOneShot)
-                _forceSyncOneShot = false;
+            if (_send.forceSyncOneShot)
+                _send.forceSyncOneShot = false;
 
             bool isOpen = isInForceSyncWindow;
 
             if (wasOpen && !isOpen)
                 onForceSyncWindowClosed?.Invoke();
 
-            _wasInForceSyncWindow = isOpen;
+            _send.wasInForceSyncWindow = isOpen;
         }
 
         #endregion
@@ -2367,22 +2245,7 @@ namespace PurrNet
             SetLinearVelocity(ToWorldLinearVelocity(data.linearVelocity, parentTrs, worldPos));
             SetAngularVelocity(ToWorldAngularVelocity(data.angularVelocity, parentTrs));
 
-            _targetPosition = syncPos;
-            _targetRotation = data.rotation;
-            _targetLinearVelocity = data.linearVelocity;
-            _targetAngularVelocity = data.angularVelocity;
-            _targetParent = parentTrs;
-            _targetPositionFrame = data.positionFrame;
-
-            _lastSyncedPosition = syncPos;
-            _lastSyncedRotation = data.rotation;
-            _lastSyncedLinearVelocity = data.linearVelocity;
-            _lastSyncedAngularVelocity = data.angularVelocity;
-            _lastSyncedParent = parentTrs;
-            _lastSyncedWasSettled = IsSettledState(data.linearVelocity, data.angularVelocity);
-
-            ClearBuffer();
-            PushSnapshot(data, true);
+            AdoptReceivedBaseline(in data, syncPos, parentTrs);
         }
 
         [TargetRpc(channel: Channel.ReliableOrdered, deltaPacked: true)]
@@ -2407,19 +2270,14 @@ namespace PurrNet
 
             var syncPos = ExtractSyncPosition(data.positionFrame, data.position, data.absolutePosition);
 
-            _targetPosition = syncPos;
-            _targetRotation = data.rotation;
-            _targetLinearVelocity = data.linearVelocity;
-            _targetAngularVelocity = data.angularVelocity;
-            _targetParent = parentTrs;
-            _targetPositionFrame = data.positionFrame;
+            AdoptReceivedBaseline(in data, syncPos, parentTrs);
+        }
 
-            _lastSyncedPosition = syncPos;
-            _lastSyncedRotation = data.rotation;
-            _lastSyncedLinearVelocity = data.linearVelocity;
-            _lastSyncedAngularVelocity = data.angularVelocity;
-            _lastSyncedParent = parentTrs;
-            _lastSyncedWasSettled = IsSettledState(data.linearVelocity, data.angularVelocity);
+        private void AdoptReceivedBaseline(in RigidbodyStateData data, double3 syncPos, Transform parentTrs)
+        {
+            _target.Set(syncPos, data.rotation, data.linearVelocity, data.angularVelocity, parentTrs, data.positionFrame);
+            _send.SetBaseline(syncPos, data.rotation, data.linearVelocity, data.angularVelocity, parentTrs);
+            _send.wasSettled = IsSettledState(data.linearVelocity, data.angularVelocity);
 
             ClearBuffer();
             PushSnapshot(data, true);
@@ -2514,8 +2372,8 @@ namespace PurrNet
             var previousPosition = bodyPosition;
             var previousRotation = bodyRotation;
 
-            _lastCorrectionReason = "Teleport";
-            _hasPendingTeleport = true;
+            _correction.lastReason = "Teleport";
+            _correction.hasPendingTeleport = true;
 
             ApplyReceivedSoftParent(data.parent, data.isSoftParent);
 
@@ -2524,22 +2382,17 @@ namespace PurrNet
             SetLinearVelocity(ToWorldLinearVelocity(data.linearVelocity, parentTrs, worldPos));
             SetAngularVelocity(ToWorldAngularVelocity(data.angularVelocity, parentTrs));
 
-            _targetPosition = syncPos;
-            _targetRotation = data.rotation;
-            _targetLinearVelocity = data.linearVelocity;
-            _targetAngularVelocity = data.angularVelocity;
-            _targetParent = parentTrs;
-            _targetPositionFrame = data.positionFrame;
+            _target.Set(syncPos, data.rotation, data.linearVelocity, data.angularVelocity, parentTrs, data.positionFrame);
 
             ClearBuffer();
-            _hasPendingTeleport = false;
+            _correction.hasPendingTeleport = false;
 
             if (_settingsInstance != null)
             {
                 Vector3 worldTargetPos = worldPos;
-                Quaternion worldTargetRot = ToWorldRotation(_targetRotation, _targetParent);
-                Vector3 worldTargetLinVel = ToWorldLinearVelocity(_targetLinearVelocity, _targetParent, worldTargetPos);
-                Vector3 worldTargetAngVel = ToWorldAngularVelocity(_targetAngularVelocity, _targetParent);
+                Quaternion worldTargetRot = ToWorldRotation(_target.rotation, _target.parent);
+                Vector3 worldTargetLinVel = ToWorldLinearVelocity(_target.linearVelocity, _target.parent, worldTargetPos);
+                Vector3 worldTargetAngVel = ToWorldAngularVelocity(_target.angularVelocity, _target.parent);
                 var ctx = BuildCorrectionData(
                     worldTargetPos,
                     worldTargetRot,

@@ -191,10 +191,10 @@ namespace PurrNet
             positionError = 0f;
             rotationError = 0f;
 
-            bool valid = IsFinite(_targetPosition)
-                         && IsFinite(_targetRotation)
-                         && IsFinite(_targetLinearVelocity)
-                         && IsFinite(_targetAngularVelocity)
+            bool valid = IsFinite(_target.position)
+                         && IsFinite(_target.rotation)
+                         && IsFinite(_target.linearVelocity)
+                         && IsFinite(_target.angularVelocity)
                          && IsFinite(worldTargetPosition)
                          && IsFinite(worldTargetRotation)
                          && IsFinite(worldTargetLinearVelocity)
@@ -221,8 +221,8 @@ namespace PurrNet
             {
                 PurrLogger.LogError(
                     $"Rejected {GetType().Name} correction because its state contains NaN or Infinity.\n" +
-                    $"{GetNetworkContext(_targetParent ? _targetParent.GetComponent<NetworkIdentity>() : null, _softParent != null)}\n" +
-                    $"target sync: pos={_targetPosition} rot={_targetRotation} velocity={_targetLinearVelocity} angularVelocity={_targetAngularVelocity}\n" +
+                    $"{GetNetworkContext(_target.parent ? _target.parent.GetComponent<NetworkIdentity>() : null, _softParent != null)}\n" +
+                    $"target sync: pos={_target.position} rot={_target.rotation} velocity={_target.linearVelocity} angularVelocity={_target.angularVelocity}\n" +
                     $"target world: pos={worldTargetPosition} rot={worldTargetRotation} velocity={worldTargetLinearVelocity} angularVelocity={worldTargetAngularVelocity}\n" +
                     $"buffer={_snapshots.count}/{RigidbodySnapshotBuffer.Capacity} sample={FormatBufferSampleMode()} latestRaw={_latestRawSnapshotPos}\n" +
                     GetCurrentRigidbodyState(), this);
@@ -239,19 +239,19 @@ namespace PurrNet
 
             var parentIdentity = GetSyncParentIdentity(out _);
             var parent = parentIdentity ? parentIdentity.transform : null;
-            _targetPosition = ReadSyncPosition(parent);
-            _targetRotation = ReadRotation(parent);
-            _targetLinearVelocity = ReadLinearVelocity(parent);
-            _targetAngularVelocity = ReadAngularVelocity(parent);
-            _targetParent = parent;
-            _targetPositionFrame = GetPositionFrame(parent);
-            _latestRawSnapshotPos = _targetPosition;
+            _target.position = ReadSyncPosition(parent);
+            _target.rotation = ReadRotation(parent);
+            _target.linearVelocity = ReadLinearVelocity(parent);
+            _target.angularVelocity = ReadAngularVelocity(parent);
+            _target.parent = parent;
+            _target.positionFrame = GetPositionFrame(parent);
+            _latestRawSnapshotPos = _target.position;
             _latestRawSnapshotParent = parent;
-            _latestRawSnapshotFrame = _targetPositionFrame;
-            _prePredictionTarget = _targetPosition;
+            _latestRawSnapshotFrame = _target.positionFrame;
+            _prePredictionTarget = _target.position;
             _predictionOffset = 0f;
             _bufferSampleModeKind = BufferSampleModeKind.InvalidStateRejected;
-            _lastCorrectionReason = "Invalid state rejected";
+            _correction.lastReason = "Invalid state rejected";
         }
 
         private string GetNetworkContext(NetworkIdentity parent, bool isSoftParent)
