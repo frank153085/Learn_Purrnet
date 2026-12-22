@@ -110,7 +110,7 @@ namespace PurrNet.Tests
             {
                 transform = _nt, nid = _nt.registration.id, life = _nt.registration.life, tick = seq
             });
-            stream.ring[seq] = new NTUnreliableSlot { used = true, seq = seq, entries = entries };
+            stream.delivery.ring[seq] = new NTUnreliableSlot { used = true, seq = seq, entries = entries };
         }
     }
 }

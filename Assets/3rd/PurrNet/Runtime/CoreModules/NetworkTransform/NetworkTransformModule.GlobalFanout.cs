@@ -46,30 +46,7 @@ namespace PurrNet.Modules
                 if (!_module._repairs.TryGet(anchor, out var payload))
                     return false;
 
-                ushort seq = peer.nextSeq;
-                ref var slot = ref peer.ring[seq % NTUnreliable.RING_SIZE];
-                if (slot.entries != null)
-                    NTSharedEntries.Release(slot.entries);
-                slot = new NTUnreliableSlot
-                {
-                    used = true,
-                    seq = seq,
-                    order = peer.nextOrder,
-                    tick = _module._currentTick
-                };
-
-                peer.deferredAnchors.Add(new NTDeferredAnchor
-                {
-                    entries = anchor.entries,
-                    excluded = CopyExcluded(anchor.excluded),
-                    order = anchor.order,
-                    seq = seq,
-                    tick = anchor.tick,
-                    repaired = true
-                });
-
-                peer.nextSeq += 1;
-                peer.nextOrder += 1;
+                ushort seq = peer.delivery.RecordRepair(_module._currentTick, anchor);
 
                 var delta = new NetworkTransformUnreliableDelta
                 {
@@ -423,7 +400,7 @@ namespace PurrNet.Modules
             private void ProcessGlobalPeerAnchors(PlayerID player, NTUnreliableSendStream peer, PlayerID localPlayer)
             {
                 var g = _module._global;
-                var deferred = peer.deferredAnchors;
+                var deferred = peer.delivery.deferredAnchors;
                 List<int> completed = null;
                 int writeIndex = 0;
                 for (int i = 0; i < deferred.Count; i++)
@@ -435,9 +412,9 @@ namespace PurrNet.Modules
                         continue;
                     }
 
-                    var decision = DecideAnchor(peer, anchor);
+                    var decision = peer.delivery.Decide(anchor.seq);
                     if (decision == NTAnchorDecision.Optimistic)
-                        peer.ring[anchor.seq % NTUnreliable.RING_SIZE].optimistic = true;
+                        peer.delivery.MarkOptimistic(anchor.seq);
 
                     if (anchor.patch)
                     {

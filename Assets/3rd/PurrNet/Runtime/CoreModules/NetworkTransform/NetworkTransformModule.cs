@@ -102,17 +102,17 @@ namespace PurrNet.Modules
         {
             foreach (var stream in _sendStreams.Values)
             {
-                NTUnreliable.Release(stream.ring);
+                NTUnreliable.Release(stream.delivery.ring);
                 stream.ReleaseAdaptive();
-                stream.ReleaseDeferred();
+                stream.delivery.ReleaseDeferred();
             }
             _receiver.ReleaseAll();
             _repairs.Clear();
             if (_global != null)
             {
-                NTUnreliable.Release(_global.ring);
+                NTUnreliable.Release(_global.delivery.ring);
                 _global.ReleaseAdaptive();
-                _global.ReleaseDeferred();
+                _global.delivery.ReleaseDeferred();
                 _global = null;
             }
             _sendStreams.Clear();
@@ -155,9 +155,9 @@ namespace PurrNet.Modules
             if (_sendStreams.Remove(player, out var send))
             {
                 _streamPlayers.Remove(send);
-                NTUnreliable.Release(send.ring);
+                NTUnreliable.Release(send.delivery.ring);
                 send.ReleaseAdaptive();
-                send.ReleaseDeferred();
+                send.delivery.ReleaseDeferred();
             }
         }
 
@@ -364,12 +364,7 @@ namespace PurrNet.Modules
 
         internal void ProcessAck(NTUnreliableSendStream stream, ushort seq, uint ackBits)
         {
-            if (!stream.hasAckWindow || (short)(seq - stream.lastAckSeq) >= 0)
-            {
-                stream.hasAckWindow = true;
-                stream.lastAckSeq = seq;
-                stream.lastAckBits = ackBits;
-            }
+            stream.delivery.ObserveAck(seq, ackBits);
 
             using var _ = _processAckMarker.Auto();
             List<int> completed = null;
@@ -426,7 +421,7 @@ namespace PurrNet.Modules
 
         private void TryAdoptAck(NTUnreliableSendStream stream, ushort seq, ref List<int> completed)
         {
-            ref var slot = ref stream.ring[seq % NTUnreliable.RING_SIZE];
+            ref var slot = ref stream.delivery.ring[seq % NTUnreliable.RING_SIZE];
             if (!slot.used || slot.seq != seq || slot.acked)
                 return;
 
@@ -438,11 +433,7 @@ namespace PurrNet.Modules
             // The deferred record takes over the slot entries, since the ring may wrap first.
             if (slot.anchor && stream.asServer)
             {
-                // Rises at once, decays slowly: the adoption delay follows the slower acks.
-                float lag = (short)(_currentTick - slot.tick);
-                stream.anchorAckLag = lag >= stream.anchorAckLag
-                    ? lag
-                    : stream.anchorAckLag + (lag - stream.anchorAckLag) * 0.05f;
+                stream.delivery.ObserveLag(_currentTick, slot.tick);
 
                 // Adopted before its ack arrived: the ack now confirms delivery, so transforms
                 // whose final state it carried can complete.
@@ -475,7 +466,7 @@ namespace PurrNet.Modules
 
         private void AdoptDeferredAnchors(NTUnreliableSendStream stream)
         {
-            var deferred = stream.deferredAnchors;
+            var deferred = stream.delivery.deferredAnchors;
             if (deferred.Count == 0)
                 return;
 
@@ -493,7 +484,7 @@ namespace PurrNet.Modules
                         continue;
                     }
 
-                    switch (DecideAnchor(stream, anchor))
+                    switch (stream.delivery.Decide(anchor.seq))
                     {
                         case NTAnchorDecision.Lost:
                             NTSharedEntries.Release(anchor.entries);
@@ -502,7 +493,7 @@ namespace PurrNet.Modules
                             AdoptEntries(stream, anchor.entries, anchor.order, true, true, ref completed);
                             break;
                         default:
-                            stream.ring[anchor.seq % NTUnreliable.RING_SIZE].optimistic = true;
+                            stream.delivery.MarkOptimistic(anchor.seq);
                             AdoptEntries(stream, anchor.entries, anchor.order, true, false, ref completed);
                             break;
                     }
@@ -518,37 +509,6 @@ namespace PurrNet.Modules
                 if (completed != null)
                     ListPool<int>.Destroy(completed);
             }
-        }
-
-        private enum NTAnchorDecision : byte
-        {
-            Lost,
-            Acked,
-            Optimistic
-        }
-
-        // Every peer adopts an anchor on the same tick unless its ack window already shows the
-        // packet as lost. A peer that turns out not to have it fails the tick lookup and NACKs,
-        // which resets that transform to an absolute; only real acks complete transforms.
-        private static NTAnchorDecision DecideAnchor(NTUnreliableSendStream stream, in NTDeferredAnchor anchor)
-        {
-            ref var slot = ref stream.ring[anchor.seq % NTUnreliable.RING_SIZE];
-            if (!slot.used || slot.seq != anchor.seq)
-                return NTAnchorDecision.Lost;
-
-            if (slot.acked)
-                return NTAnchorDecision.Acked;
-
-            if (!stream.hasAckWindow)
-                return NTAnchorDecision.Optimistic;
-
-            int d = (short)(stream.lastAckSeq - anchor.seq);
-            if (d <= 0)
-                return NTAnchorDecision.Optimistic;
-            if (d > 32)
-                return NTAnchorDecision.Lost;
-
-            return (stream.lastAckBits & (1u << (d - 1))) == 0 ? NTAnchorDecision.Lost : NTAnchorDecision.Acked;
         }
 
         private static bool CanComplete(NTUnreliableSendStream state, in NTUnreliableEntry entry, NetworkTransform nt,
@@ -1095,27 +1055,14 @@ namespace PurrNet.Modules
             bool keepBytes = false)
         {
             using var _ = _commitMarker.Auto();
-            ushort seq = stream.nextSeq;
-            ref var slot = ref stream.ring[seq % NTUnreliable.RING_SIZE];
-            if (slot.entries != null)
-                NTSharedEntries.Release(slot.entries);
+            ref var delivery = ref stream.delivery;
             // Shared packets never advance a follower's own baseline. Only the deferred
             // anchor needs their entries for loss recovery, even when the ack is late.
             bool keepEntries = stream != _global && (_global == null || stream.leader != _global || patch);
-            if (keepEntries)
-                NTSharedEntries.Retain(pending);
-            slot = new NTUnreliableSlot
-            {
-                used = true,
-                anchor = NTUnreliable.IsAnchorTick(_currentTick),
-                seq = seq,
-                order = stream.nextOrder,
-                tick = _currentTick,
-                entries = keepEntries ? pending : null,
-                patch = patch
-            };
+            bool anchor = NTUnreliable.IsAnchorTick(_currentTick);
+            delivery.RecordSlot(_currentTick, anchor, patch, keepEntries ? pending : null);
 
-            if (slot.anchor && stream.asServer)
+            if (anchor && stream.asServer)
             {
                 byte[] bytes = null;
                 int length = 0;
@@ -1126,22 +1073,10 @@ namespace PurrNet.Modules
                     bytes = _repairs.Copy(span);
                 }
 
-                NTSharedEntries.Retain(pending);
-                stream.deferredAnchors.Add(new NTDeferredAnchor
-                {
-                    entries = pending,
-                    patch = patch,
-                    excluded = CopyExcluded(excluded),
-                    order = stream.nextOrder,
-                    seq = seq,
-                    tick = _currentTick,
-                    bytes = bytes,
-                    length = length
-                });
+                delivery.DeferAnchor(_currentTick, pending, patch, excluded, bytes, length);
             }
 
-            stream.nextSeq += 1;
-            stream.nextOrder += 1;
+            ushort seq = delivery.Advance();
 
             // The shared stream only encodes; peers send its packets under their own sequence.
             if (stream == _global)
@@ -1150,16 +1085,6 @@ namespace PurrNet.Modules
             var delta = new NetworkTransformUnreliableDelta(_scene, seq, _currentTick, packer) { patch = patch };
             _receiver.AttachAck(player, ref delta);
             SendDelta(player, delta, seq);
-        }
-
-        private static List<NetworkID> CopyExcluded(List<NetworkID> excluded)
-        {
-            if (excluded == null || excluded.Count == 0)
-                return null;
-
-            var copy = ListPool<NetworkID>.Instantiate();
-            copy.AddRange(excluded);
-            return copy;
         }
 
         private readonly SharedPacketCache _sharedPackets;
@@ -1408,7 +1333,9 @@ namespace PurrNet.Modules
 
         private static bool SameSendState(NTUnreliableSendStream a, NTUnreliableSendStream b)
         {
-            if (a.pending.Count != b.pending.Count || a.deferredAnchors.Count != b.deferredAnchors.Count)
+            var left = a.delivery.deferredAnchors;
+            var right = b.delivery.deferredAnchors;
+            if (a.pending.Count != b.pending.Count || left.Count != right.Count)
                 return false;
 
             for (int i = 0; i < a.pending.Count; i++)
@@ -1417,10 +1344,10 @@ namespace PurrNet.Modules
                     return false;
             }
 
-            for (int i = 0; i < a.deferredAnchors.Count; i++)
+            for (int i = 0; i < left.Count; i++)
             {
-                if (!ReferenceEquals(a.deferredAnchors[i].entries, b.deferredAnchors[i].entries) ||
-                    a.deferredAnchors[i].tick != b.deferredAnchors[i].tick)
+                if (!ReferenceEquals(left[i].entries, right[i].entries) ||
+                    left[i].tick != right[i].tick)
                     return false;
             }
 
@@ -1461,29 +1388,31 @@ namespace PurrNet.Modules
         // leader this tick; it then drops them, since the leader's adoption already covers it.
         private bool SameDueAnchors(NTUnreliableSendStream follower, NTUnreliableSendStream leader)
         {
+            var followerAnchors = follower.delivery.deferredAnchors;
+            var leaderAnchors = leader.delivery.deferredAnchors;
             int f = 0;
             int l = 0;
             while (true)
             {
-                while (f < follower.deferredAnchors.Count &&
-                       (short)(_currentTick - follower.deferredAnchors[f].tick) < _anchorAdoptDelay)
+                while (f < followerAnchors.Count &&
+                       (short)(_currentTick - followerAnchors[f].tick) < _anchorAdoptDelay)
                     f++;
-                while (l < leader.deferredAnchors.Count &&
-                       (short)(_currentTick - leader.deferredAnchors[l].tick) < _anchorAdoptDelay)
+                while (l < leaderAnchors.Count &&
+                       (short)(_currentTick - leaderAnchors[l].tick) < _anchorAdoptDelay)
                     l++;
 
-                bool fe = f >= follower.deferredAnchors.Count;
-                bool le = l >= leader.deferredAnchors.Count;
+                bool fe = f >= followerAnchors.Count;
+                bool le = l >= leaderAnchors.Count;
                 if (fe || le)
                     return fe && le;
 
-                var fa = follower.deferredAnchors[f];
-                var la = leader.deferredAnchors[l];
+                var fa = followerAnchors[f];
+                var la = leaderAnchors[l];
                 if (!ReferenceEquals(fa.entries, la.entries))
                     return false;
 
-                var fd = DecideAnchor(follower, fa);
-                var ld = DecideAnchor(leader, la);
+                var fd = follower.delivery.Decide(fa.seq);
+                var ld = leader.delivery.Decide(la.seq);
                 if (fd != ld && (fd == NTAnchorDecision.Lost || ld == NTAnchorDecision.Lost ||
                                  AnyCompletes(leader, la.entries)))
                     return false;
@@ -1493,31 +1422,9 @@ namespace PurrNet.Modules
             }
         }
 
-        private void DropDueAnchors(NTUnreliableSendStream stream)
-        {
-            var deferred = stream.deferredAnchors;
-            int writeIndex = 0;
-            for (int i = 0; i < deferred.Count; i++)
-            {
-                var anchor = deferred[i];
-                if ((short)(_currentTick - anchor.tick) < _anchorAdoptDelay)
-                {
-                    deferred[writeIndex++] = anchor;
-                    continue;
-                }
-
-                if (DecideAnchor(stream, anchor) == NTAnchorDecision.Optimistic)
-                    stream.ring[anchor.seq % NTUnreliable.RING_SIZE].optimistic = true;
-
-                NTSharedEntries.Release(anchor.entries);
-            }
-
-            deferred.RemoveRange(writeIndex, deferred.Count - writeIndex);
-        }
-
         private void ReplayLeader(PlayerID player, NTUnreliableSendStream stream)
         {
-            DropDueAnchors(stream);
+            stream.delivery.DropDueAnchors(_currentTick, _anchorAdoptDelay);
             stream.tickPackets.Clear();
             stream.lastSendTick = _currentTick;
             stream.hasSent = true;
@@ -1548,14 +1455,15 @@ namespace PurrNet.Modules
             int count = 0;
             foreach (var stream in _sendStreams.Values)
             {
-                if (stream.anchorAckLag <= 0)
+                float lag = stream.delivery.anchorAckLag;
+                if (lag <= 0)
                     continue;
                 if (count == _ackLags.Length)
                     System.Array.Resize(ref _ackLags, count * 2);
                 int j = count++;
-                for (; j > 0 && _ackLags[j - 1] > stream.anchorAckLag; j--)
+                for (; j > 0 && _ackLags[j - 1] > lag; j--)
                     _ackLags[j] = _ackLags[j - 1];
-                _ackLags[j] = stream.anchorAckLag;
+                _ackLags[j] = lag;
             }
 
             if (count == 0)

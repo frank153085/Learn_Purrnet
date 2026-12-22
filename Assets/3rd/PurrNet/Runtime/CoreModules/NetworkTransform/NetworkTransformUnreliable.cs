@@ -295,8 +295,7 @@ namespace PurrNet.Modules
     internal class NTUnreliableSendStream
     {
         public bool asServer;
-        public ushort nextSeq = 1;
-        public uint nextOrder = 1;
+        public NTDeliveryHistory delivery = NTDeliveryHistory.Create();
         public long budgetBits;
         // Sorted by NetworkID. Once initialized, only transforms with an unacknowledged
         // revision remain here, avoiding a full visible-transform scan every tick.
@@ -381,15 +380,6 @@ namespace PurrNet.Modules
         // A targeted reliable reset advances the NetworkTransform's global generation, while
         // unaffected peers remain on their existing wire generation until the next global reset.
         public readonly Dictionary<NetworkID, NTUnreliableGeneration> generationOverrides = new();
-        public readonly NTUnreliableSlot[] ring = new NTUnreliableSlot[NTUnreliable.RING_SIZE];
-        // Sent anchor packets waiting for their common adoption tick, oldest first.
-        public readonly List<NTDeferredAnchor> deferredAnchors = new();
-        // Smoothed ticks between sending an anchor packet and its ack arriving.
-        public float anchorAckLag;
-        // Latest acknowledgement window, used to tell lost anchors from late ones.
-        public bool hasAckWindow;
-        public ushort lastAckSeq;
-        public uint lastAckBits;
 
         // Follower state (see NetworkTransformModule): while leader is set, this stream's
         // per-transform arrays are stale and the leader's are authoritative.
@@ -406,17 +396,6 @@ namespace PurrNet.Modules
         public bool tickMixed;
         public bool tickShareable;
         public NTUnreliableSendStream tickOrigin;
-
-        public void ReleaseDeferred()
-        {
-            for (int i = 0; i < deferredAnchors.Count; i++)
-            {
-                NTSharedEntries.Release(deferredAnchors[i].entries);
-                if (deferredAnchors[i].excluded != null)
-                    ListPool<NetworkID>.Destroy(deferredAnchors[i].excluded);
-            }
-            deferredAnchors.Clear();
-        }
     }
 
     internal struct NTUnknownEntry
