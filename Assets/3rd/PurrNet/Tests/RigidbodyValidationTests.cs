@@ -72,16 +72,32 @@ namespace PurrNet.Tests
         }
 
         [Test]
-        public void AValidLocalSampleRearmsOutboundErrorsAndKeepsVelocity()
+        public void AValidLocalSampleRearmsOutboundErrors()
         {
             var data = Sample();
             data.time = double.PositiveInfinity;
             LogAssert.Expect(LogType.Error, new Regex("Rejected outgoing NetworkRigidbody state"));
             Assert.IsFalse(_validator.ValidateSnapshot(_body, data, "test", incoming: false));
-            Assert.IsTrue(_validator.ValidateLocal(_body, "test", out bool zeroVelocities));
-            Assert.IsFalse(zeroVelocities);
+            Assert.IsFalse(_validator.BeginValidLocalSample(default, default, out bool large));
+            _validator.RememberLocal(default, default, default, default, large);
             LogAssert.Expect(LogType.Error, new Regex("Rejected outgoing NetworkRigidbody state"));
             Assert.IsFalse(_validator.ValidateSnapshot(_body, data, "test", incoming: false));
+        }
+
+        [Test]
+        public void LargeVelocitiesWarnOnceUntilALowerSampleAndRespectHalfRange()
+        {
+            var threshold = Vector3.right * 32752f;
+            var large = Vector3.up * 65504f;
+            Assert.IsTrue(RigidbodyStateValidator.IsHalfPackable(large));
+            Assert.IsFalse(RigidbodyStateValidator.IsHalfPackable(Vector3.up * 65505f));
+            Assert.IsFalse(_validator.BeginValidLocalSample(threshold, default, out _));
+            Assert.IsTrue(_validator.BeginValidLocalSample(default, large, out bool high));
+            _validator.RememberLocal(default, default, default, large, high);
+            Assert.IsFalse(_validator.BeginValidLocalSample(large, default, out _));
+            Assert.IsFalse(_validator.BeginValidLocalSample(default, default, out high));
+            _validator.RememberLocal(default, default, default, default, high);
+            Assert.IsTrue(_validator.BeginValidLocalSample(large, default, out _));
         }
 
         [Test]

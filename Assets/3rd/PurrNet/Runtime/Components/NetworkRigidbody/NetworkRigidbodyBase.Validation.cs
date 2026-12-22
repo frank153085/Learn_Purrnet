@@ -29,20 +29,68 @@ namespace PurrNet
                    && IsFinite(bodyAngularVelocity);
         }
 
-        internal bool isKinematicForValidation => bodyIsKinematic;
-
-        internal void ReadValidationSample(out RigidbodyValidationSample sample)
+        private bool ValidateLocalStateForSync(string source, out bool zeroVelocities)
         {
-            sample.parentIdentity = GetSyncParentIdentity(out sample.isSoftParent);
-            var parent = sample.parentIdentity ? sample.parentIdentity.transform : null;
-            sample.localPosition = bodyPosition;
-            sample.localRotation = bodyRotation;
-            sample.localLinearVelocity = GetLinearVelocity();
-            sample.localAngularVelocity = bodyAngularVelocity;
-            sample.syncPosition = ReadSyncPosition(parent);
-            sample.syncRotation = ReadRotation(parent);
-            sample.syncLinearVelocity = ReadLinearVelocity(parent);
-            sample.syncAngularVelocity = ReadAngularVelocity(parent);
+            zeroVelocities = false;
+            var parentIdentity = GetSyncParentIdentity(out var isSoftParent);
+            var parent = parentIdentity ? parentIdentity.transform : null;
+            var localPosition = bodyPosition;
+            var localRotation = bodyRotation;
+            var localLinearVelocity = GetLinearVelocity();
+            var localAngularVelocity = bodyAngularVelocity;
+            var syncPosition = ReadSyncPosition(parent);
+            var syncRotation = ReadRotation(parent);
+            var syncLinearVelocity = ReadLinearVelocity(parent);
+            var syncAngularVelocity = ReadAngularVelocity(parent);
+
+            bool finite = IsFinite(localPosition)
+                          && IsFinite(localRotation)
+                          && IsFinite(localLinearVelocity)
+                          && IsFinite(localAngularVelocity)
+                          && IsFinite(syncPosition)
+                          && IsFinite(syncRotation)
+                          && IsFinite(syncLinearVelocity)
+                          && IsFinite(syncAngularVelocity);
+            bool packable = RigidbodyStateValidator.IsHalfPackable(syncLinearVelocity) && RigidbodyStateValidator.IsHalfPackable(syncAngularVelocity);
+
+            if (finite && !packable && bodyIsKinematic)
+            {
+                zeroVelocities = true;
+                packable = true;
+            }
+
+            if (!finite || !packable)
+            {
+                if (_validator.CanReportLocalError)
+                {
+                    string reason = finite
+                        ? "velocity exceeds HalfVector3 range"
+                        : "state contains NaN or Infinity";
+                    PurrLogger.LogError(
+                        $"Rejected {GetType().Name} state before sync because {reason}.\n" +
+                        $"source={source} {GetNetworkContext(parentIdentity, isSoftParent)}\n" +
+                        $"local: pos={localPosition} rot={localRotation} velocity={localLinearVelocity} angularVelocity={localAngularVelocity}\n" +
+                        $"sync: pos={syncPosition} rot={syncRotation} velocity={syncLinearVelocity} angularVelocity={syncAngularVelocity}\n" +
+                        _validator.GetPreviousControllerSample(), this);
+                }
+
+                _validator.MarkLocalError();
+                return false;
+            }
+
+            if (_validator.BeginValidLocalSample(syncLinearVelocity, syncAngularVelocity, out bool largePackedVelocity))
+            {
+                PurrLogger.LogWarning(
+                    $"{GetType().Name} velocity is approaching HalfVector3 range.\n" +
+                    $"source={source} {GetNetworkContext(parentIdentity, isSoftParent)}\n" +
+                    $"local: pos={localPosition} velocity={localLinearVelocity} angularVelocity={localAngularVelocity}\n" +
+                    $"sync: pos={syncPosition} velocity={syncLinearVelocity} angularVelocity={syncAngularVelocity}\n" +
+                    _validator.GetPreviousControllerSample(), this);
+            }
+
+            _validator.RememberLocal(localPosition, syncPosition, localLinearVelocity, localAngularVelocity,
+                largePackedVelocity);
+            return true;
         }
 
         internal bool TryGetCorrectionErrors(

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using PurrNet.Logging;
 using PurrNet.Modules;
 using Unity.Mathematics;
@@ -6,23 +7,6 @@ using static PurrNet.NetworkRigidbodyBase;
 
 namespace PurrNet
 {
-    // All samples are read in the same order before validation. Holding one here avoids
-    // reading the body a second time when formatting a failure.
-    [DontPack]
-    internal struct RigidbodyValidationSample
-    {
-        public NetworkIdentity parentIdentity;
-        public bool isSoftParent;
-        public Vector3 localPosition;
-        public Quaternion localRotation;
-        public Vector3 localLinearVelocity;
-        public Vector3 localAngularVelocity;
-        public double3 syncPosition;
-        public Quaternion syncRotation;
-        public Vector3 syncLinearVelocity;
-        public Vector3 syncAngularVelocity;
-    }
-
     // A valid local sample and a valid outgoing snapshot rearm the same diagnostic.
     // Incoming failures have their own lifetime and must reject every bad delta.
     [DontPack]
@@ -41,69 +25,30 @@ namespace PurrNet
         private int _previousControllerFrame;
         private float _previousControllerFixedTime;
 
-        public bool ValidateLocal(NetworkRigidbodyBase body, string source, out bool zeroVelocities)
+        public bool CanReportLocalError => !_invalidOutboundStateReported;
+        public void MarkLocalError() => _invalidOutboundStateReported = true;
+
+        // Rearm before logging a warning, since logging may re-enter validation.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool BeginValidLocalSample(Vector3 linear, Vector3 angular, out bool large)
         {
-            zeroVelocities = false;
-            body.ReadValidationSample(out var sample);
-
-            bool finite = IsFinite(sample.localPosition)
-                          && IsFinite(sample.localRotation)
-                          && IsFinite(sample.localLinearVelocity)
-                          && IsFinite(sample.localAngularVelocity)
-                          && IsFinite(sample.syncPosition)
-                          && IsFinite(sample.syncRotation)
-                          && IsFinite(sample.syncLinearVelocity)
-                          && IsFinite(sample.syncAngularVelocity);
-            bool packable = IsHalfPackable(sample.syncLinearVelocity) && IsHalfPackable(sample.syncAngularVelocity);
-
-            if (finite && !packable && body.isKinematicForValidation)
-            {
-                zeroVelocities = true;
-                packable = true;
-            }
-
-            if (!finite || !packable)
-            {
-                if (!_invalidOutboundStateReported)
-                {
-                    string reason = finite
-                        ? "velocity exceeds HalfVector3 range"
-                        : "state contains NaN or Infinity";
-                    PurrLogger.LogError(
-                        $"Rejected {body.GetType().Name} state before sync because {reason}.\n" +
-                        $"source={source} {body.GetNetworkContext(sample.parentIdentity, sample.isSoftParent)}\n" +
-                        $"local: pos={sample.localPosition} rot={sample.localRotation} velocity={sample.localLinearVelocity} angularVelocity={sample.localAngularVelocity}\n" +
-                        $"sync: pos={sample.syncPosition} rot={sample.syncRotation} velocity={sample.syncLinearVelocity} angularVelocity={sample.syncAngularVelocity}\n" +
-                        GetPreviousControllerSample(), body);
-                }
-
-                _invalidOutboundStateReported = true;
-                return false;
-            }
-
             _invalidOutboundStateReported = false;
+            large = ExceedsHalfWarningThreshold(linear) || ExceedsHalfWarningThreshold(angular);
+            return large && !_largePackedVelocityReported;
+        }
 
-            bool largePackedVelocity = ExceedsHalfWarningThreshold(sample.syncLinearVelocity)
-                                       || ExceedsHalfWarningThreshold(sample.syncAngularVelocity);
-            if (largePackedVelocity && !_largePackedVelocityReported)
-            {
-                PurrLogger.LogWarning(
-                    $"{body.GetType().Name} velocity is approaching HalfVector3 range.\n" +
-                    $"source={source} {body.GetNetworkContext(sample.parentIdentity, sample.isSoftParent)}\n" +
-                    $"local: pos={sample.localPosition} velocity={sample.localLinearVelocity} angularVelocity={sample.localAngularVelocity}\n" +
-                    $"sync: pos={sample.syncPosition} velocity={sample.syncLinearVelocity} angularVelocity={sample.syncAngularVelocity}\n" +
-                    GetPreviousControllerSample(), body);
-            }
-
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void RememberLocal(Vector3 localPosition, double3 syncPosition, Vector3 localLinearVelocity,
+            Vector3 localAngularVelocity, bool largePackedVelocity)
+        {
             _largePackedVelocityReported = largePackedVelocity;
             _hasControllerStateSample = true;
-            _previousControllerPosition = sample.localPosition;
-            _previousControllerSyncPosition = sample.syncPosition;
-            _previousControllerLinearVelocity = sample.localLinearVelocity;
-            _previousControllerAngularVelocity = sample.localAngularVelocity;
+            _previousControllerPosition = localPosition;
+            _previousControllerSyncPosition = syncPosition;
+            _previousControllerLinearVelocity = localLinearVelocity;
+            _previousControllerAngularVelocity = localAngularVelocity;
             _previousControllerFrame = Time.frameCount;
             _previousControllerFixedTime = Time.fixedTime;
-            return true;
         }
 
         public bool ValidateSnapshot(NetworkRigidbodyBase body, in RigidbodyStateData data, string source, bool incoming)
@@ -158,7 +103,7 @@ namespace PurrNet
             return false;
         }
 
-        private string GetPreviousControllerSample()
+        public string GetPreviousControllerSample()
         {
             if (!_hasControllerStateSample)
                 return "previous controller sample=<none>";
@@ -173,7 +118,7 @@ namespace PurrNet
                    || frame == RigidbodyPositionFrame.World;
         }
 
-        private static bool IsHalfPackable(Vector3 value)
+        public static bool IsHalfPackable(Vector3 value)
         {
             return Mathf.Abs(value.x) <= HalfVectorMax
                    && Mathf.Abs(value.y) <= HalfVectorMax

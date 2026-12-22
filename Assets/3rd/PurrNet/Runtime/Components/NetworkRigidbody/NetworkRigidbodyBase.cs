@@ -613,7 +613,7 @@ namespace PurrNet
 
             if (!IsCurrentRigidbodyStateFinite())
             {
-                _validator.ValidateLocal(this, "controller tick", out _);
+                ValidateLocalStateForSync("controller tick", out _);
                 return;
             }
 
@@ -633,7 +633,7 @@ namespace PurrNet
             if (!hasBody)
                 return;
 
-            if (!_validator.ValidateLocal(this, "state send", out bool kinematicTeleport))
+            if (!ValidateLocalStateForSync("state send", out bool kinematicTeleport))
                 return;
 
             zeroVelocities |= kinematicTeleport;
