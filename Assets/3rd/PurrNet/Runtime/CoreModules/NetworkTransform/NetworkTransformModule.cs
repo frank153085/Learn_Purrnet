@@ -1650,8 +1650,7 @@ namespace PurrNet.Modules
                 {
                     var span = packer.ToByteData().span;
                     length = span.Length;
-                    bytes = RentRepairBuffer(length);
-                    span.CopyTo(bytes);
+                    bytes = _repairs.Copy(span);
                 }
 
                 NTSharedEntries.Retain(pending);
@@ -2082,45 +2081,15 @@ namespace PurrNet.Modules
         // back to the shared stream once both baselines match again.
 
         private NTUnreliableSendStream _global;
-        private readonly Dictionary<List<NTUnreliableEntry>, (ushort tick, byte[] bytes, int length)> _repairs = new();
-        private readonly List<List<NTUnreliableEntry>> _repairsStale = new();
-        private readonly Stack<byte[]> _repairBuffers = new();
+        private readonly NTRepairCache _repairs = new();
 
-        private byte[] RentRepairBuffer(int length)
+        private void KeepRepairs(NTUnreliableSendStream global)
         {
-            var bytes = _repairBuffers.Count > 0 ? _repairBuffers.Pop() : null;
-            if (bytes == null || bytes.Length < length)
-                bytes = new byte[System.Math.Max(length, 1500)];
-            return bytes;
-        }
-
-        private void KeepRepairs(NTUnreliableSendStream g)
-        {
-            _repairsStale.Clear();
-            foreach (var (entries, repair) in _repairs)
+            _repairs.Expire(_currentTick);
+            for (int i = 0; i < global.tickPackets.Count; i++)
             {
-                if ((short)(_currentTick - repair.tick) >= NTUnreliable.MAX_BASELINE_AGE)
-                    _repairsStale.Add(entries);
-            }
-
-            for (int i = 0; i < _repairsStale.Count; i++)
-            {
-                _repairBuffers.Push(_repairs[_repairsStale[i]].bytes);
-                _repairs.Remove(_repairsStale[i]);
-            }
-            _repairsStale.Clear();
-
-            for (int p = 0; p < g.tickPackets.Count; p++)
-            {
-                var record = _sharedPackets[g.tickPackets[p]];
-                var span = record.packet.ToByteData().span;
-                if (_repairs.TryGetValue(record.entries, out var previous))
-                    _repairBuffers.Push(previous.bytes);
-                var bytes = _repairBuffers.Count > 0 ? _repairBuffers.Pop() : null;
-                if (bytes == null || bytes.Length < span.Length)
-                    bytes = new byte[System.Math.Max(span.Length, 1500)];
-                span.CopyTo(bytes);
-                _repairs[record.entries] = (_currentTick, bytes, span.Length);
+                var record = _sharedPackets[global.tickPackets[i]];
+                _repairs.Store(record.entries, _currentTick, record.packet.ToByteData().span);
             }
         }
 
@@ -2129,13 +2098,7 @@ namespace PurrNet.Modules
         // instead of taking every transform in it over.
         private bool TrySendRepair(PlayerID player, NTUnreliableSendStream peer, in NTDeferredAnchor anchor)
         {
-            if (anchor.repaired)
-                return false;
-
-            (ushort tick, byte[] bytes, int length) repair;
-            if (anchor.bytes != null)
-                repair = (anchor.tick, anchor.bytes, anchor.length);
-            else if (!_repairs.TryGetValue(anchor.entries, out repair) || repair.tick != anchor.tick)
+            if (!_repairs.TryGet(anchor, out var payload))
                 return false;
 
             ushort seq = peer.nextSeq;
@@ -2169,7 +2132,7 @@ namespace PurrNet.Modules
                 seq = seq,
                 tick = anchor.tick,
                 repair = true,
-                packet = new ByteData(repair.bytes, 0, repair.length)
+                packet = payload
             };
             SendDelta(player, delta, seq);
             return true;
@@ -2560,13 +2523,11 @@ namespace PurrNet.Modules
                     {
                         if (anchor.excluded != null)
                             ListPool<NetworkID>.Destroy(anchor.excluded);
-                        if (anchor.bytes != null)
-                            _repairBuffers.Push(anchor.bytes);
+                        _repairs.Return(anchor.bytes);
                         continue;
                     }
 
-                    if (anchor.bytes != null)
-                        _repairBuffers.Push(anchor.bytes);
+                    _repairs.Return(anchor.bytes);
 
                     if (decision == NTAnchorDecision.Lost)
                     {
