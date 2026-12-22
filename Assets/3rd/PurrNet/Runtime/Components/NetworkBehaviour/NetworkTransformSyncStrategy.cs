@@ -262,18 +262,7 @@ namespace PurrNet
 
             byte chainFlags = (byte)((lastWrite.hasPrev ? 1 : 0) | (lastWrite.hasPrevPrev ? 2 : 0));
 
-            int startStep = 1;
-            if (nt.hasExtrapVerify && nt.extrapVerifyBase == fromTick &&
-                nt.extrapVerifyPrev == lastWrite.prevTick &&
-                nt.extrapVerifyPrevPrev == lastWrite.prevPrevTick &&
-                nt.extrapVerifyFlags == chainFlags)
-            {
-                int done = (short)(nt.extrapVerifyThrough - fromTick);
-                if (done >= 1 && done < gap)
-                    startStep = done + 1;
-                else if (done >= gap)
-                    startStep = gap;
-            }
+            int startStep = nt.prediction.FirstStep(fromTick, lastWrite, chainFlags, gap);
 
             for (int step = startStep; step <= gap; step++)
             {
@@ -296,12 +285,7 @@ namespace PurrNet
                     return false;
             }
 
-            nt.extrapVerifyBase = fromTick;
-            nt.extrapVerifyPrev = lastWrite.prevTick;
-            nt.extrapVerifyPrevPrev = lastWrite.prevPrevTick;
-            nt.extrapVerifyFlags = chainFlags;
-            nt.extrapVerifyThrough = currentTick;
-            nt.hasExtrapVerify = true;
+            nt.prediction.Record(fromTick, lastWrite, chainFlags, currentTick);
 
             return true;
         }

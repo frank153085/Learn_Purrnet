@@ -258,35 +258,11 @@ namespace PurrNet
         }
 #endif
 
-        private ushort _skipCacheFrom;
-        private ushort _skipCacheCurrent;
-        private ushort _skipCachePrev;
-        private bool _skipCacheHasPrev;
-        private bool _skipCacheResult;
-        private bool _hasSkipCache;
+        [NonSerialized] internal NetworkTransformPredictionCache prediction;
 
-        internal ushort extrapVerifyBase;
-        internal ushort extrapVerifyPrev;
-        internal ushort extrapVerifyPrevPrev;
-        internal byte extrapVerifyFlags;
-        internal ushort extrapVerifyThrough;
-        internal bool hasExtrapVerify;
-
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool CanSkipCached(NTLastAdaptiveWrite lastWrite, ushort currentTick,
-            in NetworkTransformState current)
-        {
-            if (_hasSkipCache && _skipCacheFrom == lastWrite.tick && _skipCacheCurrent == currentTick &&
-                _skipCacheHasPrev == lastWrite.hasPrev && _skipCachePrev == lastWrite.prevTick)
-                return _skipCacheResult;
-
-            _skipCacheResult = _activeStrategy.CanSkip(this, lastWrite, currentTick, current);
-            _skipCacheFrom = lastWrite.tick;
-            _skipCacheCurrent = currentTick;
-            _skipCachePrev = lastWrite.prevTick;
-            _skipCacheHasPrev = lastWrite.hasPrev;
-            _hasSkipCache = true;
-            return _skipCacheResult;
-        }
+            in NetworkTransformState current) => prediction.CanSkip(this, lastWrite, currentTick, current);
 
         /// <summary>
         /// Injects a custom sync strategy. Pass null to revert to the built-in default strategy.
