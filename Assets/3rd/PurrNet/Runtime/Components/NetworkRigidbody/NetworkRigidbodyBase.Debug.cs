@@ -1,4 +1,3 @@
-using Unity.Mathematics;
 using UnityEngine;
 
 namespace PurrNet
@@ -10,8 +9,6 @@ namespace PurrNet
 #if UNITY_EDITOR
         [SerializeField] private float _debugTextOffset = 2f;
 #endif
-
-        private double3 _prePredictionTarget;
 
         private void OnDrawGizmos()
         {
@@ -30,7 +27,8 @@ namespace PurrNet
                 Quaternion worldTargetRot = ToWorldRotation(_target.rotation, _target.parent);
 
                 Gizmos.color = new Color(1f, 1f, 1f, 0.3f);
-                if (TryToWorldPosition(_latestRawSnapshotPos, _latestRawSnapshotParent, _latestRawSnapshotFrame, out var rawPosition))
+                if (TryToWorldPosition(_diagnostics.rawPosition, _diagnostics.rawParent,
+                        _diagnostics.rawFrame, out var rawPosition))
                     Gizmos.DrawWireSphere(rawPosition, 0.1f);
 
                 Gizmos.color = Color.red;
@@ -51,7 +49,8 @@ namespace PurrNet
             if (!hasBody || !isSpawned || IsController(_ownerAuth))
                 return;
 
-            if (!TryToWorldPosition(_prePredictionTarget, _target.parent, _target.positionFrame, out var worldPrePred) ||
+            if (!TryToWorldPosition(_diagnostics.prePredictionTarget, _target.parent, _target.positionFrame,
+                    out var worldPrePred) ||
                 !TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos))
                 return;
 
@@ -114,8 +113,8 @@ namespace PurrNet
             }
 
             var syncParentInstance = GetSyncParentIdentity();
-            string frame = _softParent && _softParent.isSpawned
-                ? $"Soft->{_softParent.name}"
+            string frame = _parentBinding.soft && _parentBinding.soft.isSpawned
+                ? $"Soft->{_parentBinding.soft.name}"
                 : syncParentInstance ? $"Parent->{syncParentInstance.name}"
                 : _space == RigidbodyTransformSpace.Local ? "Local" : "World";
 
@@ -132,11 +131,11 @@ namespace PurrNet
                           $"Correcting: {(amIController ? "-" : _correction.lastReason)}\n" +
                           $"---\n" +
                           $"Buffer: {_snapshots.count}/{RigidbodySnapshotBuffer.Capacity}\n" +
-                          $"Sample: {FormatBufferSampleMode()}\n" +
+                          $"Sample: {_diagnostics.FormatMode()}\n" +
                           $"Span: {bufferSpan:F3}s\n" +
                           $"Delay: {interpolationDelay:F3}s\n" +
                           $"Predict: {_predictionFactor:F2}\n" +
-                          $"PredOffset: {_predictionOffset:F3}m";
+                          $"PredOffset: {_diagnostics.predictionOffset:F3}m";
 
             GUIStyle style = new GUIStyle(GUI.skin.label)
             {

@@ -285,12 +285,11 @@ namespace PurrNet
         [NonSerialized] private RigidbodySyncTarget _target = RigidbodySyncTarget.Create();
         [NonSerialized] private RigidbodySendState _send = RigidbodySendState.Create();
         [NonSerialized] private RigidbodyCorrectionState _correction = RigidbodyCorrectionState.Create();
-        private bool _isIgnoringParentChanges;
+        [NonSerialized] private RigidbodyParentBinding _parentBinding;
+        [NonSerialized] private RigidbodySampleDiagnostics _diagnostics = RigidbodySampleDiagnostics.Empty;
 
-        private double3 _latestRawSnapshotPos;
-        private RigidbodyPositionFrame _latestRawSnapshotFrame = RigidbodyPositionFrame.World;
-        private Transform _latestRawSnapshotParent;
-        private enum BufferSampleModeKind : byte
+        // The generated serializer uses this nested type's full name.
+        internal enum BufferSampleModeKind : byte
         {
             None,
             WaitingForValidPositionFrame,
@@ -303,30 +302,6 @@ namespace PurrNet
             InvalidStateRejected
         }
 
-        private BufferSampleModeKind _bufferSampleModeKind = BufferSampleModeKind.None;
-        private float _bufferSampleModeParam;
-        private Transform _cachedSyncParentTransform;
-        private NetworkIdentity _cachedSyncParentIdentity;
-        private bool _hasCachedSyncParent;
-
-        private string FormatBufferSampleMode()
-        {
-            return _bufferSampleModeKind switch
-            {
-                BufferSampleModeKind.WaitingForValidPositionFrame => "Waiting for valid position frame",
-                BufferSampleModeKind.Single => "Single",
-                BufferSampleModeKind.ClampOld => "Clamp-Old",
-                BufferSampleModeKind.Extrap => $"Extrap ({_bufferSampleModeParam:F3}s)",
-                BufferSampleModeKind.ExtrapClamped => $"Extrap-Clamped ({_bufferSampleModeParam:F3}s)",
-                BufferSampleModeKind.Interp => $"Interp ({_bufferSampleModeParam:F2})",
-                BufferSampleModeKind.InterpReparent => $"Interp-Reparent ({_bufferSampleModeParam:F2})",
-                BufferSampleModeKind.InvalidStateRejected => "Invalid state rejected",
-                _ => "None"
-            };
-        }
-        private double _lastLogTime;
-        private float _predictionOffset;
-
         /// <summary>
         /// Process-wide fallback used when a NetworkRigidbody has no runtime override
         /// and no sibling component implementing <see cref="INetworkRigidbodyPositionTransform"/>.
@@ -336,8 +311,6 @@ namespace PurrNet
 
         private INetworkRigidbodyPositionTransform _positionTransform;
         private bool _positionTransformExplicit;
-
-        private NetworkIdentity _softParent;
 
         internal static double clockSkewForTests;
 
@@ -375,14 +348,12 @@ namespace PurrNet
             _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
             _send.wasSettled = IsSettledForSync();
 
-            _latestRawSnapshotPos = pos;
-            _latestRawSnapshotParent = parentTrs;
-            _latestRawSnapshotFrame = _target.positionFrame;
+            _diagnostics.RecordRaw(pos, parentTrs, _target.positionFrame);
             ClearBuffer();
 
             EnsureSettingsInstance();
 
-            if (_softParent && IsController(_ownerAuth) && isActiveAndEnabled)
+            if (_parentBinding.soft && IsController(_ownerAuth) && isActiveAndEnabled)
                 SendCurrentState(true, IsSettledForSync());
         }
 
@@ -433,7 +404,7 @@ namespace PurrNet
             DisposeSettingsInstance();
             _positionTransform = null;
             _positionTransformExplicit = false;
-            _softParent = null;
+            _parentBinding.soft = null;
             ClearParentBodyCache();
             _send.ForgetSettings();
             _ordering.Reset();
@@ -488,7 +459,7 @@ namespace PurrNet
                 return CaptureCurrentState();
 
             var parentIdentity = _target.parent ? _target.parent.GetComponent<NetworkIdentity>() : null;
-            var isSoft = parentIdentity && _softParent == parentIdentity;
+            var isSoft = parentIdentity && _parentBinding.soft == parentIdentity;
 
             var frame = _target.positionFrame;
 
@@ -539,9 +510,7 @@ namespace PurrNet
             _target.Set(pos, rot, linVel, angVel, parentTrs, wireFrame);
             _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
 
-            _latestRawSnapshotPos = pos;
-            _latestRawSnapshotParent = parentTrs;
-            _latestRawSnapshotFrame = wireFrame;
+            _diagnostics.RecordRaw(pos, parentTrs, wireFrame);
             ClearBuffer();
 
             if (!isActiveAndEnabled)
@@ -694,17 +663,17 @@ namespace PurrNet
                 return;
 
             SampleBuffer();
-            _prePredictionTarget = _target.position;
+            _diagnostics.prePredictionTarget = _target.position;
 
             if (_predictionFactor > 0f)
             {
                 float compensation = interpolationDelay * _predictionFactor;
                 _target.position += ToD3(_target.linearVelocity * compensation);
-                _predictionOffset = compensation;
+                _diagnostics.predictionOffset = compensation;
             }
             else
             {
-                _predictionOffset = 0f;
+                _diagnostics.predictionOffset = 0f;
             }
         }
 
@@ -1145,9 +1114,7 @@ namespace PurrNet
                 parent = parentTrs
             });
 
-            _latestRawSnapshotPos = syncPos;
-            _latestRawSnapshotFrame = data.positionFrame;
-            _latestRawSnapshotParent = parentTrs;
+            _diagnostics.RecordRaw(syncPos, parentTrs, data.positionFrame);
         }
 
         private void DiscardUnavailableSnapshots()
@@ -1163,7 +1130,7 @@ namespace PurrNet
                 _snapshots.DiscardThrough(i);
                 if (_snapshots.count == 0)
                     _correction.ResetTimers();
-                _bufferSampleModeKind = BufferSampleModeKind.WaitingForValidPositionFrame;
+                _diagnostics.WaitForFrame();
                 break;
             }
         }
@@ -1178,7 +1145,7 @@ namespace PurrNet
             if (_snapshots.count == 1)
             {
                 _target.Adopt(_snapshots[0]);
-                _bufferSampleModeKind = BufferSampleModeKind.Single;
+                _diagnostics.UseSingle();
                 return;
             }
 
@@ -1190,7 +1157,7 @@ namespace PurrNet
             if (renderTime <= oldest.time)
             {
                 _target.Adopt(oldest);
-                _bufferSampleModeKind = BufferSampleModeKind.ClampOld;
+                _diagnostics.ClampToOldest();
                 return;
             }
 
@@ -1207,9 +1174,7 @@ namespace PurrNet
                 _target.angularVelocity = clamped ? Vector3.zero : newest.angularVelocity;
                 _target.parent = newest.parent;
                 _target.positionFrame = newest.positionFrame;
-                _bufferSampleModeKind = clamped ? BufferSampleModeKind.ExtrapClamped : BufferSampleModeKind.Extrap;
-                _bufferSampleModeParam = overshoot;
-                _predictionOffset = extrapolationTime;
+                _diagnostics.RecordExtrapolation(clamped, overshoot, extrapolationTime);
                 return;
             }
 
@@ -1229,11 +1194,7 @@ namespace PurrNet
 
                     float t = (float)(renderTime - a.time) / span;
                     HermiteInterpolate(a, b, span, t);
-                    _bufferSampleModeKind = a.parent == b.parent
-                        ? BufferSampleModeKind.Interp
-                        : BufferSampleModeKind.InterpReparent;
-                    _bufferSampleModeParam = t;
-                    _predictionOffset = 0f;
+                    _diagnostics.RecordInterpolation(a.parent == b.parent, t);
                     return;
                 }
             }
@@ -1404,13 +1365,13 @@ namespace PurrNet
         /// Unity child of it, or null when the sync frame comes from <see cref="space"/> and the
         /// real Unity parent (legacy behaviour). See <see cref="SetSoftParent"/>.
         /// </summary>
-        public NetworkIdentity softParent => (_softParent && _softParent.isSpawned) ? _softParent : null;
+        public NetworkIdentity softParent => _parentBinding.activeSoft;
 
         /// <summary>
         /// The assigned or received soft-parent instance, even when it is not currently spawned.
         /// Use <see cref="softParent"/> when only the active sync parent matters.
         /// </summary>
-        public NetworkIdentity softParentInstance => _softParent;
+        public NetworkIdentity softParentInstance => _parentBinding.soft;
 
         /// <summary>
         /// Soft-parent this rigidbody to <paramref name="identity"/>: its position, rotation and
@@ -1429,7 +1390,7 @@ namespace PurrNet
                 return;
             }
 
-            if (_softParent == identity)
+            if (_parentBinding.soft == identity)
                 return;
 
             if (isSpawned && !IsController(_ownerAuth))
@@ -1438,7 +1399,7 @@ namespace PurrNet
                 return;
             }
 
-            _softParent = identity;
+            _parentBinding.soft = identity;
 
             if (isSpawned && hasBody && isActiveAndEnabled)
                 SendCurrentState(true, IsSettledForSync());
@@ -1449,24 +1410,22 @@ namespace PurrNet
 
         public void StartIgnoringParentChanges()
         {
-            _isIgnoringParentChanges = true;
+            _parentBinding.ignoringChanges = true;
         }
 
         public void StopIgnoringParentChanges()
         {
-            _isIgnoringParentChanges = false;
+            _parentBinding.ignoringChanges = false;
         }
 
         private void OnTransformParentChanged()
         {
-            _hasCachedSyncParent = false;
-            _cachedSyncParentTransform = null;
-            _cachedSyncParentIdentity = null;
+            _parentBinding.Invalidate();
 
             if (!isSpawned)
                 return;
 
-            if (_isIgnoringParentChanges)
+            if (_parentBinding.ignoringChanges)
                 return;
 
             if (!_syncParent)
@@ -1505,34 +1464,8 @@ namespace PurrNet
 
         private NetworkIdentity GetSyncParentIdentity() => GetSyncParentIdentity(out _);
 
-        private NetworkIdentity GetSyncParentIdentity(out bool isSoft)
-        {
-            if (_softParent && _softParent.isSpawned)
-            {
-                isSoft = true;
-                return _softParent;
-            }
-
-            isSoft = false;
-            if (_space != RigidbodyTransformSpace.Local)
-                return null;
-            var parentTrs = transform.parent;
-            if (!parentTrs)
-            {
-                _cachedSyncParentTransform = null;
-                _cachedSyncParentIdentity = null;
-                _hasCachedSyncParent = true;
-                return null;
-            }
-
-            if (_hasCachedSyncParent && ReferenceEquals(_cachedSyncParentTransform, parentTrs))
-                return _cachedSyncParentIdentity;
-
-            _cachedSyncParentTransform = parentTrs;
-            _cachedSyncParentIdentity = parentTrs.GetComponent<NetworkIdentity>();
-            _hasCachedSyncParent = true;
-            return _cachedSyncParentIdentity;
-        }
+        private NetworkIdentity GetSyncParentIdentity(out bool isSoft) =>
+            _parentBinding.Resolve(this, _space, out isSoft);
 
         private static double3 ToD3(Vector3 v) => new double3(v.x, v.y, v.z);
         private static Vector3 ToV3(double3 v) => new Vector3((float)v.x, (float)v.y, (float)v.z);
@@ -1654,7 +1587,7 @@ namespace PurrNet
 
         private void ApplyReceivedSoftParent(NetworkIdentity parent, bool isSoftParent)
         {
-            _softParent = isSoftParent ? parent : null;
+            _parentBinding.soft = isSoftParent ? parent : null;
         }
 
         /// <summary>
