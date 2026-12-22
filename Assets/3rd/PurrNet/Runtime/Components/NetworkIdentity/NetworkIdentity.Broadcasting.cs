@@ -121,6 +121,30 @@ namespace PurrNet
             }
         }
 
+        private bool TryResolveRequestModule(RPCType rpcType, ref PlayerID? target,
+            out RpcRequestResponseModule module, out InvalidOperationException error)
+        {
+            if (!networkManager)
+            {
+                module = null;
+                error = new InvalidOperationException("NetworkIdentity is not spawned.");
+                return false;
+            }
+
+            bool asServer = NetworkIdentityRpcRouting.RequestAsServer(rpcType,
+                networkManager.isClient, networkManager.isServer);
+            if (!networkManager.TryGetModule(asServer, out module))
+            {
+                error = new InvalidOperationException("RpcRequestResponseModule module is missing.");
+                return false;
+            }
+
+            if (rpcType == RPCType.ServerRPC)
+                target = PlayerID.Server;
+            error = null;
+            return true;
+        }
+
         /// <summary>
         /// Used internally to get next RPC id.
         /// Do not use this method directly.
@@ -129,56 +153,20 @@ namespace PurrNet
         public Task<T> GetNextId<T>(RPCType rpcType, PlayerID? target, float timeout, out RpcRequest request)
         {
             request = default;
+            if (!TryResolveRequestModule(rpcType, ref target, out var module, out var error))
+                return Task.FromException<T>(error);
 
-            if (!networkManager)
-            {
-                return Task.FromException<T>(new InvalidOperationException(
-                    "NetworkIdentity is not spawned."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule<RpcRequestResponseModule>(asServer, out var module))
-            {
-                return Task.FromException<T>(new InvalidOperationException(
-                    "RpcRequestResponseModule module is missing."));
-            }
-
-            return module.GetNextId<T>(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextId<T>(target, timeout, out request);
         }
 
         [UsedByIL]
         public RawTask GetNextIdUniTask(RPCType rpcType, PlayerID? target, float timeout, out RpcRequest request)
         {
             request = default;
+            if (!TryResolveRequestModule(rpcType, ref target, out var module, out var error))
+                return RawTask.FromException(error);
 
-            if (!networkManager)
-            {
-                return RawTask.FromException(new InvalidOperationException(
-                    "NetworkIdentity is not spawned."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule<RpcRequestResponseModule>(asServer, out var module))
-            {
-                return RawTask.FromException(new InvalidOperationException(
-                    "RpcRequestResponseModule module is missing."));
-            }
-
-            return module.GetNextIdUniTask(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextIdUniTask(target, timeout, out request);
         }
 
         [UsedByIL]
@@ -190,28 +178,10 @@ namespace PurrNet
             GetNextIdUniTask<T>(RPCType rpcType, PlayerID? target, float timeout, out RpcRequest request)
         {
             request = default;
+            if (!TryResolveRequestModule(rpcType, ref target, out var module, out var error))
+                return RawTask.FromException<T>(error);
 
-            if (!networkManager)
-            {
-                return RawTask.FromException<T>(new InvalidOperationException(
-                    "NetworkIdentity is not spawned."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule<RpcRequestResponseModule>(asServer, out var module))
-            {
-                return RawTask.FromException<T>(new InvalidOperationException(
-                    "RpcRequestResponseModule module is missing."));
-            }
-
-            return module.GetNextIdUniTask<T>(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextIdUniTask<T>(target, timeout, out request);
         }
 
         /// <summary>
@@ -222,28 +192,10 @@ namespace PurrNet
         public Task GetNextId(RPCType rpcType, PlayerID? target, float timeout, out RpcRequest request)
         {
             request = default;
+            if (!TryResolveRequestModule(rpcType, ref target, out var module, out var error))
+                return Task.FromException(error);
 
-            if (!networkManager)
-            {
-                return Task.FromException(new InvalidOperationException(
-                    "NetworkIdentity is not spawned."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule<RpcRequestResponseModule>(asServer, out var module))
-            {
-                return Task.FromException(new InvalidOperationException(
-                    "RpcRequestResponseModule module is missing."));
-            }
-
-            return module.GetNextId(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextId(target, timeout, out request);
         }
 
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
@@ -269,8 +221,7 @@ namespace PurrNet
                 var player = observers[i];
                 bool isLocalPlayer = player == cachedLocalPlayer;
 
-                if ((isLocalPlayer && (signature.runLocally || signature.excludeSender)) ||
-                    (signature.excludeOwner && player == cachedOwner))
+                if (NetworkIdentityRpcRouting.ExcludesObserver(in signature, in player, in cachedOwner, isLocalPlayer))
                 {
                     if (isLocalPlayer && isServer && networkManager.keepsHostView)
                         players.Add(PlayerID.hostView);
@@ -280,324 +231,6 @@ namespace PurrNet
                 players.Add(player);
             }
             return players;
-        }
-
-        public void SendRPCChild(Type statisticsParent, RPCModule rpcModule, ChildRPCPacket packet, RPCSignature signature,
-            bool ownerOnly = false)
-        {
-            _sendRPCMarker.Begin();
-            if (isServer)
-                networkManager.BeforeServerRpc();
-
-            switch (signature.type)
-            {
-                case RPCType.ServerRPC:
-                    if (networkManager.isServerOnly)
-                        break;
-
-                    if (signature.runLocally && isServer)
-                        break;
-
-                    var serverChildRpcModule = rpcModule;
-                    if (isServer && !networkManager.TryGetRpcModule(false, out serverChildRpcModule))
-                    {
-                        PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", this);
-                        break;
-                    }
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                    Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData,
-                        this);
-#endif
-                    serverChildRpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    break;
-                case RPCType.ObserversRPC:
-                {
-                    if (isServer)
-                    {
-                        var cachedOwner = owner;
-
-                        if (ownerOnly && !cachedOwner.HasValue)
-                            break;
-
-                        if (signature.targetPlayer != null)
-                        {
-                            if (ownerOnly && signature.targetPlayer.Value != cachedOwner.Value)
-                                break;
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
-#endif
-                            rpcModule.BatchToTarget(signature.targetPlayer.Value, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                        }
-                        else if (signature.targetPlayerList is IReadOnlyList<PlayerID> groupTargets)
-                        {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack)
-                            {
-                                for (var i = groupTargets.Count - 1; i >= 0; --i)
-                                    Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
-                            }
-#endif
-                            rpcModule.BatchToTargets(groupTargets, packet, signature.channel, default, signature.mtuExceeded, signature.immediate);
-                        }
-                        else
-                        {
-                            if (observers.Count == 0)
-                                break;
-
-                            bool skipLocal = signature.runLocally || signature.excludeSender;
-                            var filter = new ObserverFilter(
-                                networkManager.localPlayer, skipLocal,
-                                cachedOwner ?? default, signature.excludeOwner && cachedOwner.HasValue,
-                                cachedOwner ?? default, ownerOnly
-                            );
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack)
-                            {
-                                for (var i = observers.Count - 1; i >= 0; --i)
-                                {
-                                    if (!filter.ShouldSkip(observers[i]))
-                                    {
-                                        Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                            packet.rpcData, this);
-                                    }
-                                }
-                            }
-#endif
-                            rpcModule.BatchToTargets(observers, packet, signature.channel, filter, signature.mtuExceeded, signature.immediate);
-                        }
-                    }
-                    else
-                    {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                        Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                            packet.rpcData, this);
-#endif
-                        rpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    }
-
-                    break;
-                }
-                case RPCType.TargetRPC:
-                    if (isServer)
-                    {
-                        PlayerID ownerValue = default;
-
-                        if (ownerOnly)
-                        {
-                            var cachedOwner = owner;
-
-                            if (!cachedOwner.HasValue)
-                                break;
-
-                            ownerValue = cachedOwner.Value;
-                        }
-
-                        if (networkManager.isHost && signature.targetPlayer == PlayerID.Server &&
-                            networkManager.TryGetRpcModule(false, out var hostClientRpcModule))
-                        {
-                            packet.targetPlayerId = PlayerID.Server;
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                packet.rpcData, this);
-#endif
-                            hostClientRpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                            break;
-                        }
-
-                        using var players = signature.GetTargets();
-
-                        if (ownerOnly)
-                        {
-                            for (var i = players.Count - 1; i >= 0; --i)
-                            {
-                                if (players[i] != ownerValue)
-                                    players.RemoveAt(i);
-                            }
-                        }
-
-                        if (players.Count == 0)
-                            break;
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                        if (Statistics.shouldTrack)
-                        {
-                            for (var i = players.Count - 1; i >= 0; --i)
-                                Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                    packet.rpcData, this);
-                        }
-#endif
-                        rpcModule.BatchToTargets(players, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    }
-                    else
-                    {
-                        using var targets = signature.GetTargets();
-
-                        if (targets.Count == 0)
-                            break;
-
-                        // TODO: we should batch this into one packet to the server instead of N
-                        for (int i = 0; i < targets.Count; i++)
-                        {
-                            packet.targetPlayerId = targets[i];
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                packet.rpcData, this);
-#endif
-                            rpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                        }
-                    }
-
-                    break;
-                default: throw new ArgumentOutOfRangeException();
-            }
-
-            _sendRPCMarker.End();
-        }
-
-        public void SendRPCNormal(Type statisticsParent, RPCModule rpcModule, RPCPacket packet, RPCSignature signature)
-        {
-            _sendRPCMarker.Begin();
-            if (isServer)
-                networkManager.BeforeServerRpc();
-
-            switch (signature.type)
-            {
-                case RPCType.ServerRPC:
-                    if (networkManager.isServerOnly)
-                        break;
-
-                    if (signature.runLocally && isServer)
-                        break;
-
-                    var serverRpcModule = rpcModule;
-                    if (isServer && !networkManager.TryGetRpcModule(false, out serverRpcModule))
-                    {
-                        PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", this);
-                        break;
-                    }
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                    Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData,
-                        this);
-#endif
-                    serverRpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    break;
-                case RPCType.ObserversRPC:
-                {
-                    if (isServer)
-                    {
-                        if (signature.targetPlayer != null)
-                        {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
-#endif
-                            rpcModule.BatchToTarget(signature.targetPlayer.Value, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                        }
-                        else if (signature.targetPlayerList is IReadOnlyList<PlayerID> groupTargets)
-                        {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack)
-                            {
-                                for (var i = groupTargets.Count - 1; i >= 0; --i)
-                                    Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
-                            }
-#endif
-                            rpcModule.BatchToTargets(groupTargets, packet, signature.channel, default, signature.mtuExceeded, signature.immediate);
-                        }
-                        else
-                        {
-                            if (observers.Count == 0)
-                                break;
-
-                            bool skipLocal = signature.runLocally || signature.excludeSender;
-                            var filter = new ObserverFilter(
-                                networkManager.localPlayer, skipLocal,
-                                owner ?? default, signature.excludeOwner && owner.HasValue
-                            );
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack)
-                            {
-                                for (var i = observers.Count - 1; i >= 0; --i)
-                                {
-                                    if (!filter.ShouldSkip(observers[i]))
-                                    {
-                                        Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                            packet.rpcData, this);
-                                    }
-                                }
-                            }
-#endif
-                            rpcModule.BatchToTargets(observers, packet, signature.channel, filter, signature.mtuExceeded, signature.immediate);
-                        }
-                    }
-                    else
-                    {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                        Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
-#endif
-                        rpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    }
-
-                    break;
-                }
-                case RPCType.TargetRPC:
-                    if (isServer)
-                    {
-                        if (networkManager.isHost && signature.targetPlayer == PlayerID.Server &&
-                            networkManager.TryGetRpcModule(false, out var hostClientRpcModule))
-                        {
-                            packet.targetPlayerId = PlayerID.Server;
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                packet.rpcData, this);
-#endif
-                            hostClientRpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                            break;
-                        }
-
-                        using var players = signature.GetTargets();
-
-                        if (players.Count == 0)
-                            break;
-
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                        if (Statistics.shouldTrack)
-                        {
-                            for (var i = players.Count - 1; i >= 0; --i)
-                                Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                    packet.rpcData, this);
-                        }
-#endif
-                        rpcModule.BatchToTargets(players, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    }
-                    else
-                    {
-                        using var targets = signature.GetTargets();
-
-                        if (targets.Count == 0)
-                            break;
-
-                        // TODO: we should batch this into one packet to the server instead of N
-                        for (int i = 0; i < targets.Count; i++)
-                        {
-                            packet.targetPlayerId = targets[i];
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName,
-                                packet.rpcData, this);
-#endif
-                            rpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                        }
-                    }
-
-                    break;
-                default: throw new ArgumentOutOfRangeException();
-            }
-
-            _sendRPCMarker.End();
         }
 
         static readonly ProfilerMarker _sendRPCMarker = new ProfilerMarker($"NetworkIdentity.Broadcasting.SendRPC");
@@ -627,42 +260,45 @@ namespace PurrNet
         public bool ValidateSendingRPC(RPCSignature signature, out RPCModule module)
         {
             _validatingRPCMarker.Begin();
+            bool valid = TryPrepareOutgoingRPC(in signature, out module);
+            _validatingRPCMarker.End();
+            return valid;
+        }
 
-            if (!_isSpawnedServer && !_isSpawnedClient)
+        private bool TryPrepareOutgoingRPC(in RPCSignature signature, out RPCModule module)
+        {
+            if (!isSpawned)
             {
-                if (signature is { runLocally: false, channel: Channel.ReliableOrdered or Channel.ReliableUnordered })
+                if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                 {
                     PurrLogger.LogError(
                         $"Trying to send RPC `{signature.rpcName}` from '{GetType().Name}' which is not spawned.",
                         this);
                 }
                 module = null;
-                _validatingRPCMarker.End();
                 return false;
             }
 
             if (!networkManager)
             {
-                if (signature is { runLocally: false, channel: Channel.ReliableOrdered or Channel.ReliableUnordered })
+                if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                 {
                     PurrLogger.LogError(
                         $"Trying to send RPC `{signature.rpcName}` from `{GetType().Name}` whose NetworkManager was destroyed.\n" +
                         "This object is left over from a previous session; something (e.g. an event subscription) still references it.");
                 }
                 module = null;
-                _validatingRPCMarker.End();
                 return false;
             }
 
             if (!networkManager.TryGetRpcModule(networkManager.isServer, out module))
             {
-                if (signature is { runLocally: false, channel: Channel.ReliableOrdered or Channel.ReliableUnordered })
+                if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                 {
                     PurrLogger.LogError(
                         $"Trying to send RPC `{signature.rpcName}` from `{GetType().Name}` but RPCModule is missing for `{(networkManager.isServer ? "server" : "client")}`.",
                         this);
                 }
-                _validatingRPCMarker.End();
                 return false;
             }
 
@@ -671,12 +307,10 @@ namespace PurrNet
 
             if (!shouldIgnoreOwnership && signature.requireOwnership && !isOwner)
             {
-                if (signature is
-                    { runLocally: false, channel: Channel.ReliableOrdered or Channel.ReliableUnordered })
+                if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                     PurrLogger.LogError(
                         $"Trying to send RPC '{signature.rpcName}' from '{GetType().Name}' without ownership.",
                         this);
-                _validatingRPCMarker.End();
                 return false;
             }
 
@@ -684,206 +318,14 @@ namespace PurrNet
 
             if (!shouldIgnore && signature.requireServer && !networkManager.isServer)
             {
-                if (signature is
-                    { runLocally: false, channel: Channel.ReliableOrdered or Channel.ReliableUnordered })
+                if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                     PurrLogger.LogError(
                         $"Trying to send RPC '{signature.rpcName}' from '{GetType().Name}' without server.",
                         this);
-                _validatingRPCMarker.End();
                 return false;
             }
 
-            _validatingRPCMarker.End();
             return true;
-        }
-
-        [UsedByIL]
-        public bool ValidateReceivingRPC<T>(RPCInfo info, RPCSignature signature, T data, bool asServer, uint requestId, bool isAwaitable) where T : struct, IRpc
-        {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-            _myType ??= GetType();
-            Statistics.ReceivedRPC(_myType, signature.type, signature.rpcName, data.rpcData, this);
-#endif
-            return ValidateIncomingRPC(info, signature, data, asServer, requestId, isAwaitable);
-        }
-
-        internal bool ValidateIncomingRPC<T>(RPCInfo info, RPCSignature signature, T data, bool asServer, uint requestId, bool isAwaitable,
-            bool ownerOnly = false) where T : struct, IRpc
-        {
-            using (_validatingRRPCMarker.Auto())
-            {
-                if (info.receivedImmediate && !signature.immediate)
-                {
-                    PurrLogger.LogError(
-                        $"Rejected RPC '{signature.rpcName}' on '{name}': it arrived on the immediate lane but is not marked immediate.",
-                        this);
-                    return false;
-                }
-
-                var rules = networkManager.networkRules;
-                bool shouldIgnoreOwnership = rules && rules.ShouldIgnoreRequireOwner();
-
-                if (!networkManager.TryGetRpcModule(networkManager.isServer, out var module))
-                    return false;
-
-                if (!shouldIgnoreOwnership && signature.requireOwnership && info.sender != owner)
-                {
-                    RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.RequireOwnership);
-                    return false;
-                }
-
-                if (signature.excludeOwner && isOwner)
-                    return false;
-
-                if (signature.type == RPCType.ServerRPC)
-                {
-                    if (!asServer)
-                    {
-                        PurrLogger.LogError(
-                            $"Trying to receive server RPC '{signature.rpcName}' from '{name}' on client. Aborting RPC call.",
-                            this);
-                        return false;
-                    }
-
-                    var idObservers = observers;
-
-                    if (idObservers == null)
-                    {
-                        if (!isAwaitable)
-                            PurrLogger.LogError(
-                                $"Trying to receive server RPC '{signature.rpcName}' from '{name}' but failed to get observers.",
-                                this);
-                        RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
-                        return false;
-                    }
-
-                    if (!IsObserver(info.sender))
-                    {
-                        if (!isAwaitable && signature.channel == Channel.ReliableOrdered)
-                        {
-                            PurrLogger.LogError(
-                                $"Trying to receive server RPC '{signature.rpcName}' from '{name}' by player '{info.sender}' which is not an observer. Aborting RPC call.",
-                                this);
-                        }
-
-                        RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
-                        return false;
-                    }
-
-                    return true;
-                }
-
-                if (!asServer)
-                {
-                    return true;
-                }
-
-                bool shouldIgnore = rules && rules.ShouldIgnoreRequireServer();
-
-                if (!shouldIgnore && signature.requireServer)
-                {
-                    if (!isAwaitable)
-                        PurrLogger.LogError(
-                            $"Trying to receive client RPC '{signature.rpcName}' from '{name}' on server. " +
-                            "If you want automatic forwarding use 'requireServer: false'.", this);
-                    RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.ServerRequired);
-                    return false;
-                }
-
-                switch (signature.type)
-                {
-                    case RPCType.ServerRPC:
-                        throw new InvalidOperationException("ServerRPC should be handled by server.");
-
-                    case RPCType.ObserversRPC:
-                    {
-                        var cachedOwner = owner;
-
-                        if (ownerOnly && !cachedOwner.HasValue)
-                            return !isClient;
-
-                        using var players = DisposableList<PlayerID>.Create(observers.Count);
-
-                        for (var i = 0; i < observers.Count; ++i)
-                        {
-                            var observer = observers[i];
-
-                            bool ignoreSender = observer == info.sender &&
-                                                (signature.excludeSender || signature.runLocally);
-                            bool ignoreOwner = signature.excludeOwner && observer == cachedOwner;
-
-                            if (ignoreSender || ignoreOwner)
-                                continue;
-
-                            if (ownerOnly && observer != cachedOwner.Value)
-                                continue;
-
-                            players.Add(observer);
-                        }
-
-                        if (signature.immediate)
-                            BatchForwardToTargets(module, players, data, signature);
-                        else
-                            Send(players, data, signature.channel, signature.mtuExceeded.AsOverride());
-                        AppendToBufferedRPCs(signature, data, module);
-                        return !isClient;
-                    }
-                    case RPCType.TargetRPC:
-                    {
-                        if (ownerOnly && data.targetPlayerId != owner)
-                            return !isClient;
-
-                        bool shouldExecute =
-                            SendToTargetOrServer(rules, module, data.targetPlayerId, data, signature, info, requestId, isAwaitable, asServer);
-                        AppendToBufferedRPCs(signature, data, module);
-                        return shouldExecute;
-                    }
-                    default: throw new ArgumentOutOfRangeException(nameof(signature.type));
-                }
-            }
-        }
-
-        // Forwarded client RPCs must ride the immediate batch too, otherwise the
-        // second hop loses the per-frame send/receive lane.
-        private static void BatchForwardToTargets<T>(RPCModule module, DisposableList<PlayerID> players, T data,
-            RPCSignature signature) where T : struct, IRpc
-        {
-            switch (data)
-            {
-                case RPCPacket rpcPacket:
-                    module.BatchToTargets(players, rpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-                case ChildRPCPacket childRpcPacket:
-                    module.BatchToTargets(players, childRpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-            }
-        }
-
-        private static void BatchForwardToTarget<T>(RPCModule module, PlayerID player, T data,
-            RPCSignature signature) where T : struct, IRpc
-        {
-            switch (data)
-            {
-                case RPCPacket rpcPacket:
-                    module.BatchToTarget(player, rpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-                case ChildRPCPacket childRpcPacket:
-                    module.BatchToTarget(player, childRpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-            }
-        }
-
-        private static void AppendToBufferedRPCs(RPCSignature signature, IRpc data, RPCModule module)
-        {
-            switch (data)
-            {
-                case RPCPacket rpcPacket:
-                    module.AppendToBufferedRPCs(rpcPacket, signature);
-                    break;
-                case ChildRPCPacket childRpcPacket:
-                    module.AppendToBufferedRPCs(childRpcPacket, signature);
-                    break;
-            }
         }
 
         public void Send<T>(PlayerID player, T packet, Channel method = Channel.ReliableOrdered,
@@ -891,36 +333,6 @@ namespace PurrNet
         {
             if (networkManager.isServer)
                 networkManager.GetModule<PlayersManager>(true).Send(player, packet, method, mtuOverride);
-        }
-
-        bool SendToTargetOrServer<T>(NetworkRules rules, RPCModule module, PlayerID player, T data, RPCSignature signature, RPCInfo info, uint requestId, bool isAwaitable, bool asServer) where T : struct, IRpc
-        {
-            if (player == PlayerID.Server)
-            {
-                if (rules.CanTargetServerWithTargetRpc())
-                    return true;
-
-                if (!isAwaitable)
-                    PurrLogger.LogError($"Trying to send TargetRPC to server `{name}`" +
-                                        $" but `NetworkRules` don't allow for this.", this);
-                RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.TargetServerNotAllowed);
-                return false;
-            }
-
-            if (!IsObserver(player))
-            {
-                if (!isAwaitable)
-                    PurrLogger.LogError($"Trying to send TargetRPC to player '{player}' which is not observing '{name}'.",
-                        this);
-                RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
-                return false;
-            }
-
-            if (signature.immediate)
-                BatchForwardToTarget(module, player, data, signature);
-            else
-                Send<T>(player, data, signature.channel, signature.mtuExceeded.AsOverride());
-            return false;
         }
 
         public void Send<T>(IReadOnlyList<PlayerID> players, T data, Channel method = Channel.ReliableOrdered,
