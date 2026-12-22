@@ -36,6 +36,8 @@ namespace PurrNet.Modules
         private readonly HierarchyPool _prefabsPool;
 
         private readonly SpawnedIdentityRegistry _registry = new();
+        private readonly ObserverEventBatch _observerEvents;
+        private readonly SpawnPacketBatcher _spawnBatches;
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
@@ -145,6 +147,9 @@ namespace PurrNet.Modules
             _visibility = new VisilityV2(_manager);
             _asServer = asServer;
             _playersManager = playersManager;
+            _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid));
+            _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
+                ClearPrototypeCache, KickFailedPlayer);
 
             _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
             _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
@@ -390,10 +395,10 @@ namespace PurrNet.Modules
         // Spawns are sent at the end of the tick; anything reliable-ordered sent before that flushes them first.
         private void SubscribeSpawnFlush()
         {
-            _playersManager.onBeforeReliableOrderedSend -= FlushDeferredSpawns;
-            _manager.onBeforeServerRpc -= FlushDeferredSpawns;
-            _playersManager.onBeforeReliableOrderedSend += FlushDeferredSpawns;
-            _manager.onBeforeServerRpc += FlushDeferredSpawns;
+            _playersManager.onBeforeReliableOrderedSend -= _spawnBatches.FlushDeferredSpawns;
+            _manager.onBeforeServerRpc -= _spawnBatches.FlushDeferredSpawns;
+            _playersManager.onBeforeReliableOrderedSend += _spawnBatches.FlushDeferredSpawns;
+            _manager.onBeforeServerRpc += _spawnBatches.FlushDeferredSpawns;
         }
 
         private void Init()
@@ -412,8 +417,8 @@ namespace PurrNet.Modules
             _enabled = false;
             if (_asServer)
             {
-                _playersManager.onBeforeReliableOrderedSend -= FlushDeferredSpawns;
-                _manager.onBeforeServerRpc -= FlushDeferredSpawns;
+                _playersManager.onBeforeReliableOrderedSend -= _spawnBatches.FlushDeferredSpawns;
+                _manager.onBeforeServerRpc -= _spawnBatches.FlushDeferredSpawns;
             }
             _pendingUnauthorizedParentReverts.Clear();
             ClearAsyncSpawnState();
@@ -505,7 +510,7 @@ namespace PurrNet.Modules
             for (var i = 0; i < count; ++i)
                 OnDespawnPacket(player, data.despawnPackets[i], asServer);
 
-            FlushSpawnPackets();
+            _spawnBatches.Flush();
             data.Dispose();
         }
 
@@ -715,7 +720,7 @@ namespace PurrNet.Modules
                     _visibility.RefreshVisibilityForGameObject(player, first, parent);
                 }
 
-                FlushSpawnPackets();
+                _spawnBatches.Flush();
             }
         }
 
@@ -820,7 +825,7 @@ namespace PurrNet.Modules
                 }
 
                 _manager.FlushBatchedRPCs();
-                FlushSpawnPackets();
+                _spawnBatches.Flush();
             }
 
             if (identity.id.HasValue)
@@ -1101,7 +1106,7 @@ namespace PurrNet.Modules
                                 if (!nid.IsObserver(spawner)) continue;
                                 onObserverAdded?.Invoke(spawner, nid);
                                 nid.TriggerOnPreObserverAdded(spawner, true);
-                                _triggerLateObserverAdded.Add(new PlayerNid { player = spawner, nid = nid, isSpawner = true });
+                                _observerEvents.Add(spawner, nid, true);
                             }
 
                             var lastNid = list[count - 1];
@@ -1112,7 +1117,7 @@ namespace PurrNet.Modules
                                               _relayAsyncSpawns.Remove(data.packetIdx);
                             RefreshVisibilityAfterRemoteSpawn(list[0], relayAsync);
 
-                            DrainObserverEventsFor(list);
+                            _observerEvents.DrainFor(list);
                             break;
                         }
                     }
@@ -1138,30 +1143,6 @@ namespace PurrNet.Modules
             }
         }
 
-        private void DrainObserverEventsFor(DisposableList<NetworkIdentity> list)
-        {
-            for (int i = 0; i < _triggerLateObserverAdded.Count; i++)
-            {
-                var entry = _triggerLateObserverAdded[i];
-                if (!ListContainsNid(list, entry.nid)) continue;
-                if (!entry.nid || !entry.nid.isSpawned) continue;
-                entry.nid.TriggerOnObserverAdded(entry.player, entry.isSpawner);
-                onLateObserverAdded?.Invoke(entry.player, entry.nid);
-            }
-            for (int i = _triggerLateObserverAdded.Count - 1; i >= 0; i--)
-            {
-                if (ListContainsNid(list, _triggerLateObserverAdded[i].nid))
-                    _triggerLateObserverAdded.RemoveAt(i);
-            }
-        }
-
-        private static bool ListContainsNid(DisposableList<NetworkIdentity> list, NetworkIdentity target)
-        {
-            for (int i = 0; i < list.Count; i++)
-                if (list[i] == target) return true;
-            return false;
-        }
-
         private void RefreshVisibilityAfterRemoteSpawn(NetworkIdentity root, bool relayAsync)
         {
             if (!root)
@@ -1184,7 +1165,7 @@ namespace PurrNet.Modules
                     --_asyncVisibilityDepth;
             }
 
-            FlushSpawnPackets();
+            _spawnBatches.Flush();
         }
 
         private void ProcessBufferedFinishSpawnsFor(SpawnID packetIdx)
@@ -1226,7 +1207,7 @@ namespace PurrNet.Modules
                             if (!nid.IsObserver(spawner)) continue;
                             onObserverAdded?.Invoke(spawner, nid);
                             nid.TriggerOnPreObserverAdded(spawner, true);
-                            _triggerLateObserverAdded.Add(new PlayerNid { player = spawner, nid = nid, isSpawner = true });
+                            _observerEvents.Add(spawner, nid, true);
                         }
 
                         var lastNid = list[count - 1];
@@ -1237,7 +1218,7 @@ namespace PurrNet.Modules
                                           _relayAsyncSpawns.Remove(packetIdx);
                         RefreshVisibilityAfterRemoteSpawn(list[0], relayAsync);
 
-                        DrainObserverEventsFor(list);
+                        _observerEvents.DrainFor(list);
                     }
 
                     bool isHost = IsServerHost();
@@ -1340,7 +1321,7 @@ namespace PurrNet.Modules
 
                 _visibility.ClearVisibilityForGameObject(root, player);
             }
-            FlushSpawnPackets();
+            _spawnBatches.Flush();
             HashSetPool<NetworkIdentity>.Destroy(roots);
         }
 
@@ -1680,7 +1661,7 @@ namespace PurrNet.Modules
             }
 
             if (flushData)
-                FlushSpawnPackets();
+                _spawnBatches.Flush();
             return true;
         }
 
@@ -1729,14 +1710,7 @@ namespace PurrNet.Modules
 
             _toSpawnNextFrame.Remove(identity);
             _toSpawnNextFrameBuffer.Remove(identity);
-            if (_triggerLateObserverAdded.Contains(identity))
-            {
-                for (var i = _triggerLateObserverAdded.Count - 1; i >= 0; i--)
-                {
-                    if (_triggerLateObserverAdded[i].nid == identity)
-                        _triggerLateObserverAdded.RemoveAt(i);
-                }
-            }
+            _observerEvents.Remove(identity);
 
             if (!_registry.Rollback(identity))
                 return;
@@ -2283,7 +2257,7 @@ namespace PurrNet.Modules
         {
             if (_asServer && _scenePlayers.TryGetPlayersInScene(_sceneId, out var players))
                 _visibility.EvaluateAll(players, spawnedIdentities);
-            FlushSpawnPackets();
+            _spawnBatches.Flush();
         }
 
         private void OnPlayerLoadedScene(PlayerID player, SceneID scene, bool asserver)
@@ -2317,7 +2291,7 @@ namespace PurrNet.Modules
                 _visibility.RefreshVisibilityForGameObject(player, root);
             }
 
-            FlushSpawnPackets();
+            _spawnBatches.Flush();
             SendSceneSpawnReconcile(player);
             HashSetPool<NetworkIdentity>.Destroy(roots);
         }
@@ -2359,7 +2333,7 @@ namespace PurrNet.Modules
                         _visibility.RefreshVisibilityForGameObject(player, root);
                 }
 
-                FlushSpawnPackets();
+                _spawnBatches.Flush();
                 HashSetPool<NetworkIdentity>.Destroy(roots);
             }
 
@@ -2389,7 +2363,7 @@ namespace PurrNet.Modules
                     _visibility.RefreshVisibilityForGameObject(player, root);
             }
 
-            FlushSpawnPackets();
+            _spawnBatches.Flush();
             HashSetPool<NetworkIdentity>.Destroy(roots);
         }
 
@@ -2410,7 +2384,7 @@ namespace PurrNet.Modules
                     _visibility.RefreshVisibilityForGameObject(player, identity);
                 }
 
-                FlushSpawnPackets();
+                _spawnBatches.Flush();
             }
         }
 
@@ -2426,71 +2400,7 @@ namespace PurrNet.Modules
         {
             if (_asServer && _scenePlayers.IsPlayerLoadedInScene(player, _sceneId))
                 _visibility.RefreshVisibilityForGameObject(player, root);
-            FlushSpawnPackets();
-        }
-
-        private ulong _nextPacketIdx;
-
-        struct PlayerNid
-        {
-            public PlayerID player;
-            public NetworkIdentity nid;
-            public bool isSpawner;
-        }
-
-        // Pending late observer-added callbacks, with a per-identity count so despawning an
-        // identity that has none queued does not scan the whole list once per observer.
-        private sealed class PlayerNidQueue
-        {
-            private readonly List<PlayerNid> _items = new();
-            private readonly Dictionary<NetworkIdentity, int> _counts = new();
-
-            public int Count => _items.Count;
-
-            public PlayerNid this[int index] => _items[index];
-
-            public void Add(PlayerNid item)
-            {
-                _items.Add(item);
-                if (item.nid is not null)
-                    _counts[item.nid] = _counts.TryGetValue(item.nid, out var n) ? n + 1 : 1;
-            }
-
-            public void RemoveAt(int index)
-            {
-                var nid = _items[index].nid;
-                _items.RemoveAt(index);
-                if (nid is not null && _counts.TryGetValue(nid, out var n))
-                {
-                    if (n <= 1)
-                        _counts.Remove(nid);
-                    else
-                        _counts[nid] = n - 1;
-                }
-            }
-
-            public bool Contains(NetworkIdentity nid) => nid is not null && _counts.ContainsKey(nid);
-
-            public void Clear()
-            {
-                _items.Clear();
-                _counts.Clear();
-            }
-        }
-
-        private readonly PlayerNidQueue _triggerLateObserverAdded = new PlayerNidQueue();
-        private readonly Dictionary<PlayerID, SpawnPacketBatch> _spawnPackets = new();
-
-        private void ClearPendingLateObserverAdded(PlayerID player, NetworkIdentity id)
-        {
-            if (!_triggerLateObserverAdded.Contains(id))
-                return;
-
-            for (var i = 0; i < _triggerLateObserverAdded.Count; i++)
-            {
-                if (_triggerLateObserverAdded[i].player == player && _triggerLateObserverAdded[i].nid == id)
-                    _triggerLateObserverAdded.RemoveAt(i--);
-            }
+            _spawnBatches.Flush();
         }
 
         private bool MoveObserversToAsyncPending(SpawnID spawnId, PlayerID player,
@@ -2672,12 +2582,7 @@ namespace PurrNet.Modules
 
                     onObserverAdded?.Invoke(player, identity);
                     identity.TriggerOnPreObserverAdded(player, false);
-                    _triggerLateObserverAdded.Add(new PlayerNid
-                    {
-                        player = player,
-                        nid = identity,
-                        isSpawner = false
-                    });
+                    _observerEvents.Add(player, identity, false);
                 }
 
                 for (var i = 0; i < pending.identities.Count; i++)
@@ -2791,8 +2696,6 @@ namespace PurrNet.Modules
         static readonly ProfilerMarker _spawnPacketMarker = new ProfilerMarker("PurrNet.Hierarchy.SpawnPacket");
         static readonly ProfilerMarker _preObserverMarker = new ProfilerMarker("PurrNet.Hierarchy.PreObserverAdded");
         static readonly ProfilerMarker _visibilityLostMarker = new ProfilerMarker("PurrNet.Hierarchy.VisibilityLost");
-        static readonly ProfilerMarker _flushSpawnMarker = new ProfilerMarker("PurrNet.Hierarchy.FlushSpawn");
-        static readonly ProfilerMarker _lateObserversMarker = new ProfilerMarker("PurrNet.Hierarchy.LateObservers");
         static readonly ProfilerMarker _asyncInstantiateCompletedMarker = new ProfilerMarker("PurrNet.Hierarchy.AsyncInstantiateCompleted");
         static readonly ProfilerMarker _asyncInstantiateSetupPrefabMarker = new ProfilerMarker("PurrNet.Hierarchy.AsyncInstantiate.SetupPrefab");
         static readonly ProfilerMarker _asyncInstantiateValidateShapeMarker = new ProfilerMarker("PurrNet.Hierarchy.AsyncInstantiate.ValidateShape");
@@ -2890,7 +2793,7 @@ namespace PurrNet.Modules
                         var nid = children[i];
                         onObserverAdded?.Invoke(player, nid);
                         nid.TriggerOnPreObserverAdded(player, false);
-                        _triggerLateObserverAdded.Add(new PlayerNid { player = player, nid = nid, isSpawner = false });
+                        _observerEvents.Add(player, nid, false);
                     }
                 }
                 else PurrLogger.LogError($"Failed to get prototype for '{scope.name}'.", scope);
@@ -2925,11 +2828,7 @@ namespace PurrNet.Modules
 
             var spawned = cached.children;
             var rootId = spawned[0].id.Value;
-            if (!_spawnIdxByRoot.TryGetValue(rootId, out var idx))
-            {
-                idx = _nextPacketIdx++;
-                _spawnIdxByRoot.Add(rootId, idx);
-            }
+            var idx = _spawnBatches.IndexForRoot(rootId);
 
             bool bypassPool = _hasConfiguredPoolBypass && ShouldBypassConfiguredPool(spawned);
             BitPacker data = null;
@@ -2971,7 +2870,7 @@ namespace PurrNet.Modules
 
                         var localcache = ListPool<NetworkIdentity>.Instantiate();
                         localcache.AddRange(spawned);
-                        AddBatchedSpawnPacket(player, new SpawnPacket
+                        _spawnBatches.AddSpawn(player, new SpawnPacket
                         {
                             sceneId = _sceneId,
                             packetIdx = new SpawnID(idx, player, _playersManager.localPlayerId),
@@ -2989,7 +2888,7 @@ namespace PurrNet.Modules
                         var nid = spawned[i];
                         onObserverAdded?.Invoke(player, nid);
                         nid.TriggerOnPreObserverAdded(player, false);
-                        _triggerLateObserverAdded.Add(new PlayerNid { player = player, nid = nid, isSpawner = false });
+                        _observerEvents.Add(player, nid, false);
                     }
                 }
             }
@@ -2999,35 +2898,17 @@ namespace PurrNet.Modules
             }
         }
 
-        private void AddBatchedSpawnPacket(PlayerID player, in SpawnPacket packet)
-        {
-            if (!_spawnPackets.TryGetValue(player, out var batch))
-            {
-                batch = new SpawnPacketBatch(
-                    _sceneId,
-                    DisposableList<SpawnPacket>.Create(),
-                    DisposableList<DespawnPacket>.Create()
-                );
-                batch.spawnPackets.Add(packet);
-                _spawnPackets.Add(player, batch);
-            }
-            else
-            {
-                batch.spawnPackets.Add(packet);
-            }
-        }
-
         private void OnObserverChanged(PlayerID player, NetworkIdentity identity, bool isObserver)
         {
             if (isObserver)
             {
                 onObserverAdded?.Invoke(player, identity);
                 identity.TriggerOnPreObserverAdded(player, false);
-                _triggerLateObserverAdded.Add(new PlayerNid { player = player, nid = identity, isSpawner = false });
+                _observerEvents.Add(player, identity, false);
                 return;
             }
 
-            ClearPendingLateObserverAdded(player, identity);
+            _observerEvents.Remove(player, identity);
             identity.TriggerOnObserverRemoved(player);
             onObserverRemoved?.Invoke(player, identity);
         }
@@ -3055,7 +2936,7 @@ namespace PurrNet.Modules
                     var child = children[i];
                     if (child.TryRemoveMutedObserver(player))
                         continue;
-                    ClearPendingLateObserverAdded(player, child);
+                    _observerEvents.Remove(player, child);
                     child.TriggerOnObserverRemoved(player);
                     onObserverRemoved?.Invoke(player, child);
                 }
@@ -3084,7 +2965,7 @@ namespace PurrNet.Modules
                 if (child.TryRemoveMutedObserver(player) || unconfirmed.Contains(child))
                     continue;
 
-                ClearPendingLateObserverAdded(player, child);
+                _observerEvents.Remove(player, child);
                 child.TriggerOnObserverRemoved(player);
                 onObserverRemoved?.Invoke(player, child);
             }
@@ -3094,7 +2975,7 @@ namespace PurrNet.Modules
                 var removed = confirmedRemoved[i];
                 if (!removed || children.Contains(removed))
                     continue;
-                ClearPendingLateObserverAdded(player, removed);
+                _observerEvents.Remove(player, removed);
                 removed.TriggerOnObserverRemoved(player);
                 onObserverRemoved?.Invoke(player, removed);
             }
@@ -3163,20 +3044,7 @@ namespace PurrNet.Modules
 
             if (batched)
             {
-                if (!_spawnPackets.TryGetValue(player, out var batch))
-                {
-                    batch = new SpawnPacketBatch(
-                        _sceneId,
-                        DisposableList<SpawnPacket>.Create(),
-                        DisposableList<DespawnPacket>.Create()
-                    );
-                    batch.despawnPackets.Add(packet);
-                    _spawnPackets.Add(player, batch);
-                }
-                else
-                {
-                    batch.despawnPackets.Add(packet);
-                }
+                _spawnBatches.AddDespawn(player, packet);
             }
             else
             {
@@ -3193,96 +3061,18 @@ namespace PurrNet.Modules
             return id.WithTarget(sender);
         }
 
-        private readonly Dictionary<NetworkID, ulong> _spawnIdxByRoot = new();
-
-        private readonly HashSet<NetworkID> _despawnedSinceFlush = new();
-        private bool _spawnFlushDeferred;
-
-        private readonly List<(PlayerID player, DisposableList<DespawnPacket> despawns)> _heldDespawns = new();
-        private readonly List<NetworkID> _heldDespawnedIds = new();
-
-        // Sends the tick's deferred spawns ahead of another reliable-ordered message. Queued
-        // despawns stay queued: RPCs about to be flushed for those objects must still precede them.
-        private void FlushDeferredSpawns()
-        {
-            if (!_spawnFlushDeferred)
-                return;
-
-            _heldDespawns.Clear();
-            foreach (var (player, batch) in _spawnPackets)
-            {
-                if (batch.despawnPackets.Count > 0)
-                    _heldDespawns.Add((player, batch.despawnPackets));
-            }
-
-            for (var i = 0; i < _heldDespawns.Count; i++)
-            {
-                var player = _heldDespawns[i].player;
-                var batch = _spawnPackets[player];
-                if (batch.spawnPackets.Count == 0)
-                {
-                    batch.spawnPackets.Dispose();
-                    _spawnPackets.Remove(player);
-                    continue;
-                }
-
-                batch.despawnPackets = DisposableList<DespawnPacket>.Create();
-                _spawnPackets[player] = batch;
-            }
-
-            _heldDespawnedIds.Clear();
-            _heldDespawnedIds.AddRange(_despawnedSinceFlush);
-
-            FlushSpawnPackets();
-
-            for (var i = 0; i < _heldDespawns.Count; i++)
-            {
-                var (player, despawns) = _heldDespawns[i];
-                _spawnPackets[player] = new SpawnPacketBatch(_sceneId, DisposableList<SpawnPacket>.Create(), despawns);
-            }
-
-            for (var i = 0; i < _heldDespawnedIds.Count; i++)
-                _despawnedSinceFlush.Add(_heldDespawnedIds[i]);
-
-            _heldDespawns.Clear();
-            _heldDespawnedIds.Clear();
-        }
-
-        // Batches carry all spawns before all despawns, so an id despawned earlier in this
-        // flush window must be sent before it is spawned again.
-        private void FlushIfRespawningDespawnedId(List<NetworkIdentity> spawned)
-        {
-            if (_despawnedSinceFlush.Count == 0)
-                return;
-
-            for (var i = 0; i < spawned.Count; i++)
-            {
-                var id = spawned[i] ? spawned[i].id : null;
-                if (id.HasValue && _despawnedSinceFlush.Contains(id.Value))
-                {
-                    FlushSpawnPackets();
-                    return;
-                }
-            }
-        }
-
         private SpawnID SendSpawnPacket(PlayerID player, GameObjectPrototype prototype,
             List<NetworkIdentity> spawned, bool batched, bool isAsync = false, bool borrowedPrototype = false)
         {
             if (batched && _asServer)
-                FlushIfRespawningDespawnedId(spawned);
+                _spawnBatches.FlushIfRespawningDespawnedId(spawned);
 
             ulong idx;
             if (batched && _asServer && spawned.Count > 0 && spawned[0] && spawned[0].id.HasValue)
             {
-                var rootId = spawned[0].id.Value;
-                if (!_spawnIdxByRoot.TryGetValue(rootId, out idx))
-                {
-                    idx = _nextPacketIdx++;
-                    _spawnIdxByRoot.Add(rootId, idx);
-                }
+                idx = _spawnBatches.IndexForRoot(spawned[0].id.Value);
             }
-            else idx = _nextPacketIdx++;
+            else idx = _spawnBatches.NextIndex();
 
             var spawnId = new SpawnID(idx, player, _playersManager.localPlayerId);
             if (_asServer && isAsync)
@@ -3328,20 +3118,7 @@ namespace PurrNet.Modules
 
             if (batched)
             {
-                if (!_spawnPackets.TryGetValue(player, out var batch))
-                {
-                    batch = new SpawnPacketBatch(
-                        _sceneId,
-                        DisposableList<SpawnPacket>.Create(),
-                        DisposableList<DespawnPacket>.Create()
-                    );
-                    batch.spawnPackets.Add(packet);
-                    _spawnPackets.Add(player, batch);
-                }
-                else
-                {
-                    batch.spawnPackets.Add(packet);
-                }
+                _spawnBatches.AddSpawn(player, packet);
             }
             else
             {
@@ -3570,7 +3347,7 @@ namespace PurrNet.Modules
                 // messages, so a message per spawn stalls behind it on high-latency links. Anything
                 // sent reliable-ordered before the tick's flush flushes these first (see
                 // FlushDeferredSpawns), so nothing referencing the new objects can overtake them.
-                _spawnFlushDeferred = true;
+                _spawnBatches.DeferFlush();
             }
 
             AutoAssignOwnership(id);
@@ -3733,13 +3510,13 @@ namespace PurrNet.Modules
                     {
                         var despawnedId = children[i].id;
                         if (despawnedId.HasValue)
-                            _despawnedSinceFlush.Add(despawnedId.Value);
+                            _spawnBatches.RecordDespawn(despawnedId.Value);
                     }
 
                     if (_manager.HasPendingBatchedRPCs())
                     {
                         _manager.FlushBatchedRPCs();
-                        FlushSpawnPackets();
+                        _spawnBatches.Flush();
                     }
                 }
             }
@@ -3867,274 +3644,72 @@ namespace PurrNet.Modules
             }
         }
 
-        private static bool SamePrototype(in GameObjectPrototype a, in GameObjectPrototype b)
+        // Even a failed batch marks its asynchronous spawns as sent, so that the
+        // existing observer timeout can reclaim them. Only successful sends finish.
+        private void ProcessSpawnBatch(PlayerID player, DisposableList<SpawnPacket> packets, int count, bool failed)
         {
-            if (a.framework.list != null && ReferenceEquals(a.framework.list, b.framework.list) &&
-                ReferenceEquals(a.path, b.path))
-                return true;
-
-            if (a.position != b.position || a.rotation != b.rotation || a.scale != b.scale ||
-                !Nullable.Equals(a.parentID, b.parentID) || a.defaultParentSiblingIndex != b.defaultParentSiblingIndex)
-                return false;
-
-            if (!SameInts(a.path, b.path))
-                return false;
-
-            var fa = a.framework;
-            var fb = b.framework;
-            if (fa.list != null && ReferenceEquals(fa.list, fb.list))
-                return true;
-
-            if (fa.Count != fb.Count)
-                return false;
-
-            for (var i = 0; i < fa.Count; i++)
+            if (!player.isServer)
             {
-                var pa = fa[i];
-                var pb = fb[i];
-                if (!pa.pid.Equals(pb.pid) || !pa.id.Equals(pb.id) || pa.childCount.value != pb.childCount.value ||
-                    pa.isActive != pb.isActive || !pa.localTransform.Equals(pb.localTransform) ||
-                    !SameInts(pa.inversedRelativePath, pb.inversedRelativePath))
-                    return false;
+                for (var i = 0; i < count; i++)
+                {
+                    var packet = packets[i];
+
+                    if (packet.isAsync &&
+                        _pendingAsyncObservers.TryGetValue(packet.packetIdx, out var pendingAsync))
+                        pendingAsync.sent = true;
+
+                    if (failed || (_asServer && packet.isAsync))
+                        continue;
+
+                    if (packet.localcache != null)
+                    {
+                        for (var j = 0; j < packet.localcache.Count; j++)
+                        {
+                            var piece = packet.localcache[j];
+                            if (!piece) continue;
+                            var pieceid = piece.id;
+                            if (!pieceid.HasValue) continue;
+                            onSentSpawnPacket?.Invoke(player, _sceneId, pieceid.Value);
+                        }
+                    }
+                    else if (packet.prototype.framework.Count > 0)
+                    {
+                        for (var j = 0; j < packet.prototype.framework.Count; j++)
+                        {
+                            var piece = packet.prototype.framework[j];
+                            onSentSpawnPacket?.Invoke(player, _sceneId, piece.id);
+                        }
+                    }
+                }
             }
 
-            return true;
-        }
-
-        private static bool SameInts(int[] a, int[] b)
-        {
-            int la = a?.Length ?? 0;
-            int lb = b?.Length ?? 0;
-            if (la != lb)
-                return false;
-            for (var i = 0; i < la; i++)
-            {
-                if (a![i] != b![i])
-                    return false;
-            }
-
-            return true;
-        }
-
-        private static bool SameBatch(in SpawnPacketBatch a, in SpawnPacketBatch b)
-        {
-            var sa = a.spawnPackets;
-            var sb = b.spawnPackets;
-            if (sa.Count != sb.Count)
-                return false;
-
-            for (var i = 0; i < sa.Count; i++)
-            {
-                var pa = sa[i];
-                var pb = sb[i];
-                if (!pa.packetIdx.SameWire(pb.packetIdx) || pa.isAsync != pb.isAsync || pa.bypassPool != pb.bypassPool ||
-                    !pa.customData.Equals(pb.customData) || !SamePrototype(pa.prototype, pb.prototype))
-                    return false;
-            }
-
-            var da = a.despawnPackets;
-            var db = b.despawnPackets;
-            if (da.Count != db.Count)
-                return false;
-
-            for (var i = 0; i < da.Count; i++)
-            {
-                if (!da[i].parentId.Equals(db[i].parentId) || da[i].destroyAsync != db[i].destroyAsync)
-                    return false;
-            }
-
-            return true;
-        }
-
-        private readonly List<(PlayerID first, List<PlayerID> members)> _batchGroups = new();
-
-        /// <summary>
-        /// Players whose spawn batch could not be sent (e.g. larger than the transport can fragment).
-        /// They never received those spawns and nothing resends them, so they are out of sync for
-        /// good: they get no further spawn batches and are kicked at the end of
-        /// <see cref="PostNetworkMessages"/>. Kicking inside the flush would re-enter spawn and
-        /// visibility code from whatever user call triggered it.
-        /// </summary>
-        private readonly HashSet<PlayerID> _spawnFlushFailedPlayers = new();
-        private readonly List<PlayerID> _spawnFlushFailedScratch = new();
-
-        private void FlushSpawnPackets()
-        {
-            using var _ = _flushSpawnMarker.Auto();
-            _spawnFlushDeferred = false;
-            _spawnIdxByRoot.Clear();
-            _despawnedSinceFlush.Clear();
-
-            if (_spawnPackets.Count == 0)
-            {
-                ClearPrototypeCache();
+            if (failed)
                 return;
-            }
 
-            // Whatever happens below, the queued batches must be released and cleared. Leaving them
-            // queued after a failed send makes every later flush fail again with a bigger batch.
+            for (var i = 0; i < count; i++)
+            {
+                var packet = packets[i];
+                if (!(_asServer && packet.isAsync))
+                    _toCompleteNextFrame.Add(packet.packetIdx);
+            }
+        }
+
+        private void KickFailedPlayer(PlayerID player)
+        {
+            // Another scene's hierarchy may have kicked them already this frame.
+            if (!_asServer || !_playersManager.IsPlayerConnected(player))
+                return;
+
+            PurrLogger.LogError($"Kicking {player}: a spawn batch could not be sent to them, so their world is out of sync.");
+
             try
             {
-                foreach (var (player, batch) in _spawnPackets)
-                {
-                    if (player.isServer || _spawnFlushFailedPlayers.Contains(player))
-                        continue;
-
-                    bool grouped = false;
-                    for (var g = 0; g < _batchGroups.Count && !grouped; g++)
-                    {
-                        var group = _batchGroups[g];
-                        if (SameBatch(_spawnPackets[group.first], batch))
-                        {
-                            group.members.Add(player);
-                            grouped = true;
-                        }
-                    }
-
-                    if (!grouped)
-                    {
-                        var members = ListPool<PlayerID>.Instantiate();
-                        members.Add(player);
-                        _batchGroups.Add((player, members));
-                    }
-                }
-
-                for (var g = 0; g < _batchGroups.Count; g++)
-                {
-                    var (first, members) = _batchGroups[g];
-                    var batch = _spawnPackets[first];
-                    try
-                    {
-                        if (members.Count == 1)
-                            _playersManager.Send(first, batch);
-                        else
-                            _playersManager.Send(members, batch);
-                    }
-                    catch (Exception e)
-                    {
-                        // Swallowed on purpose: the exception would otherwise abort the host code
-                        // that triggered this flush (a spawn, despawn or parent change) half-way.
-                        // For a group send the exception does not say which members got the batch,
-                        // so the whole group is treated as failed.
-                        for (var m = 0; m < members.Count; m++)
-                            _spawnFlushFailedPlayers.Add(members[m]);
-
-                        PurrLogger.LogError(
-                            $"Failed to send spawn batch ({batch.spawnPackets.Count} spawns, {batch.despawnPackets.Count} despawns) " +
-                            $"in scene {_sceneId} to {string.Join(", ", members)}. " +
-                            $"These players are missing objects and will be kicked. Error: {e.Message}");
-                    }
-                }
-
-                foreach (var (player, batch) in _spawnPackets)
-                {
-                    int count = batch.spawnPackets.Count;
-                    bool failed = _spawnFlushFailedPlayers.Contains(player);
-
-                    if (player.isServer)
-                    {
-                        _playersManager.SendToServer(batch);
-                    }
-                    else
-                    {
-                        for (var i = 0; i < count; i++)
-                        {
-                            var packet = batch.spawnPackets[i];
-
-                            // Marked sent even on failure so ExpireTimedOutAsyncObservers can clean it up.
-                            if (packet.isAsync &&
-                                _pendingAsyncObservers.TryGetValue(packet.packetIdx, out var pendingAsync))
-                                pendingAsync.sent = true;
-
-                            if (failed || (_asServer && packet.isAsync))
-                                continue;
-
-                            if (packet.localcache != null)
-                            {
-                                for (var j = 0; j < packet.localcache.Count; j++)
-                                {
-                                    var piece = packet.localcache[j];
-                                    if (!piece) continue;
-                                    var pieceid = piece.id;
-                                    if (!pieceid.HasValue) continue;
-                                    onSentSpawnPacket?.Invoke(player, _sceneId, pieceid.Value);
-                                }
-                            }
-                            else if (packet.prototype.framework.Count > 0)
-                            {
-                                for (var j = 0; j < packet.prototype.framework.Count; j++)
-                                {
-                                    var piece = packet.prototype.framework[j];
-                                    onSentSpawnPacket?.Invoke(player, _sceneId, piece.id);
-                                }
-                            }
-                        }
-                    }
-
-                    if (failed)
-                        continue;
-
-                    for (var i = 0; i < count; i++)
-                    {
-                        var packet = batch.spawnPackets[i];
-                        if (!(_asServer && packet.isAsync))
-                            _toCompleteNextFrame.Add(packet.packetIdx);
-                    }
-                }
+                _playersManager.KickPlayer(player);
             }
-            finally
+            catch (Exception e)
             {
-                for (var g = 0; g < _batchGroups.Count; g++)
-                    ListPool<PlayerID>.Destroy(_batchGroups[g].members);
-                _batchGroups.Clear();
-
-                foreach (var pair in _spawnPackets)
-                {
-                    try
-                    {
-                        pair.Value.Dispose();
-                    }
-                    catch (Exception e)
-                    {
-                        PurrLogger.LogException(e);
-                    }
-                }
-
-                _spawnPackets.Clear();
-                ClearPrototypeCache();
+                PurrLogger.LogException(e);
             }
-        }
-
-        private void KickPlayersWithFailedSpawnFlush()
-        {
-            if (_spawnFlushFailedPlayers.Count == 0)
-                return;
-
-            _spawnFlushFailedScratch.Clear();
-            _spawnFlushFailedScratch.AddRange(_spawnFlushFailedPlayers);
-            _spawnFlushFailedPlayers.Clear();
-
-            for (var i = 0; i < _spawnFlushFailedScratch.Count; i++)
-            {
-                var player = _spawnFlushFailedScratch[i];
-
-                // Another scene's hierarchy may have kicked them already this frame.
-                if (!_asServer || !_playersManager.IsPlayerConnected(player))
-                    continue;
-
-                PurrLogger.LogError($"Kicking {player}: a spawn batch could not be sent to them, so their world is out of sync.");
-
-                try
-                {
-                    _playersManager.KickPlayer(player);
-                }
-                catch (Exception e)
-                {
-                    PurrLogger.LogException(e);
-                }
-            }
-
-            _spawnFlushFailedScratch.Clear();
         }
 
         public void PreNetworkMessages()
@@ -4148,14 +3723,14 @@ namespace PurrNet.Modules
             RetryCollateralCancelledSpawns();
             FlushHeldAsyncSpawnReadies();
             ExpireTimedOutAsyncObservers();
-            FlushSpawnPackets();
-            SendDelayedObserverEvents();
+            _spawnBatches.Flush();
+            _observerEvents.Flush();
             TriggerSpawnSentEvents();
             _manager.FlushBatchedRPCs();
             onPreFinishSpawn?.Invoke(_sceneId);
             SendDelayedCompleteSpawns();
             SpawnDelayedIdentities();
-            KickPlayersWithFailedSpawnFlush();
+            _spawnBatches.KickFailedPlayers();
         }
 
         private void TriggerSpawnSentEvents()
@@ -4194,80 +3769,6 @@ namespace PurrNet.Modules
 
                 onIdentityAdded?.Invoke(toSpawn);
             }
-        }
-
-        private readonly Dictionary<(NetworkIdentity nid, bool isSpawner), List<PlayerID>> _observerBatches = new();
-        private readonly List<(NetworkIdentity nid, bool isSpawner)> _observerBatchOrder = new();
-
-        private void SendDelayedObserverEvents()
-        {
-            using var _ = _lateObserversMarker.Auto();
-            int count = _triggerLateObserverAdded.Count;
-            if (count == 0)
-                return;
-
-            if (count == 1)
-            {
-                var single = _triggerLateObserverAdded[0];
-                _triggerLateObserverAdded.Clear();
-                if (single.nid && single.nid.isSpawned)
-                {
-                    single.nid.TriggerOnObserverAdded(single.player, single.isSpawner);
-                    onLateObserverAdded?.Invoke(single.player, single.nid);
-                }
-                return;
-            }
-
-            // A spawn queues all of its observers back to back: reuse the previous entry's group
-            // instead of a dictionary lookup per (identity, observer).
-            NetworkIdentity lastNid = null;
-            bool lastSpawner = false;
-            List<PlayerID> lastPlayers = null;
-
-            for (var i = 0; i < count; i++)
-            {
-                var entry = _triggerLateObserverAdded[i];
-                if (lastPlayers != null && ReferenceEquals(entry.nid, lastNid) && entry.isSpawner == lastSpawner)
-                {
-                    lastPlayers.Add(entry.player);
-                    continue;
-                }
-
-                if (!entry.nid || !entry.nid.isSpawned)
-                    continue;
-
-                var key = (entry.nid, entry.isSpawner);
-                if (!_observerBatches.TryGetValue(key, out var players))
-                {
-                    players = ListPool<PlayerID>.Instantiate();
-                    _observerBatches.Add(key, players);
-                    _observerBatchOrder.Add(key);
-                }
-
-                players.Add(entry.player);
-                lastNid = entry.nid;
-                lastSpawner = entry.isSpawner;
-                lastPlayers = players;
-            }
-
-            _triggerLateObserverAdded.Clear();
-
-            for (var g = 0; g < _observerBatchOrder.Count; g++)
-            {
-                var key = _observerBatchOrder[g];
-                var players = _observerBatches[key];
-                if (key.nid && key.nid.isSpawned)
-                {
-                    key.nid.TriggerOnObserversAdded(players, key.isSpawner);
-                    for (var i = 0; i < players.Count; i++)
-                        onLateObserverAdded?.Invoke(players[i], key.nid);
-                }
-
-                ListPool<PlayerID>.Destroy(players);
-            }
-
-            _observerBatches.Clear();
-            _observerBatchOrder.Clear();
         }
 
         private readonly Dictionary<SpawnID, List<PlayerID>> _completeTargets = new();
@@ -4440,7 +3941,7 @@ namespace PurrNet.Modules
                 {
                     onObserverAdded?.Invoke(playerId, identity);
                     identity.TriggerOnPreObserverAdded(playerId, false);
-                    _triggerLateObserverAdded.Add(new PlayerNid { player = playerId, nid = identity, isSpawner = false });
+                    _observerEvents.Add(playerId, identity, false);
                 }
 
                 identity.TriggerSpawnEvent(false);
@@ -4465,7 +3966,7 @@ namespace PurrNet.Modules
 
             HashSetPool<NetworkIdentity>.Destroy(hostViewRoots);
 
-            if (!_spawnPackets.Remove(PlayerID.hostView, out var batch))
+            if (!_spawnBatches.TryTakeHostView(out var batch))
                 return;
 
             try
@@ -5144,7 +4645,7 @@ namespace PurrNet.Modules
             {
                 if (identity.TryRemoveObserver(player))
                 {
-                    ClearPendingLateObserverAdded(player, identity);
+                    _observerEvents.Remove(player, identity);
                     identity.TriggerOnObserverRemoved(player);
                     onObserverRemoved?.Invoke(player, identity);
                 }
@@ -5185,7 +4686,7 @@ namespace PurrNet.Modules
                 if (!removed)
                     continue;
                 identityHandled |= removed == identity;
-                ClearPendingLateObserverAdded(player, removed);
+                _observerEvents.Remove(player, removed);
                 removed.TriggerOnObserverRemoved(player);
                 onObserverRemoved?.Invoke(player, removed);
             }
@@ -5196,7 +4697,7 @@ namespace PurrNet.Modules
 
             if (identity.TryRemoveObserver(player))
             {
-                ClearPendingLateObserverAdded(player, identity);
+                _observerEvents.Remove(player, identity);
                 identity.TriggerOnObserverRemoved(player);
                 onObserverRemoved?.Invoke(player, identity);
             }
@@ -5334,7 +4835,7 @@ namespace PurrNet.Modules
                     var removed = confirmedRemoved[removedIndex];
                     if (!removed || removed == identity)
                         continue;
-                    ClearPendingLateObserverAdded(target, removed);
+                    _observerEvents.Remove(target, removed);
                     removed.TriggerOnObserverRemoved(target);
                     onObserverRemoved?.Invoke(target, removed);
                 }
