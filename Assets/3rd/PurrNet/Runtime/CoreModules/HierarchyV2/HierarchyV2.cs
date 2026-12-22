@@ -41,6 +41,7 @@ namespace PurrNet.Modules
         private readonly PendingSpawnQueue _pendingSpawns;
         private readonly AsyncObserverTracker _asyncObservers;
         private readonly AsyncSpawnCoordinator _asyncSpawns;
+        private readonly SpawnCompletionQueue _completions;
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
@@ -154,10 +155,12 @@ namespace PurrNet.Modules
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 ClearPrototypeCache, KickFailedPlayer);
             _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
-            _asyncObservers = new AsyncObserverTracker(_toCompleteNextFrame, OnAsyncObserverAdded,
+            var finishes = new List<SpawnID>();
+            _asyncObservers = new AsyncObserverTracker(finishes, OnAsyncObserverAdded,
                 SendAsyncObserverState, (player, root) => SendDespawnPacket(player, root, false),
                 EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
             _asyncSpawns = new AsyncSpawnCoordinator(this, sceneId, _registry, _pendingSpawns);
+            _completions = new SpawnCompletionQueue(sceneId, playersManager, _asyncObservers, finishes, CompleteLocalSpawn);
 
             _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
             _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
@@ -1370,8 +1373,7 @@ namespace PurrNet.Modules
             if (!identity)
                 return;
 
-            _toSpawnNextFrame.Remove(identity);
-            _toSpawnNextFrameBuffer.Remove(identity);
+            _completions.CancelLocal(identity);
             _observerEvents.Remove(identity);
 
             if (!_registry.Rollback(identity))
@@ -2102,7 +2104,7 @@ namespace PurrNet.Modules
                 else _playersManager.Send(player, packet);
                 packet.Dispose();
                 if (!(_asServer && isAsync))
-                    _toCompleteNextFrame.Add(spawnId);
+                    _completions.EnqueueFinish(spawnId);
             }
 
             return spawnId;
@@ -2455,7 +2457,7 @@ namespace PurrNet.Modules
             using (_despawnPendingSpawnsMarker.Auto())
             {
                 for (var i = 0; i < c; i++)
-                    CompletePendingSpawnsFor(children[i], isHost);
+                    _completions.CompleteBeforeDespawn(children[i], isHost);
             }
 
             bool wasDestroyAsync = _despawnDestroyAsync;
@@ -2656,7 +2658,7 @@ namespace PurrNet.Modules
             {
                 var packet = packets[i];
                 if (!(_asServer && packet.isAsync))
-                    _toCompleteNextFrame.Add(packet.packetIdx);
+                    _completions.EnqueueFinish(packet.packetIdx);
             }
         }
 
@@ -2693,186 +2695,24 @@ namespace PurrNet.Modules
                 _asyncObservers.ExpireTimedOut();
             _spawnBatches.Flush();
             _observerEvents.Flush();
-            TriggerSpawnSentEvents();
+            _completions.NotifySent();
             _manager.FlushBatchedRPCs();
             onPreFinishSpawn?.Invoke(_sceneId);
-            SendDelayedCompleteSpawns();
-            SpawnDelayedIdentities();
+            _completions.FlushFinishes(_asServer);
+            _completions.FlushLocal(IsServerHost());
             _spawnBatches.KickFailedPlayers();
         }
 
-        private void TriggerSpawnSentEvents()
+        private void CompleteLocalSpawn(NetworkIdentity identity, bool isHost)
         {
-            if (_toSpawnNextFrame.Count == 0)
-                return;
-
-            var snapshot = ListPool<NetworkIdentity>.Instantiate();
-            snapshot.AddRange(_toSpawnNextFrame);
-
-            for (var i = 0; i < snapshot.Count; i++)
+            identity.TriggerSpawnEvent(_asServer);
+            if (_asServer && isHost)
             {
-                var nid = snapshot[i];
-                if (!nid || !nid.isSpawned)
-                    continue;
-                nid.TriggerOnSpawnSent();
+                identity.SetIsSpawned(true, false);
+                identity.TriggerSpawnEvent(false);
             }
 
-            ListPool<NetworkIdentity>.Destroy(snapshot);
-        }
-
-        private void CompletePendingSpawnsFor(NetworkIdentity toSpawn, bool isHost)
-        {
-            if (_toSpawnNextFrame.Remove(toSpawn))
-            {
-                if (!toSpawn || !toSpawn.isSpawned)
-                    return;
-
-                toSpawn.TriggerSpawnEvent(_asServer);
-
-                if (_asServer && isHost)
-                {
-                    toSpawn.SetIsSpawned(true, false);
-                    toSpawn.TriggerSpawnEvent(false);
-                }
-
-                onIdentityAdded?.Invoke(toSpawn);
-            }
-        }
-
-        private readonly Dictionary<SpawnID, List<PlayerID>> _completeTargets = new();
-        private readonly List<SpawnID> _completeOrder = new();
-
-        private void SendDelayedCompleteSpawns()
-        {
-            if (_toCompleteNextFrame.Count == 0)
-                return;
-
-            if (!_asServer)
-            {
-                if (_toCompleteNextFrame.Count == 1)
-                {
-                    _playersManager.SendToServer(new FinishSpawnPacket
-                    {
-                        sceneId = _sceneId,
-                        packetIdx = _toCompleteNextFrame[0]
-                    });
-                }
-                else
-                {
-                    using var ids = DisposableList<SpawnID>.Create(_toCompleteNextFrame.Count);
-                    for (var i = 0; i < _toCompleteNextFrame.Count; i++)
-                        ids.Add(_toCompleteNextFrame[i]);
-
-                    _playersManager.SendToServer(new FinishSpawnPacketBatch
-                    {
-                        sceneId = _sceneId,
-                        packetIds = ids
-                    });
-                }
-
-                _toCompleteNextFrame.Clear();
-                return;
-            }
-
-            for (var i = 0; i < _toCompleteNextFrame.Count; i++)
-            {
-                var toComplete = _toCompleteNextFrame[i];
-                var key = toComplete.WithTarget(default);
-                if (!_completeTargets.TryGetValue(key, out var targets))
-                {
-                    targets = ListPool<PlayerID>.Instantiate();
-                    _completeTargets.Add(key, targets);
-                    _completeOrder.Add(key);
-                }
-
-                targets.Add(toComplete.target);
-
-                _asyncObservers.MarkFinished(toComplete);
-            }
-
-            if (_completeOrder.Count == 1)
-            {
-                var key = _completeOrder[0];
-                var targets = _completeTargets[key];
-                var packet = new FinishSpawnPacket
-                {
-                    sceneId = _sceneId,
-                    packetIdx = key
-                };
-
-                if (targets.Count == 1)
-                    _playersManager.Send(targets[0], packet);
-                else
-                    _playersManager.Send(targets, packet);
-                ListPool<PlayerID>.Destroy(targets);
-            }
-            else
-            {
-                // Batch consecutive keys targeting the exact same player set into one FinishSpawnPacketBatch.
-                int i = 0;
-                while (i < _completeOrder.Count)
-                {
-                    var firstTargets = _completeTargets[_completeOrder[i]];
-                    int runEnd = i + 1;
-                    while (runEnd < _completeOrder.Count &&
-                           PlayerListsEqual(firstTargets, _completeTargets[_completeOrder[runEnd]]))
-                    {
-                        runEnd++;
-                    }
-
-                    int runLen = runEnd - i;
-                    if (runLen == 1)
-                    {
-                        var packet = new FinishSpawnPacket
-                        {
-                            sceneId = _sceneId,
-                            packetIdx = _completeOrder[i]
-                        };
-                        if (firstTargets.Count == 1)
-                            _playersManager.Send(firstTargets[0], packet);
-                        else
-                            _playersManager.Send(firstTargets, packet);
-                    }
-                    else
-                    {
-                        using var ids = DisposableList<SpawnID>.Create(runLen);
-                        for (int k = i; k < runEnd; k++)
-                            ids.Add(_completeOrder[k]);
-
-                        var batch = new FinishSpawnPacketBatch
-                        {
-                            sceneId = _sceneId,
-                            packetIds = ids
-                        };
-                        if (firstTargets.Count == 1)
-                            _playersManager.Send(firstTargets[0], batch);
-                        else
-                            _playersManager.Send(firstTargets, batch);
-                    }
-
-                    for (int k = i; k < runEnd; k++)
-                        ListPool<PlayerID>.Destroy(_completeTargets[_completeOrder[k]]);
-
-                    i = runEnd;
-                }
-            }
-
-            _completeTargets.Clear();
-            _completeOrder.Clear();
-            _toCompleteNextFrame.Clear();
-        }
-
-        private static bool PlayerListsEqual(List<PlayerID> a, List<PlayerID> b)
-        {
-            int count = a.Count;
-            if (count != b.Count)
-                return false;
-            for (int i = 0; i < count; i++)
-            {
-                if (a[i] != b[i])
-                    return false;
-            }
-            return true;
+            onIdentityAdded?.Invoke(identity);
         }
 
         private void CatchupClient(PlayerID playerId)
@@ -2896,7 +2736,7 @@ namespace PurrNet.Modules
                 if (!identity.id.HasValue)
                     continue;
 
-                if (_toSpawnNextFrame.Contains(identity))
+                if (_completions.IsPending(identity))
                     continue;
 
                 identity.SetIsSpawned(true, false);
@@ -2941,7 +2781,7 @@ namespace PurrNet.Modules
                 _playersManager.Send(PlayerID.hostView, batch);
 
                 for (var i = 0; i < batch.spawnPackets.Count; i++)
-                    _toCompleteNextFrame.Add(batch.spawnPackets[i].packetIdx);
+                    _completions.EnqueueFinish(batch.spawnPackets[i].packetIdx);
             }
             catch (Exception e)
             {
@@ -2974,34 +2814,6 @@ namespace PurrNet.Modules
             }
 
             return false;
-        }
-
-        private void SpawnDelayedIdentities()
-        {
-            bool isHost = IsServerHost();
-
-            // swap buffers to avoid editing while iterating
-            var actual = _toSpawnNextFrame;
-            _toSpawnNextFrame = _toSpawnNextFrameBuffer;
-            _toSpawnNextFrameBuffer = actual;
-
-            // trigger spawn events
-            foreach (var toSpawn in actual)
-            {
-                if (!toSpawn || !toSpawn.isSpawned) continue;
-
-                toSpawn.TriggerSpawnEvent(_asServer);
-
-                if (_asServer && isHost)
-                {
-                    toSpawn.SetIsSpawned(true, false);
-                    toSpawn.TriggerSpawnEvent(false);
-                }
-
-                onIdentityAdded?.Invoke(toSpawn);
-            }
-
-            actual.Clear();
         }
 
         public static void SetLocalPosAndRot(Transform t, Vector3 pos, Quaternion rot, Vector3 scale)
@@ -3467,11 +3279,6 @@ namespace PurrNet.Modules
             return result;
         }
 
-        HashSet<NetworkIdentity> _toSpawnNextFrame = new HashSet<NetworkIdentity>();
-        HashSet<NetworkIdentity> _toSpawnNextFrameBuffer = new HashSet<NetworkIdentity>();
-
-        readonly List<SpawnID> _toCompleteNextFrame = new List<SpawnID>();
-
         /// <summary>
         /// For manual spawning of identities with custom spawn data.
         /// Custom data is deserialized after identity setup and before early-spawn callbacks.
@@ -3665,7 +3472,7 @@ namespace PurrNet.Modules
                     TriggerEarlySpawnForRegisteredIdentity(identity);
 
                 if (isLocalSpawn)
-                    _toSpawnNextFrame.Add(identity);
+                    _completions.EnqueueLocal(identity);
             }
         }
 
@@ -3703,8 +3510,7 @@ namespace PurrNet.Modules
 
         internal void CleanupDestroyedIdentity(NetworkIdentity identity)
         {
-            _toSpawnNextFrame.Remove(identity);
-            _toSpawnNextFrameBuffer.Remove(identity);
+            _completions.CancelLocal(identity);
 
             var nid = identity.GetNetworkID(_asServer) ?? identity.id;
             if (!nid.HasValue)
