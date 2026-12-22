@@ -346,7 +346,9 @@ namespace PurrNet
         protected override void OnInitializeModules()
         {
             base.OnInitializeModules();
-            InitializeStateOrdering();
+            _ordering.ResetPeer();
+            if (isServer)
+                _ordering.InitializeServer(connectedController);
         }
 
         protected override void OnEarlySpawn()
@@ -410,7 +412,7 @@ namespace PurrNet
             };
 
             bool validatedServerAnchor = false;
-            if (TryGetLatestServerState(out var latestState))
+            if (isServer && _ordering.TryGetLatest(out var latestState))
                 stateData = latestState;
             else if (isServer)
             {
@@ -434,7 +436,7 @@ namespace PurrNet
             _softParent = null;
             ClearParentBodyCache();
             _send.ForgetSettings();
-            ResetStateOrdering();
+            _ordering.Reset();
         }
 
         protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
@@ -556,7 +558,7 @@ namespace PurrNet
                 parent = parentIdentity,
                 isSoftParent = isSoft,
                 time = clockNow,
-                sequence = NextStateSequence()
+                sequence = _ordering.NextSourceSequence()
             };
 
             if (ValidateOutgoingSnapshot(in stateData, "controller adoption"))
@@ -657,51 +659,33 @@ namespace PurrNet
                 parent = parentIdentity,
                 isSoftParent = isSoft,
                 time = clockNow,
-                sequence = NextStateSequence()
+                sequence = _ordering.NextSourceSequence()
             };
 
-            bool sent = reliable
-                ? SendReliableState(stateData)
-                : SendUnreliableState(stateData);
-
-            if (!sent)
+            if (!ValidateOutgoingSnapshot(in stateData, reliable ? "reliable state" : "unreliable state"))
                 return;
+
+            if (isServer)
+            {
+                if (!_ordering.TryRelay(ref stateData))
+                    return;
+                if (reliable)
+                    SyncReliableState(stateData);
+                else
+                    SyncState(stateData);
+            }
+            else if (reliable)
+            {
+                SendReliableStateToServer(stateData);
+            }
+            else
+            {
+                SendStateToServer(stateData);
+            }
 
             // A local RPC callback may already have changed the live target.
             _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
             _send.wasSettled = IsSettledState(linVel, angVel);
-        }
-
-        private bool SendUnreliableState(RigidbodyStateData stateData)
-        {
-            if (!ValidateOutgoingSnapshot(in stateData, "unreliable state"))
-                return false;
-
-            if (isServer)
-            {
-                if (!TryPrepareStateForServerRelay(ref stateData))
-                    return false;
-                SyncState(stateData);
-            }
-            else
-                SendStateToServer(stateData);
-            return true;
-        }
-
-        private bool SendReliableState(RigidbodyStateData stateData)
-        {
-            if (!ValidateOutgoingSnapshot(in stateData, "reliable state"))
-                return false;
-
-            if (isServer)
-            {
-                if (!TryPrepareStateForServerRelay(ref stateData))
-                    return false;
-                SyncReliableState(stateData);
-            }
-            else
-                SendReliableStateToServer(stateData);
-            return true;
         }
 
         private void NonControllerTick()
@@ -1139,7 +1123,7 @@ namespace PurrNet
             if (!TryResolveReceivedParent(data.parent, data.positionFrame, out var parentTrs))
                 return;
 
-            if (!orderAlreadyAccepted && !TryAcceptStateOrder(in data))
+            if (!orderAlreadyAccepted && !TryAcceptStateOrder(data.authorityEpoch, data.sequence))
                 return;
 
             ApplyReceivedSoftParent(data.parent, data.isSoftParent);
@@ -2235,7 +2219,7 @@ namespace PurrNet
             if (!TryToWorldPosition(syncPos, parentTrs, data.positionFrame, out var worldPos))
                 return;
 
-            if (!TryAcceptStateOrder(in data))
+            if (!TryAcceptStateOrder(data.authorityEpoch, data.sequence))
                 return;
 
             ApplyReceivedSoftParent(data.parent, data.isSoftParent);
@@ -2263,7 +2247,7 @@ namespace PurrNet
             if (!TryResolveReceivedParent(data.parent, data.positionFrame, out var parentTrs))
                 return;
 
-            if (!TryAcceptStateOrder(in data))
+            if (!TryAcceptStateOrder(data.authorityEpoch, data.sequence))
                 return;
 
             ApplyReceivedSoftParent(data.parent, data.isSoftParent);
@@ -2295,18 +2279,8 @@ namespace PurrNet
         [ServerRpc(channel: Channel.Unreliable, deltaPacked: true)]
         private void SendStateToServer(RigidbodyStateData data, RPCInfo info = default)
         {
-            if (!ValidateIncomingSnapshot(in data, "server receive"))
-                return;
-
-            if (!IsCurrentControllerSender(info))
-                return;
-
-            RestampToServerClock(ref data, info.sender);
-
-            if (!TryPrepareStateForServerRelay(ref data))
-                return;
-
-            SyncState(data);
+            if (TryRelayControllerState(ref data, in info, "server receive"))
+                SyncState(data);
         }
 
         [ObserversRpc(channel: Channel.ReliableOrdered, deltaPacked: true, runLocally: true)]
@@ -2321,18 +2295,8 @@ namespace PurrNet
         [ServerRpc(channel: Channel.ReliableOrdered, deltaPacked: true)]
         private void SendReliableStateToServer(RigidbodyStateData data, RPCInfo info = default)
         {
-            if (!ValidateIncomingSnapshot(in data, "reliable server receive"))
-                return;
-
-            if (!IsCurrentControllerSender(info))
-                return;
-
-            RestampToServerClock(ref data, info.sender);
-
-            if (!TryPrepareStateForServerRelay(ref data))
-                return;
-
-            SyncReliableState(data);
+            if (TryRelayControllerState(ref data, in info, "reliable server receive"))
+                SyncReliableState(data);
         }
 
         [ObserversRpc(runLocally: true, channel: Channel.Unreliable)]
@@ -2480,7 +2444,7 @@ namespace PurrNet
                 angularVelocity = ReadAngularVelocity(parentTrs),
                 parent = parentIdentity,
                 isSoftParent = isSoft,
-                sequence = NextStateSequence()
+                sequence = _ordering.NextSourceSequence()
             };
 
             if (!isServer)
@@ -2489,7 +2453,7 @@ namespace PurrNet
                 return;
             }
 
-            StampServerTeleportOrder(ref data);
+            _ordering.StampTeleport(ref data);
             Teleport(data);
         }
 
@@ -2499,7 +2463,7 @@ namespace PurrNet
             if (!IsCurrentControllerSender(info))
                 return;
 
-            StampServerTeleportOrder(ref data);
+            _ordering.StampTeleport(ref data);
             Teleport(data);
         }
 
