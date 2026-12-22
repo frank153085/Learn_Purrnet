@@ -263,9 +263,9 @@ namespace PurrNet.Transports
                 frame[0] = asServer ? (byte)HOST_PACKET_TYPE.WEBRTC_SIGNAL : byte.MaxValue;
                 Buffer.BlockCopy(json, 0, frame, 1, json.Length);
                 if (_owner._isUsingUDP)
-                    (asServer ? _owner._relayServerPeer : _owner._relayClientPeer)?.Send(frame, LiteNetLib.DeliveryMethod.ReliableOrdered);
+                    (asServer ? _owner._hostChannel.relayPeer : _owner._clientChannel.relayPeer)?.Send(frame, LiteNetLib.DeliveryMethod.ReliableOrdered);
                 else
-                    (asServer ? _owner._server : _owner._client)?.Send(new ArraySegment<byte>(frame), 2);
+                    (asServer ? _owner._hostChannel.web : _owner._clientChannel.web)?.Send(new ArraySegment<byte>(frame), 2);
             }
 
             private void Fail(Session session)

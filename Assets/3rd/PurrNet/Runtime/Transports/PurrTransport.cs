@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
-using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
@@ -288,7 +286,7 @@ namespace PurrNet.Transports
         [UnityEngine.Scripting.Preserve]
         private void ReportConsensusProtocol(int protocol)
         {
-            if (consensus && _clientState == ConnectionState.Connecting && protocol is >= 1 and <= 3)
+            if (consensus && clientState == ConnectionState.Connecting && protocol is >= 1 and <= 3)
                 _consensusProtocol = (ConnectionProtocol)protocol;
         }
 
@@ -425,14 +423,14 @@ namespace PurrNet.Transports
         }
 
         /// <summary>Client protocol, or None unless connected.</summary>
-        public ConnectionProtocol clientConnectionProtocol => _clientState == ConnectionState.Connected
+        public ConnectionProtocol clientConnectionProtocol => clientState == ConnectionState.Connected
             ? (consensus ? _consensusProtocol : webRtc.clientDirect ? ConnectionProtocol.WebRTC
-                : GetConnectionProtocol(_clientNat.direct ? _clientNat.hostPeer : _relayClientPeer, _client))
+                : GetConnectionProtocol(_clientNat.direct ? _clientNat.hostPeer : _clientChannel.relayPeer, _clientChannel.web))
             : ConnectionProtocol.None;
 
         /// <summary>Protocol of the local host-to-relay link, or None unless connected.</summary>
-        public ConnectionProtocol hostConnectionProtocol => _listenerState == ConnectionState.Connected
-            ? GetConnectionProtocol(_relayServerPeer, _server)
+        public ConnectionProtocol hostConnectionProtocol => listenerState == ConnectionState.Connected
+            ? GetConnectionProtocol(_hostChannel.relayPeer, _hostChannel.web)
             : ConnectionProtocol.None;
 
         private ConnectionProtocol GetConnectionProtocol(NetPeer udpPeer, PurrWebClient webClient)
@@ -452,7 +450,7 @@ namespace PurrNet.Transports
             {
                 if (_clientNat.pending || webRtc.clientPending)
                     return SessionLink.Resolving;
-                if (_clientState != ConnectionState.Connected)
+                if (clientState != ConnectionState.Connected)
                     return SessionLink.None;
                 return _clientNat.direct || webRtc.clientDirect ? SessionLink.P2P : SessionLink.Relay;
             }
@@ -646,8 +644,8 @@ namespace PurrNet.Transports
         public event OnDataSent onDataSent;
         public event OnConnectionState onConnectionState;
 
-        private ConnectionState _listenerState = ConnectionState.Disconnected;
-        private ConnectionState _clientState = ConnectionState.Disconnected;
+        private readonly RelayChannel _hostChannel = new(asServer: true);
+        private readonly RelayChannel _clientChannel = new(asServer: false);
 
         public bool shouldServerSendKeepAlive => true;
 
@@ -655,28 +653,14 @@ namespace PurrNet.Transports
 
         public ConnectionState listenerState
         {
-            get => _listenerState;
-            private set
-            {
-                if (_listenerState == value)
-                    return;
-
-                _listenerState = value;
-                onConnectionState?.Invoke(value, true);
-            }
+            get => _hostChannel.state;
+            private set => _hostChannel.SetState(this, value);
         }
 
         public ConnectionState clientState
         {
-            get => _clientState;
-            private set
-            {
-                if (_clientState == value)
-                    return;
-
-                _clientState = value;
-                onConnectionState?.Invoke(value, false);
-            }
+            get => _clientChannel.state;
+            private set => _clientChannel.SetState(this, value);
         }
 
         public bool SupportsChannel(Channel channel)
@@ -691,7 +675,7 @@ namespace PurrNet.Transports
 
             if (_isUsingUDP)
             {
-                var peer = asServer ? _udpServer?.FirstPeer : _udpClient?.FirstPeer;
+                var peer = asServer ? _hostChannel.udp?.FirstPeer : _clientChannel.udp?.FirstPeer;
                 if (peer != null)
                 {
                     var method = UDPTransport.ToDeliveryMethod(channel);
@@ -713,7 +697,7 @@ namespace PurrNet.Transports
             if (asServer)
                 return _hostNat.TryGetPeer(conn.connectionId, out var p2p) ? GetRoundTripTime(p2p) : -1;
 
-            var peer = _clientNat.direct && _clientNat.hostPeer != null ? _clientNat.hostPeer : _relayClientPeer;
+            var peer = _clientNat.direct && _clientNat.hostPeer != null ? _clientNat.hostPeer : _clientChannel.relayPeer;
             return GetRoundTripTime(peer);
         }
 
@@ -796,7 +780,7 @@ namespace PurrNet.Transports
         {
             get
             {
-                if (_clientState == ConnectionState.Connecting)
+                if (clientState == ConnectionState.Connecting)
                     return webRtc.hasHost ? "Resolving P2P (WebRTC)"
                         : _clientNat.pending ? "Resolving NAT punch (UDP)" : "Connecting";
                 var protocol = clientConnectionProtocol;
@@ -819,7 +803,7 @@ namespace PurrNet.Transports
         {
             get
             {
-                if (_listenerState == ConnectionState.Connecting)
+                if (listenerState == ConnectionState.Connecting)
                     return "Connecting";
                 var protocol = hostConnectionProtocol;
                 if (protocol == ConnectionProtocol.None)
@@ -830,10 +814,10 @@ namespace PurrNet.Transports
         }
 
         /// <summary>Round trip time in ms between the local host and the relay, or -1 when not hosting over UDP.</summary>
-        public int hostRelayRoundTripTime => GetRoundTripTime(_relayServerPeer);
+        public int hostRelayRoundTripTime => GetRoundTripTime(_hostChannel.relayPeer);
 
         /// <summary>Round trip time in ms between the local client and the relay, or -1 when not connected over UDP.</summary>
-        public int clientRelayRoundTripTime => GetRoundTripTime(_relayClientPeer);
+        public int clientRelayRoundTripTime => GetRoundTripTime(_clientChannel.relayPeer);
 
         private static int GetRoundTripTime(NetPeer peer)
         {
@@ -872,14 +856,7 @@ namespace PurrNet.Transports
             Connect(null, 0);
         }
 
-        private NetManager _udpClient;
-        private NetManager _udpServer;
-
         private bool _isUsingUDP;
-
-        private NetPeer _relayServerPeer;
-        private NetPeer _relayClientPeer;
-
         private IPEndPoint _relayUdpEndPoint;
 
         private readonly HostNatState _hostNat = new();
@@ -896,8 +873,8 @@ namespace PurrNet.Transports
         internal override bool isFinishingConnection => clientSessionLink == SessionLink.Resolving;
 
         /// <summary>NAT punching is only relevant on the (non-pipe) UDP transport.</summary>
-        private bool clientNatEnabled => _isUsingUDP && !_isPipeMode && _udpClient?.NatPunchEnabled == true;
-        private bool serverNatEnabled => _isUsingUDP && !_isPipeMode && _udpServer?.NatPunchEnabled == true;
+        private bool clientNatEnabled => _isUsingUDP && !_isPipeMode && _clientChannel.udp?.NatPunchEnabled == true;
+        private bool serverNatEnabled => _isUsingUDP && !_isPipeMode && _hostChannel.udp?.NatPunchEnabled == true;
 
         private void ResolveHostConn(int connId, bool direct)
         {
@@ -922,48 +899,21 @@ namespace PurrNet.Transports
             InitializeHostingMode();
             var serverListener = new EventBasedNetListener();
             var clientListener = new EventBasedNetListener();
-            _udpClient = CreateUdpManager(clientListener);
-            _udpServer = CreateUdpManager(serverListener);
-
-            clientListener.PeerConnectedEvent += OnClientOrPipeConnectedUDP;
-            clientListener.PeerDisconnectedEvent += OnClientOrPipeDisconnectedUDP;
-            clientListener.NetworkReceiveEvent += OnClientOrPipeDataUDP;
-
-            serverListener.PeerConnectedEvent += OnHostConnectedUDP;
-            serverListener.PeerDisconnectedEvent += OnHostDisconnectedUDP;
-            serverListener.NetworkReceiveEvent += OnHostDataUDP;
-            serverListener.ConnectionRequestEvent += OnServerConnectionRequestUDP;
-
-            var clientNatListener = new EventBasedNatPunchListener();
-            clientNatListener.NatIntroductionSuccess += OnClientNatPunchSuccess;
-            _udpClient.NatPunchModule.UnsyncedEvents = false;
-            _udpClient.NatPunchModule.Init(clientNatListener);
-
-            var serverNatListener = new EventBasedNatPunchListener();
-            serverNatListener.NatIntroductionSuccess += OnServerNatPunchSuccess;
-            _udpServer.NatPunchModule.UnsyncedEvents = false;
-            _udpServer.NatPunchModule.Init(serverNatListener);
+            _clientChannel.CreateUdp(clientListener, _timeoutInSeconds);
+            _hostChannel.CreateUdp(serverListener, _timeoutInSeconds);
+            _clientChannel.BindUdp(this, clientListener);
+            _hostChannel.BindUdp(this, serverListener);
+            _clientChannel.BindNat(this);
+            _hostChannel.BindNat(this);
 
             ApplySimulationSettings();
         }
 
-        private NetManager CreateUdpManager(EventBasedNetListener listener) => new NetManager(listener)
-        {
-            UnconnectedMessagesEnabled = true,
-            PingInterval = 900,
-            AutoRecycle = true,
-            EnableStatistics = false,
-            IPv6Enabled = false,
-            ReliableRepairs = true,
-            UseNativeSockets = true,
-            DisconnectTimeout = Mathf.RoundToInt(_timeoutInSeconds * 1000)
-        };
-
         private void ApplySimulationSettings()
         {
             bool apply = _networkSimulation.ShouldApply();
-            ApplySimulationSettings(_udpClient, apply);
-            ApplySimulationSettings(_udpServer, apply);
+            ApplySimulationSettings(_clientChannel.udp, apply);
+            ApplySimulationSettings(_hostChannel.udp, apply);
         }
 
         private void ApplySimulationSettings(NetManager manager, bool apply)
@@ -980,18 +930,15 @@ namespace PurrNet.Transports
 
         private void CleanupUdp()
         {
-            _udpClient.Stop();
-            _udpServer?.Stop();
+            _clientChannel.udp.Stop();
+            _hostChannel.udp?.Stop();
         }
 
-        private PurrWebClient _server;
-        private PurrWebClient _client;
-
         /// <summary>Whether the local host's connection to the relay uses WebRTC.</summary>
-        public bool hostUsesWebRtc => _server?.isWebRtc == true;
+        public bool hostUsesWebRtc => _hostChannel.web?.isWebRtc == true;
 
         /// <summary>Whether the local client's connection to the relay uses WebRTC.</summary>
-        public bool clientUsesWebRtc => consensus ? clientConnectionProtocol == ConnectionProtocol.WebRTC : _client?.isWebRtc == true;
+        public bool clientUsesWebRtc => consensus ? clientConnectionProtocol == ConnectionProtocol.WebRTC : _clientChannel.web?.isWebRtc == true;
         private string hostJoinKey => $"{_host}|{_roomName}|{projectKey}";
         readonly TcpConfig _tcpConfig = new(noDelay: true, sendTimeout: 0, receiveTimeout: 0);
 
@@ -1009,7 +956,7 @@ namespace PurrNet.Transports
             // data; if it was already dropped (relay won the race, or the session ended)
             // ignore the stale packets — raw P2P bytes must never reach OnHostData, which
             // would misparse them as a relay control frame.
-            if (serverNatEnabled && !ReferenceEquals(peer, _relayServerPeer))
+            if (serverNatEnabled && !ReferenceEquals(peer, _hostChannel.relayPeer))
             {
                 if (_hostNat.TryGetConnectionId(peer, out var p2pConnId))
                 {
@@ -1162,7 +1109,7 @@ namespace PurrNet.Transports
             if (hostUsesWebRtc && !_connections.Contains(conn))
             {
                 // Data channels can overtake join notifications; buffer reliable data until onConnected.
-                if (!webRtc.TryQueueRelayData(connId, payload, _server.receivedDeliveryMethod))
+                if (!webRtc.TryQueueRelayData(connId, payload, _hostChannel.web.receivedDeliveryMethod))
                 {
                     PurrLogger.LogError("WebRTC received too much reliable data before client join notifications.");
                     StopListening();
@@ -1210,7 +1157,7 @@ namespace PurrNet.Transports
                 return;
             }
 
-            if (clientNatEnabled && !ReferenceEquals(peer, _relayClientPeer))
+            if (clientNatEnabled && !ReferenceEquals(peer, _clientChannel.relayPeer))
             {
                 if (!ReferenceEquals(peer, _clientNat.hostPeer))
                     return;
@@ -1237,7 +1184,7 @@ namespace PurrNet.Transports
             // Any non-relay peer is the P2P link. Deliver while it is the live host
             // peer; ignore stale packets from a dropped P2P peer so they never reach
             // OnClientData and get misparsed as a relay control frame.
-            if (clientNatEnabled && !ReferenceEquals(peer, _relayClientPeer))
+            if (clientNatEnabled && !ReferenceEquals(peer, _clientChannel.relayPeer))
             {
                 if (ReferenceEquals(peer, _clientNat.hostPeer))
                 {
@@ -1325,12 +1272,12 @@ namespace PurrNet.Transports
         private void OnHostConnected()
         {
             var data = BuildSignIn(asServer: true, udp: false);
-            _server.Send(data);
+            _hostChannel.web.Send(data);
         }
 
         private void OnHostConnectedUDP(NetPeer peer)
         {
-            if (serverNatEnabled && !ReferenceEquals(peer, _relayServerPeer))
+            if (serverNatEnabled && !ReferenceEquals(peer, _hostChannel.relayPeer))
             {
                 if (_hostNat.TryGetConnectionId(peer, out var p2pConnId))
                 {
@@ -1350,7 +1297,7 @@ namespace PurrNet.Transports
         private void OnClientConnected()
         {
             var data = BuildSignIn(asServer: false, udp: false);
-            _client.Send(data);
+            _clientChannel.web.Send(data);
         }
 
         private void OnClientConnectedUDP(NetPeer peer)
@@ -1361,7 +1308,7 @@ namespace PurrNet.Transports
 
         private void OnHostDisconnectedUDP(NetPeer peer, DisconnectInfo disconnectInfo)
         {
-            if (serverNatEnabled && !ReferenceEquals(peer, _relayServerPeer))
+            if (serverNatEnabled && !ReferenceEquals(peer, _hostChannel.relayPeer))
             {
                 if (!_hostNat.TryDetachPeer(peer, out var p2pConnId, out var wasDirect))
                     return;
@@ -1422,12 +1369,7 @@ namespace PurrNet.Transports
                 if (discovered)
                     NewLocalRoom();
 
-                _server = PurrWebClient.Create(ushort.MaxValue, 5000, _tcpConfig);
-
-                _server.onConnect += OnHostConnected;
-                _server.onData += OnHostData;
-                _server.onDisconnect += OnHostDisconnected;
-                _server.onError += OnError;
+                _hostChannel.Open(this);
 
                 try
                 {
@@ -1480,31 +1422,17 @@ namespace PurrNet.Transports
 
                     if (Application.platform != RuntimePlatform.WebGLPlayer)
                     {
-                        _isUsingUDP = true;
-
-                        _udpServer.NatPunchEnabled = attemptDirectConnection;
-                        _udpServer.StartInManualMode(0);
+                        _hostChannel.StartUdp(this);
                         var addresses = await Dns.GetHostAddressesAsync(_host);
                         if (token.IsCancellationRequested)
                             return;
-                        var ipv4 = addresses.FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork)
-                                   ?? IPAddress.Any;
-                        _relayUdpEndPoint = new IPEndPoint(ipv4, _relay.host.udpPortV2);
-                        _relayServerPeer = _udpServer.Connect(_relayUdpEndPoint, "PurrNet");
+                        var ipv4 = RelayChannel.SelectIPv4(addresses);
+                        _hostChannel.ConnectUdp(this, ipv4, _relay.host.udpPortV2);
                     }
                     else
                     {
                         _isUsingUDP = false;
-                        var builder = new UriBuilder
-                        {
-                            Scheme = _relay.host.ssl ? "wss" : "ws",
-                            Host = _host,
-                            Port = _relay.host.port,
-                            Query = string.Empty,
-                            Path = string.Empty
-                        };
-
-                        _server.Connect(builder.Uri, _relay.host.webRtcUrl);
+                        _hostChannel.ConnectWeb(_host, _relay.host.port, _relay.host.ssl, _relay.host.webRtcUrl);
                     }
                 }
                 catch (OperationCanceledException)
@@ -1544,25 +1472,11 @@ namespace PurrNet.Transports
             _webRtc?.ClearRelayInbox();
             _relay.CancelRequests(true);
 
-            if (_server != null)
-            {
-                _server.onConnect -= OnHostConnected;
-                _server.onData -= OnHostData;
-                _server.onDisconnect -= OnHostDisconnected;
-                _server.onError -= OnError;
-                _server.Disconnect();
-            }
-
-            _udpServer?.Stop();
-
-            _server = null;
-            _relayServerPeer = null;
+            _hostChannel.Close(this);
             _relayKeepsHostView = false;
             _hostNat.Clear();
 
-            if (listenerState is ConnectionState.Connecting or ConnectionState.Connected)
-                listenerState = ConnectionState.Disconnecting;
-            listenerState = ConnectionState.Disconnected;
+            _hostChannel.FinishDisconnect(this);
         }
 
         public void Disconnect()
@@ -1578,24 +1492,10 @@ namespace PurrNet.Transports
 
             _relay.CancelRequests(false);
 
-            if (_client != null)
-            {
-                _client.onConnect -= OnClientConnected;
-                _client.onData -= OnClientData;
-                _client.onDisconnect -= OnClientDisconnected;
-                _client.onError -= OnError;
-                _client.Disconnect();
-            }
-
-            _udpClient?.Stop();
-
-            _client = null;
-            _relayClientPeer = null;
+            _clientChannel.Close(this);
             _clientNat = default;
 
-            if (clientState is ConnectionState.Connecting or ConnectionState.Connected)
-                clientState = ConnectionState.Disconnecting;
-            clientState = ConnectionState.Disconnected;
+            _clientChannel.FinishDisconnect(this);
         }
 
         public async void Connect(string ip, ushort port)
@@ -1622,11 +1522,7 @@ namespace PurrNet.Transports
                 if (token.IsCancellationRequested)
                     return;
 
-                _client = PurrWebClient.Create(ushort.MaxValue, 5000, _tcpConfig);
-                _client.onConnect += OnClientConnected;
-                _client.onData += OnClientData;
-                _client.onDisconnect += OnClientDisconnected;
-                _client.onError += OnError;
+                _clientChannel.Open(this);
 
                 // A host's own client is in the room it just made; any other asks which room this machine hosts.
                 bool rejoinRoom = keepRoomForTransfer && !string.IsNullOrEmpty(_roomName);
@@ -1646,31 +1542,19 @@ namespace PurrNet.Transports
 
                 if (Application.platform != RuntimePlatform.WebGLPlayer)
                 {
-                    _isUsingUDP = true;
-                    _udpClient.NatPunchEnabled = attemptDirectConnection;
-                    _udpClient.StartInManualMode(0);
-
+                    _clientChannel.StartUdp(this);
                     var addresses = await Dns.GetHostAddressesAsync(_relay.client.host);
                     if (token.IsCancellationRequested)
                         return;
 
-                    var ipv4 = addresses.FirstOrDefault(ipArd => ipArd.AddressFamily == AddressFamily.InterNetwork)
-                               ?? IPAddress.Any;
+                    var ipv4 = RelayChannel.SelectIPv4(addresses);
 
-                    _relayUdpEndPoint = new IPEndPoint(ipv4, _relay.client.udpPortV2);
-                    _relayClientPeer = _udpClient.Connect(_relayUdpEndPoint, "PurrNet");
+                    _clientChannel.ConnectUdp(this, ipv4, _relay.client.udpPortV2);
                 }
                 else
                 {
                     _isUsingUDP = false;
-                    var builder = new UriBuilder
-                    {
-                        Scheme = _relay.client.ssl ? "wss" : "ws",
-                        Host = _relay.client.host,
-                        Port = _relay.client.port
-                    };
-
-                    _client.Connect(builder.Uri, _relay.client.webRtcUrl);
+                    _clientChannel.ConnectWeb(_relay.client.host, _relay.client.port, _relay.client.ssl, _relay.client.webRtcUrl);
                 }
             }
             catch (Exception) when (token.IsCancellationRequested)
@@ -1701,13 +1585,13 @@ namespace PurrNet.Transports
 
         public void SendServerKeepAlive()
         {
-            if (_server == null)
+            if (_hostChannel.web == null)
                 return;
 
             _packer.ResetPositionAndMode(false);
             Packer<byte>.Write(_packer, (byte)HOST_PACKET_TYPE.SEND_KEEPALIVE);
             var data = _packer.ToByteData();
-            _server.Send(new ArraySegment<byte>(data.data, data.offset, data.length));
+            _hostChannel.web.Send(new ArraySegment<byte>(data.data, data.offset, data.length));
         }
 
         public void SendToClient(Connection target, ByteData odata, Channel method = Channel.ReliableOrdered)
@@ -1744,9 +1628,9 @@ namespace PurrNet.Transports
             if (_isUsingUDP)
             {
                 var deliveryMethod = UDPTransport.ToDeliveryMethod(method);
-                _relayServerPeer.Send(data.data, data.offset, data.length, deliveryMethod);
+                _hostChannel.relayPeer.Send(data.data, data.offset, data.length, deliveryMethod);
             }
-            else _server.Send(data.segment, (byte)UDPTransport.ToDeliveryMethod(method));
+            else _hostChannel.web.Send(data.segment, (byte)UDPTransport.ToDeliveryMethod(method));
             RaiseDataSent(target, data, true);
         }
 
@@ -1769,8 +1653,8 @@ namespace PurrNet.Transports
             var data = _packer.ToByteData();
 
             if (_isUsingUDP)
-                _relayServerPeer?.Send(data.data, data.offset, data.length, DeliveryMethod.ReliableOrdered);
-            else _server?.Send(data.segment, (byte)DeliveryMethod.ReliableOrdered);
+                _hostChannel.relayPeer?.Send(data.data, data.offset, data.length, DeliveryMethod.ReliableOrdered);
+            else _hostChannel.web?.Send(data.segment, (byte)DeliveryMethod.ReliableOrdered);
         }
 
         public void SendToServer(ByteData data, Channel method = Channel.ReliableOrdered)
@@ -1803,13 +1687,13 @@ namespace PurrNet.Transports
                 _packer.WriteBytes(data);
                 var byteData = _packer.ToByteData();
                 if (_isUsingUDP)
-                    _relayClientPeer.Send(byteData.data, byteData.offset, byteData.length, deliveryMethod);
+                    _clientChannel.relayPeer.Send(byteData.data, byteData.offset, byteData.length, deliveryMethod);
                 else
-                    _client.Send(byteData.segment, (byte)deliveryMethod);
+                    _clientChannel.web.Send(byteData.segment, (byte)deliveryMethod);
             }
             else
             {
-                _client.Send(new ArraySegment<byte>(data.data, data.offset, data.length));
+                _clientChannel.web.Send(new ArraySegment<byte>(data.data, data.offset, data.length));
             }
 
             RaiseDataSent(default, data, false);
@@ -1843,39 +1727,25 @@ namespace PurrNet.Transports
                 var token = new CancellationTokenSource();
                 _relay.Track(token, false);
 
-                _client = PurrWebClient.Create(ushort.MaxValue, 5000, _tcpConfig);
-                _client.onConnect += OnPipeConnected;
-                _client.onData += OnPipeData;
-                _client.onDisconnect += OnPipeDisconnected;
-                _client.onError += OnError;
+                _clientChannel.Open(this, pipe: true);
 
                 if (Application.platform != RuntimePlatform.WebGLPlayer)
                 {
-                    _isUsingUDP = true;
-                    _udpClient.NatPunchEnabled = false;
-                    _udpClient.StartInManualMode(0);
-
+                    _clientChannel.StartUdp(this, pipe: true);
                     var addresses = await Dns.GetHostAddressesAsync(relayHost);
-                    var ipv4 = addresses.FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork)
-                               ?? IPAddress.Any;
+                    var ipv4 = RelayChannel.SelectIPv4(addresses);
 
                     if (token.IsCancellationRequested)
                         return;
 
-                    _relayUdpEndPoint = new IPEndPoint(ipv4, udpPort);
-                    _relayClientPeer = _udpClient.Connect(_relayUdpEndPoint, "PurrNet");
+                    _clientChannel.ConnectUdp(this, ipv4, udpPort);
                 }
                 else
                 {
                     _isUsingUDP = false;
-                    var builder = new UriBuilder
-                    {
-                        Scheme = Uri.TryCreate(webRtcUrl, UriKind.Absolute, out var rtcUri) &&
-                                 rtcUri.Scheme == Uri.UriSchemeHttps ? "wss" : "ws",
-                        Host = relayHost,
-                        Port = wsPort
-                    };
-                    _client.Connect(builder.Uri, webRtcUrl);
+                    bool secure = Uri.TryCreate(webRtcUrl, UriKind.Absolute, out var rtcUri) &&
+                                  rtcUri.Scheme == Uri.UriSchemeHttps;
+                    _clientChannel.ConnectWeb(relayHost, wsPort, secure, webRtcUrl);
                 }
             }
             catch (Exception e)
@@ -1891,9 +1761,9 @@ namespace PurrNet.Transports
             var data = Encoding.UTF8.GetBytes(json);
 
             if (_isUsingUDP)
-                _udpClient.SendToAll(data, DeliveryMethod.ReliableOrdered);
+                _clientChannel.udp.SendToAll(data, DeliveryMethod.ReliableOrdered);
             else
-                _client.Send(data);
+                _clientChannel.web.Send(data);
         }
 
         private void OnPipeData(ArraySegment<byte> data)
@@ -1970,11 +1840,11 @@ namespace PurrNet.Transports
             if (_isUsingUDP)
             {
                 var deliveryMethod = UDPTransport.ToDeliveryMethod(channel);
-                _udpClient.SendToAll(byteData.data, byteData.offset, byteData.length, deliveryMethod);
+                _clientChannel.udp.SendToAll(byteData.data, byteData.offset, byteData.length, deliveryMethod);
             }
             else
             {
-                _client.Send(byteData.segment, (byte)UDPTransport.ToDeliveryMethod(channel));
+                _clientChannel.web.Send(byteData.segment, (byte)UDPTransport.ToDeliveryMethod(channel));
             }
         }
 
@@ -1989,21 +1859,8 @@ namespace PurrNet.Transports
 
             _relay.CancelRequests(false);
 
-            if (_client != null)
-            {
-                _client.onConnect -= OnPipeConnected;
-                _client.onData -= OnPipeData;
-                _client.onDisconnect -= OnPipeDisconnected;
-                _client.onError -= OnError;
-                _client.Disconnect();
-            }
-
-            _udpClient?.Stop();
-            _client = null;
-
-            if (clientState is ConnectionState.Connecting or ConnectionState.Connected)
-                clientState = ConnectionState.Disconnecting;
-            clientState = ConnectionState.Disconnected;
+            _clientChannel.Close(this, pipe: true);
+            _clientChannel.FinishDisconnect(this);
         }
 
         public void CloseConnection(Connection conn)
@@ -2021,8 +1878,8 @@ namespace PurrNet.Transports
             var data = _packer.ToByteData();
 
             if (_isUsingUDP)
-                _relayServerPeer?.Send(data.data, data.offset, data.length, DeliveryMethod.ReliableSequenced);
-            else _server?.Send(new ArraySegment<byte>(data.data, data.offset, data.length));
+                _hostChannel.relayPeer?.Send(data.data, data.offset, data.length, DeliveryMethod.ReliableSequenced);
+            else _hostChannel.web?.Send(new ArraySegment<byte>(data.data, data.offset, data.length));
             RaiseDataSent(conn, data, true);
         }
 
@@ -2064,7 +1921,7 @@ namespace PurrNet.Transports
                 return;
 
             _clientNat.punch.MarkIntroduced();
-            _clientNat.hostPeer = _udpClient.Connect(targetEndPoint, token);
+            _clientNat.hostPeer = _clientChannel.udp.Connect(targetEndPoint, token);
         }
 
         /// <summary>
@@ -2084,8 +1941,8 @@ namespace PurrNet.Transports
             if (!clientNatEnabled && !serverNatEnabled)
                 return;
 
-            var clientNat = clientNatEnabled && _udpClient.IsRunning ? _udpClient.NatPunchModule : null;
-            var serverNat = serverNatEnabled && _udpServer.IsRunning ? _udpServer.NatPunchModule : null;
+            var clientNat = clientNatEnabled && _clientChannel.udp.IsRunning ? _clientChannel.udp.NatPunchModule : null;
+            var serverNat = serverNatEnabled && _hostChannel.udp.IsRunning ? _hostChannel.udp.NatPunchModule : null;
             clientNat?.PollEvents();
             serverNat?.PollEvents();
 
@@ -2116,16 +1973,14 @@ namespace PurrNet.Transports
         {
             if (_isUsingUDP)
             {
-                if (_udpClient.IsRunning)
-                    _udpClient.PollEvents();
-                if (_udpServer.IsRunning)
-                    _udpServer.PollEvents();
+                _clientChannel.PollUdp();
+                _hostChannel.PollUdp();
                 PollNatPunch();
             }
             else
             {
-                _server?.ProcessMessageQueue();
-                _client?.ProcessMessageQueue();
+                _hostChannel.web?.ProcessMessageQueue();
+                _clientChannel.web?.ProcessMessageQueue();
             }
             _webRtc?.Poll();
         }
@@ -2141,10 +1996,8 @@ namespace PurrNet.Transports
             {
                 var dInMs = delta * 1000f;
 
-                if (_udpClient.IsRunning)
-                    _udpClient.ManualUpdate(dInMs);
-                if (_udpServer.IsRunning)
-                    _udpServer.ManualUpdate(dInMs);
+                _clientChannel.UpdateUdp(dInMs);
+                _hostChannel.UpdateUdp(dInMs);
             }
         }
 
@@ -2165,7 +2018,7 @@ namespace PurrNet.Transports
                     return true;
                 }
 
-                _relayServerPeer?.FlushSends();
+                _hostChannel.relayPeer?.FlushSends();
                 return true;
             }
 
@@ -2181,7 +2034,7 @@ namespace PurrNet.Transports
                 return true;
             }
 
-            _relayClientPeer?.FlushSends();
+            _clientChannel.relayPeer?.FlushSends();
             return true;
         }
 
