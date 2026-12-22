@@ -63,8 +63,8 @@ namespace PurrNet.Modules
         private readonly SceneHistory _history;
         private bool _asServer;
 
-        private readonly List<PendingSceneOperation> _pendingOperations = new List<PendingSceneOperation>();
-        private readonly Queue<SceneAction> _actionsQueue = new Queue<SceneAction>();
+        private readonly SceneOperations _operations;
+        private readonly SceneCleanup _cleanup;
 
         private readonly Dictionary<SceneID, SceneState> _scenes = new Dictionary<SceneID, SceneState>();
         private readonly Dictionary<Scene, SceneID> _idToScene = new Dictionary<Scene, SceneID>(SceneEqualityComparer.instance);
@@ -163,6 +163,8 @@ namespace PurrNet.Modules
             _networkManager = manager;
             _players = players;
             _history = new SceneHistory();
+            _operations = new SceneOperations(this);
+            _cleanup = new SceneCleanup(this);
         }
 
         internal void SetScenePlayers(ScenePlayersModule scenePlayersModule)
@@ -235,8 +237,6 @@ namespace PurrNet.Modules
             onSceneVisibilityChanged?.Invoke(scene, isPublic, _asServer);
         }
 
-        private readonly List<SceneID> _scenesToTriggerUnloadEvent = new List<SceneID>();
-
         private void RemoveScene(Scene scene)
         {
             RemoveScene(scene, false);
@@ -251,11 +251,11 @@ namespace PurrNet.Modules
             _idToScene.Remove(scene);
             _rawScenes.Remove(id);
             _sceneActionScenes.Remove(id);
-            _scenesToTriggerUnloadEvent.Remove(id);
+            _operations.CancelUnload(id);
 
             if (playUnloadEventsImmediately)
                 PlayUnloadEventsForScene(id);
-            else _scenesToTriggerUnloadEvent.Add(id);
+            else _operations.DeferUnload(id);
         }
 
         private void PlayUnloadEventsForScene(SceneID id)
@@ -341,7 +341,7 @@ namespace PurrNet.Modules
                 {
                     _rawScenes.RemoveAt(i);
                     _sceneActionScenes.Remove(id);
-                    _scenesToTriggerUnloadEvent.Remove(id);
+                    _operations.CancelUnload(id);
                     continue;
                 }
 
@@ -351,7 +351,7 @@ namespace PurrNet.Modules
                 _scenes.Remove(id);
                 _rawScenes.RemoveAt(i);
                 _sceneActionScenes.Remove(id);
-                _scenesToTriggerUnloadEvent.Remove(id);
+                _operations.CancelUnload(id);
 
                 if (_idToScene.TryGetValue(state.scene, out var mappedId) && mappedId == id)
                     _idToScene.Remove(state.scene);
@@ -390,8 +390,6 @@ namespace PurrNet.Modules
             _history.Flush();
         }
 
-        private bool _isTransferingToNewServer;
-
         public void PostPromoteToServerModule()
         {
 
@@ -399,7 +397,7 @@ namespace PurrNet.Modules
 
         public void TransferToNewServer()
         {
-            _isTransferingToNewServer = true;
+            _operations.BeginTransfer();
         }
 
         private void Setup(bool asServer)
@@ -547,14 +545,7 @@ namespace PurrNet.Modules
             {
                 var action = history.actions[i];
 
-                var target = action.type switch
-                {
-                    SceneActionType.Load => action.loadSceneAction.sceneID,
-                    SceneActionType.LoadAddressable => action.loadAddressableSceneAction.sceneID,
-                    SceneActionType.Unload => action.unloadSceneAction.sceneID,
-                    SceneActionType.SetActive => action.setActiveSceneAction.sceneID,
-                    _ => default
-                };
+                var target = TargetOf(action);
 
                 if (ShouldSendSceneActionOnJoin(player, target, isReconnect))
                     _playerFilteredActions.Add(action);
@@ -619,36 +610,14 @@ namespace PurrNet.Modules
         /// This allows you to check if a scene is still loading or unloading and the progress of the operation.
         /// </summary>
         /// <returns>List of pending operations</returns>
-        public IReadOnlyList<PendingSceneOperation> GetPendingOperations()
-        {
-            return _pendingOperations;
-        }
+        public IReadOnlyList<PendingSceneOperation> GetPendingOperations() => _operations.pending;
 
-        private void SceneManagerOnSceneLoaded(Scene scene, LoadSceneMode mode)
-        {
-            var loadedHash = Hash.Hash(scene.path);
-
-            for (int i = 0; i < _pendingOperations.Count; i++)
-            {
-                var operation = _pendingOperations[i];
-
-                if (operation.scenePathHash == loadedHash && operation.settings.mode == mode)
-                {
-                    _sceneActionScenes.Add(operation.idToAssign);
-                    AddScene(scene, operation.settings, operation.idToAssign);
-                    _pendingOperations.RemoveAt(i);
-                    break;
-                }
-            }
-        }
+        private void SceneManagerOnSceneLoaded(Scene scene, LoadSceneMode mode) => _operations.CompleteLoad(scene, mode);
 
         private bool IsScenePending(SceneID sceneId)
         {
-            for (int i = 0; i < _pendingOperations.Count; i++)
-            {
-                if (_pendingOperations[i].idToAssign == sceneId)
-                    return true;
-            }
+            if (_operations.IsBuildPending(sceneId))
+                return true;
 #if ADDRESSABLES_PURRNET_SUPPORT
             if (IsScenePendingAddressable(sceneId))
                 return true;
@@ -675,148 +644,13 @@ namespace PurrNet.Modules
             return count;
         }
 
-        private void HandleNextSceneAction()
-        {
-            if (_actionsQueue.Count == 0) return;
-
-            var action = _actionsQueue.Peek();
-            switch (action.type)
-            {
-                case SceneActionType.Load:
-                    {
-                        if (_networkManager.isHost && !_asServer)
-                        {
-                            _actionsQueue.Dequeue();
-                            break;
-                        }
-
-                        var loadAction = action.loadSceneAction;
-
-                        // A reconnect delivers the same load action twice: once in the
-                        // first-join batch and once when the player is re-added to the
-                        // public scene. Loading again would duplicate the unity scene
-                        // and clash with the already assigned SceneID.
-                        if (_scenes.ContainsKey(loadAction.sceneID) || IsScenePending(loadAction.sceneID))
-                        {
-                            _sceneActionScenes.Add(loadAction.sceneID);
-                            _actionsQueue.Dequeue();
-                            break;
-                        }
-
-                        var localBuildIndex = BuildIndexFromScenePathHash(loadAction.scenePathHash);
-
-                        if (localBuildIndex == -1)
-                        {
-                            PurrLogger.LogError($"Scene with path hash '{loadAction.scenePathHash}' not found in build settings");
-                            _actionsQueue.Dequeue();
-                            break;
-                        }
-
-                        AsyncOperation operation;
-
-                        try
-                        {
-                            operation = SceneManager.LoadSceneAsync(localBuildIndex, loadAction.GetLoadSceneParameters());
-                        }
-                        catch (System.Exception e)
-                        {
-                            PurrLogger.LogError($"Error loading scene: {e}");
-                            break;
-                        }
-
-                        if (loadAction.parameters.mode == LoadSceneMode.Single)
-                        {
-                            RemoveScenesReplacedBySingleLoad();
-                        }
-
-                        _pendingOperations.Add(new PendingSceneOperation
-                        {
-                            buildIndex = localBuildIndex,
-                            scenePathHash = loadAction.scenePathHash,
-                            settings = loadAction.parameters,
-                            idToAssign = loadAction.sceneID,
-                            operation = operation
-                        });
-                        _sceneActionScenes.Add(loadAction.sceneID);
-
-                        _actionsQueue.Dequeue();
-                        break;
-                    }
-                case SceneActionType.LoadAddressable:
-                    {
-                        if (_networkManager.isHost && !_asServer)
-                        {
-                            _actionsQueue.Dequeue();
-                            break;
-                        }
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-                        ProcessLoadAddressableAction(action.loadAddressableSceneAction);
-#else
-                        PurrLogger.LogError("Received LoadAddressable scene action but Addressables support is not available");
-#endif
-                        _actionsQueue.Dequeue();
-                        break;
-                    }
-                case SceneActionType.Unload:
-                    {
-                        var currentlyLoadedCount = GetCurrentLoadedScenes();
-                        if (currentlyLoadedCount == 1)
-                        {
-                            // wait for the next load action
-                            break;
-                        }
-
-                        var idx = action.unloadSceneAction.sceneID;
-
-                        if (_networkManager.isHost && !_asServer)
-                        {
-                            _scenesToTriggerUnloadEvent.Add(idx);
-                            _actionsQueue.Dequeue();
-                            break;
-                        }
-
-                        // if the scene is pending, don't do anything for now
-                        if (IsScenePending(idx)) break;
-#if ADDRESSABLES_PURRNET_SUPPORT
-                        if (TryUnloadAddressableScene(idx, action.unloadSceneAction.options))
-                        {
-                            _actionsQueue.Dequeue();
-                            break;
-                        }
-#endif
-
-                        if (!_scenes.TryGetValue(idx, out var sceneState))
-                        {
-                            PurrLogger.LogError($"Couldn't find scene with index {idx} to unload");
-                            break;
-                        }
-
-                        SceneManager.UnloadSceneAsync(sceneState.scene, action.unloadSceneAction.options);
-                        RemoveScene(sceneState.scene);
-                        _actionsQueue.Dequeue();
-                        break;
-                    }
-            }
-        }
-
         private void OnSceneActionsBatch(PlayerID player, FirstSceneActionsBatch data, bool asServer)
         {
-            if (!_isTransferingToNewServer)
-            {
-                HandleScenes(data.actions);
-                return;
-            }
-
-            _isTransferingToNewServer = false;
-
-            ReconcileTransferScenes(data.actions);
+            _operations.ReceiveFirstBatch(data.actions);
         }
 
         private void ReconcileTransferScenes(List<SceneAction> actions)
         {
-            _actionsQueue.Clear();
-
             if (actions == null)
                 return;
 
@@ -851,7 +685,7 @@ namespace PurrNet.Modules
                         if (TryReconcileLoadedTransferScene(loadAction, buildIndex, replayLoadEvents))
                             break;
 
-                        if (!IsBuildScenePending(loadAction.sceneID, loadAction.scenePathHash))
+                        if (!_operations.IsBuildPending(loadAction.sceneID, loadAction.scenePathHash))
                             missingActions.Add(action);
 
                         break;
@@ -922,18 +756,6 @@ namespace PurrNet.Modules
             return true;
         }
 
-        private bool IsBuildScenePending(SceneID sceneId, uint scenePathHash)
-        {
-            for (var i = 0; i < _pendingOperations.Count; i++)
-            {
-                var operation = _pendingOperations[i];
-                if (operation.idToAssign == sceneId && operation.scenePathHash == scenePathHash)
-                    return true;
-            }
-
-            return false;
-        }
-
         private void BindLoadedTransferScene(Scene scene, PurrSceneSettings settings, SceneID id)
         {
             if (_idToScene.TryGetValue(scene, out var oldId))
@@ -942,7 +764,7 @@ namespace PurrNet.Modules
                 {
                     _scenes[id] = new SceneState(scene, settings);
                     _sceneActionScenes.Add(id);
-                    _scenesToTriggerUnloadEvent.Remove(id);
+                    _operations.CancelUnload(id);
                     return;
                 }
 
@@ -958,22 +780,14 @@ namespace PurrNet.Modules
             if (!_rawScenes.Contains(id))
                 _rawScenes.Add(id);
 
-            _scenesToTriggerUnloadEvent.Remove(id);
+            _operations.CancelUnload(id);
         }
 
         private void RemoveStaleTransferScenes(
             HashSet<SceneID> targetScenes,
             IReadOnlyDictionary<SceneID, uint> targetBuildScenes)
         {
-            for (var i = _pendingOperations.Count - 1; i >= 0; i--)
-            {
-                var operation = _pendingOperations[i];
-                if (!targetBuildScenes.TryGetValue(operation.idToAssign, out var scenePathHash) ||
-                    operation.scenePathHash != scenePathHash)
-                {
-                    _pendingOperations.RemoveAt(i);
-                }
-            }
+            _operations.DiscardStaleLoads(targetBuildScenes);
 
             for (var i = _rawScenes.Count - 1; i >= 0; i--)
             {
@@ -1012,66 +826,6 @@ namespace PurrNet.Modules
         private void OnSceneActionsBatch(PlayerID player, SceneActionsBatch data, bool asServer)
         {
             HandleScenes(data.actions);
-        }
-
-        private void HandleScenes(List<SceneAction> actions)
-        {
-            if (_networkManager.isServer || _asServer)
-            {
-                var serverModule = _networkManager.GetModule<ScenesModule>(true);
-                for (var i = 0; i < actions.Count; i++)
-                {
-                    var action = actions[i];
-
-                    switch (action.type)
-                    {
-                        case SceneActionType.Load:
-                        {
-                            if (_scenes.ContainsKey(action.loadSceneAction.sceneID))
-                                continue;
-
-                            if (serverModule.TryGetSceneState(action.loadSceneAction.sceneID, out var state))
-                            {
-                                _sceneActionScenes.Add(action.loadSceneAction.sceneID);
-                                AddScene(state.scene, state.settings, action.loadSceneAction.sceneID);
-                            }
-                            break;
-                        }
-                        case SceneActionType.LoadAddressable:
-                        {
-                            if (_scenes.ContainsKey(action.loadAddressableSceneAction.sceneID))
-                                continue;
-
-                            if (serverModule.TryGetSceneState(action.loadAddressableSceneAction.sceneID, out var state))
-                            {
-                                _sceneActionScenes.Add(action.loadAddressableSceneAction.sceneID);
-                                AddScene(state.scene, state.settings, action.loadAddressableSceneAction.sceneID);
-                            }
-                            break;
-                        }
-                        case SceneActionType.Unload:
-                        {
-                            if (!_scenes.ContainsKey(action.unloadSceneAction.sceneID))
-                                continue;
-
-                            if (serverModule.TryGetSceneState(action.unloadSceneAction.sceneID, out var state))
-                                RemoveScene(state.scene);
-                            break;
-                        }
-
-                        case SceneActionType.SetActive:
-                        default:
-                            break;
-                    }
-                }
-
-                return;
-            }
-
-            for (var i = 0; i < actions.Count; i++)
-                _actionsQueue.Enqueue(actions[i]);
-
-            HandleNextSceneAction();
         }
 
         private static int SceneNameToBuildIndex(string name)
@@ -1264,12 +1018,12 @@ namespace PurrNet.Modules
                 operation = op
             };
 
-            _pendingOperations.Add(operation);
+            _operations.Track(operation);
 
             if (_asServer && _networkManager.isHost)
             {
                 var clientModule = _networkManager.GetModule<ScenesModule>(false);
-                clientModule._pendingOperations.Add(operation);
+                clientModule._operations.Track(operation);
             }
 
             return op;
@@ -1385,14 +1139,7 @@ namespace PurrNet.Modules
             {
                 var action = actions[i];
 
-                var target = action.type switch
-                {
-                    SceneActionType.Load => action.loadSceneAction.sceneID,
-                    SceneActionType.LoadAddressable => action.loadAddressableSceneAction.sceneID,
-                    SceneActionType.Unload => action.unloadSceneAction.sceneID,
-                    SceneActionType.SetActive => action.setActiveSceneAction.sceneID,
-                    _ => default
-                };
+                var target = TargetOf(action);
 
                 if (_scenePlayers.IsPlayerInScene(player, target))
                     destination.Add(action);
@@ -1406,14 +1153,7 @@ namespace PurrNet.Modules
             {
                 var action = actions[i];
 
-                var target = action.type switch
-                {
-                    SceneActionType.Load => action.loadSceneAction.sceneID,
-                    SceneActionType.LoadAddressable => action.loadAddressableSceneAction.sceneID,
-                    SceneActionType.Unload => action.unloadSceneAction.sceneID,
-                    SceneActionType.SetActive => action.setActiveSceneAction.sceneID,
-                    _ => default
-                };
+                var target = TargetOf(action);
 
                 if (target != id)
                     continue;
@@ -1429,20 +1169,12 @@ namespace PurrNet.Modules
         public void FixedUpdate()
         {
             ProcessCompletedAddressableLoads();
-            HandleNextSceneAction();
+            _operations.ProcessNext();
 
             if (_history.hasUnflushedActions)
                 FlushActions();
 
-            if (_scenesToTriggerUnloadEvent.Count > 0)
-            {
-                for (var i = 0; i < _scenesToTriggerUnloadEvent.Count; i++)
-                {
-                    var scene = _scenesToTriggerUnloadEvent[i];
-                    PlayUnloadEventsForScene(scene);
-                }
-                _scenesToTriggerUnloadEvent.Clear();
-            }
+            _operations.FlushUnloadEvents();
         }
 
         private void FlushActions()
@@ -1464,238 +1196,6 @@ namespace PurrNet.Modules
             }
 
             _history.Flush();
-        }
-
-        private readonly List<AsyncOperation> _pendingUnloads = new List<AsyncOperation>();
-        private CleanupStage _cleanupStage;
-
-        enum CleanupStage
-        {
-            None,
-            Skip,
-            LoadEmptyScene,
-            WaitOneFrame,
-            UnloadScenes,
-            UnloadScenesOnly,
-            LoadOGScene,
-            LoadOGSceneOnly,
-            UnloadEmptyScene,
-            ResetScene,
-            Done
-        }
-
-        private Scene? _emptyScene;
-        private AsyncOperation _ogSceneLoad;
-
-        public bool Cleanup()
-        {
-            if (!_wasSetup)
-                return true;
-
-            var rules = _networkManager.networkRules;
-
-            if (rules && !rules.ShouldCleanupScenesOnDisconnect())
-                return true;
-
-            if (ApplicationContext.isQuitting)
-                return true;
-
-            if (!_networkManager.isOffline)
-                return true;
-
-            if (_pendingOperations.Count > 0)
-                return false;
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-            // Addressable loads are driven by their completion callback, but FixedUpdate no longer
-            // runs while disconnecting, so drain them here as well. They need to land in _scenes
-            // before UnloadAllScenesCleanup runs, otherwise nothing would ever unload them.
-            ProcessCompletedAddressableLoads();
-
-            if (_pendingAddressableOperations.Count > 0)
-                return false;
-#endif
-
-            switch (_cleanupStage)
-            {
-                case CleanupStage.None:
-                    {
-                        if (rules.SceneCleanupModeOnDisconnect() == SceneCleanupMode.All)
-                        {
-                            if (_networkManager.originalSceneBuildIndex == -1)
-                            {
-                                PurrLogger.LogError("Unable to load original scene on cleanup because its index is invalid");
-                                _cleanupStage = CleanupStage.Skip;
-                            }
-                            else
-                                _cleanupStage = CleanupStage.LoadOGSceneOnly;
-                        }
-                        else
-                        {
-                            _cleanupStage = _networkManager.IsDontDestroyOnLoad()
-                                ? CleanupStage.LoadEmptyScene
-                                : CleanupStage.UnloadScenesOnly;
-                        }
-
-                        if (_networkManager.TryGetModule(!_asServer, out ScenesModule module) && module._wasSetup)
-                            module._cleanupStage = CleanupStage.Skip;
-
-                        return false;
-                    }
-                case CleanupStage.Skip: return false;
-                case CleanupStage.Done: return true;
-                case CleanupStage.LoadEmptyScene:
-                    {
-                        _cleanupStage = CleanupStage.WaitOneFrame;
-                        _emptyScene = SceneManager.CreateScene("EmptyScene");
-                        return false;
-                    }
-                case CleanupStage.WaitOneFrame:
-                    {
-                        _cleanupStage = CleanupStage.UnloadScenes;
-                        return false;
-                    }
-                case CleanupStage.UnloadScenes:
-                    {
-                        if (UnloadAllScenesCleanup(false))
-                            _cleanupStage = CleanupStage.LoadOGScene;
-                        return false;
-                    }
-                case CleanupStage.UnloadScenesOnly:
-                    {
-                        if (UnloadAllScenesCleanup(true))
-                        {
-                            if (_networkManager.TryGetModule(!_asServer, out ScenesModule module))
-                                module._cleanupStage = CleanupStage.Done;
-                            _cleanupStage = CleanupStage.Done;
-                        }
-
-                        return false;
-                    }
-                case CleanupStage.LoadOGScene:
-                    {
-                        if (_ogSceneLoad == null)
-                        {
-                            if (_networkManager.originalSceneBuildIndex != -1)
-                            {
-                                _ogSceneLoad = SceneManager.LoadSceneAsync(_networkManager.originalSceneBuildIndex,
-                                    LoadSceneMode.Additive);
-
-                                if (_ogSceneLoad != null)
-                                    _ogSceneLoad.allowSceneActivation = true;
-                            }
-                            else
-                            {
-                                _cleanupStage = CleanupStage.UnloadEmptyScene;
-                            }
-                        }
-
-                        if (_ogSceneLoad is { isDone: true })
-                        {
-                            _cleanupStage = CleanupStage.ResetScene;
-                        }
-
-                        return false;
-                    }
-                case CleanupStage.LoadOGSceneOnly:
-                    {
-                        if (_ogSceneLoad == null)
-                        {
-                            _ogSceneLoad = SceneManager.LoadSceneAsync(_networkManager.originalSceneBuildIndex);
-
-                            if (_ogSceneLoad != null)
-                                _ogSceneLoad.allowSceneActivation = true;
-                        }
-
-                        if (_ogSceneLoad is { isDone: true })
-                        {
-                            _scenes.Clear();
-
-                            if (_networkManager.TryGetModule(!_asServer, out ScenesModule module))
-                                module._cleanupStage = CleanupStage.Done;
-
-                            _cleanupStage = CleanupStage.Done;
-                        }
-
-                        return false;
-                    }
-                case CleanupStage.ResetScene:
-                    {
-                        var activeScene = SceneManager.GetSceneByBuildIndex(_networkManager.originalSceneBuildIndex);
-                        _networkManager.ResetOriginalScene(activeScene);
-                        _cleanupStage = CleanupStage.UnloadEmptyScene;
-                        return false;
-                    }
-                case CleanupStage.UnloadEmptyScene:
-                    {
-                        if (_emptyScene != null)
-                        {
-                            if (_emptyScene.Value.IsValid())
-                                SceneManager.UnloadSceneAsync(_emptyScene.Value);
-                            _emptyScene = null;
-                            return false;
-                        }
-
-                        if (_networkManager.TryGetModule(!_asServer, out ScenesModule module))
-                            module._cleanupStage = CleanupStage.Done;
-                        _cleanupStage = CleanupStage.Done;
-                        return false;
-                    }
-                default: return true;
-            }
-        }
-
-        private bool UnloadAllScenesCleanup(bool keepNetworkManager)
-        {
-            // unload all scenes that aren't the network manager scene
-            if (_scenes.Count > 0)
-            {
-                _pendingUnloads.Clear();
-
-                foreach (var (id, scene) in _scenes)
-                {
-                    var unityScene = scene.scene;
-
-                    if (keepNetworkManager && _networkManager.gameObject.scene.handle == unityScene.handle)
-                        continue;
-
-                    if (!unityScene.IsValid())
-                        continue;
-
-                    if (!unityScene.isLoaded)
-                        continue;
-
-                    if (IsDontDestroyOnLoadScene(unityScene))
-                        continue;
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-                    // Addressable scenes must go through Addressables so the handle is released
-                    // as well, instead of leaking next to an unloaded scene.
-                    if (TryUnloadAddressableSceneOnCleanup(id))
-                        continue;
-#endif
-
-                    _pendingUnloads.Add(SceneManager.UnloadSceneAsync(unityScene));
-                }
-
-                _scenes.Clear();
-            }
-
-            if (_pendingUnloads.Count > 0)
-            {
-                for (int i = 0; i < _pendingUnloads.Count; i++)
-                {
-                    if (_pendingUnloads[i] != null && !_pendingUnloads[i].isDone)
-                        return false;
-                }
-            }
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-            if (!ArePendingAddressableUnloadsDone())
-                return false;
-#endif
-
-            return true;
         }
 
         /// <summary>
