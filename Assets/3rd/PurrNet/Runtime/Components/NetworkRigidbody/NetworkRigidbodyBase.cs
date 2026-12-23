@@ -272,14 +272,9 @@ namespace PurrNet
         private const float MAX_HARD_SNAP_ANGLE = 175f;
         private const float SETTLED_LINEAR_SPEED_SQR = 0.0004f;
         private const float SETTLED_ANGULAR_SPEED_SQR = 0.01f;
-        private const float ROTATION_STALL_MIN_ERROR = 20f;
         private const float ROTATION_RECOVERY_DEGREES_PER_SECOND = 540f;
         private const float SETTLE_SERVO_CLOSING_TIME = 0.5f;
-        private const float SETTLE_SERVO_MAX_SPEED = 1.5f;
-        private const float SETTLE_SERVO_MAX_ANGULAR = 4f;
         private const float SETTLE_SERVO_RESPONSE = 0.1f;
-        private const float SETTLE_SERVO_ENGAGE_SPEED = 0.75f;
-        private const float SETTLE_SERVO_ENGAGE_ANGULAR = 3f;
         private const float SETTLE_SERVO_ROTATION_EPSILON = 0.25f;
         [NonSerialized] private RigidbodyPlayback _playback = RigidbodyPlayback.Create();
         [NonSerialized] private RigidbodySyncTarget _target = RigidbodySyncTarget.Create();
@@ -679,9 +674,7 @@ namespace PurrNet
 
             if (IsRestingAtSettledTarget(in ctx))
             {
-                _correction.lastReason = "No (Settled)";
-                _correction.stallSettledTimer = 0f;
-                _correction.settleServoActive = false;
+                _correction.MarkResting();
                 return;
             }
 
@@ -798,17 +791,16 @@ namespace PurrNet
 
         private float effectiveHardSnapAngle => _hardSnapAngle < 0f ? _hardSnapAngle : Mathf.Min(_hardSnapAngle, MAX_HARD_SNAP_ANGLE);
 
-        private bool TryStallSnapRecovery(in RigidbodyCorrectionData ctx)
+        private bool IsTargetSettled() =>
+            _target.linearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
+            && _target.angularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
+
+        private bool IsStalledAtSettledTarget(in RigidbodyCorrectionData ctx)
         {
             if (!_hardSnapOnStall || _stallRecoveryDelay < 0f || !CanApplyDynamicMotion())
-            {
-                _correction.stallSettledTimer = 0f;
                 return false;
-            }
 
-            bool targetSettled = _target.linearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
-                              && _target.angularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
-
+            bool targetSettled = IsTargetSettled();
             bool bodySettled = (GetLinearVelocity() - ctx.targetLinearVelocity).sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
                             && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
 
@@ -817,17 +809,13 @@ namespace PurrNet
             float rotationEpsilon = Mathf.Max(_acceptableRotationError, 1f);
             bool poseMismatch = ctx.positionError > positionEpsilon
                              || (rotationMatters && ctx.rotationError > rotationEpsilon);
+            return targetSettled && bodySettled && poseMismatch;
+        }
 
-            if (!targetSettled || !bodySettled || !poseMismatch)
-            {
-                _correction.stallSettledTimer = 0f;
+        private bool TryStallSnapRecovery(in RigidbodyCorrectionData ctx)
+        {
+            if (!_correction.UpdateSettledSnap(IsStalledAtSettledTarget(in ctx), _stallRecoveryDelay))
                 return false;
-            }
-
-            if (!_correction.TickSettledStall(Time.fixedDeltaTime, _stallRecoveryDelay))
-                return false;
-
-            _correction.lastReason = "Hard (Settled Stall)";
 
             if (_correction.settingsInstance != null)
             {
@@ -845,17 +833,9 @@ namespace PurrNet
 
         private void ApplySettleServo(in RigidbodyCorrectionData ctx, bool rotationRecovery)
         {
-            if (_stallRecoveryDelay < 0f || !CanApplyDynamicMotion())
+            if (_stallRecoveryDelay < 0f || !CanApplyDynamicMotion() || !IsTargetSettled())
             {
-                _correction.settleServoActive = false;
-                return;
-            }
-
-            bool targetSettled = _target.linearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
-                              && _target.angularVelocity.sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
-            if (!targetSettled)
-            {
-                _correction.settleServoActive = false;
+                _correction.StopSettleServo();
                 return;
             }
 
@@ -872,26 +852,8 @@ namespace PurrNet
             bool positionDone = distance <= positionEpsilon;
             bool rotationDone = !rotationMatters || ctx.rotationError <= SETTLE_SERVO_ROTATION_EPSILON;
 
-            if (positionDone && rotationDone)
-            {
-                _correction.settleServoActive = false;
+            if (!_correction.TryEngageSettleServo(positionDone && rotationDone, relativeVelocity, relativeAngularVelocity))
                 return;
-            }
-
-            if (!_correction.settleServoActive)
-            {
-                if (relativeVelocity.magnitude > SETTLE_SERVO_ENGAGE_SPEED
-                    || relativeAngularVelocity.magnitude > SETTLE_SERVO_ENGAGE_ANGULAR)
-                    return;
-
-                _correction.settleServoActive = true;
-            }
-            else if (relativeVelocity.magnitude > SETTLE_SERVO_ENGAGE_SPEED + SETTLE_SERVO_MAX_SPEED
-                     || relativeAngularVelocity.magnitude > SETTLE_SERVO_ENGAGE_ANGULAR + SETTLE_SERVO_MAX_ANGULAR)
-            {
-                _correction.settleServoActive = false;
-                return;
-            }
 
             float blend = Mathf.Clamp01(Time.fixedDeltaTime / SETTLE_SERVO_RESPONSE);
             _correction.lastReason = "Settle Servo";
@@ -899,7 +861,8 @@ namespace PurrNet
             if (!positionDone)
             {
                 var desiredVelocity = ctx.targetLinearVelocity
-                    + Vector3.ClampMagnitude(toTarget * (1f / SETTLE_SERVO_CLOSING_TIME), SETTLE_SERVO_MAX_SPEED);
+                    + Vector3.ClampMagnitude(toTarget * (1f / SETTLE_SERVO_CLOSING_TIME),
+                          RigidbodyCorrectionState.SETTLE_SERVO_MAX_SPEED);
                 SetLinearVelocity(Vector3.Lerp(velocity, desiredVelocity, blend));
             }
 
@@ -914,7 +877,8 @@ namespace PurrNet
                         angle -= 360f;
 
                     var desiredAngularVelocity = ctx.targetAngularVelocity
-                        + Vector3.ClampMagnitude(axis * (angle * Mathf.Deg2Rad / SETTLE_SERVO_CLOSING_TIME), SETTLE_SERVO_MAX_ANGULAR);
+                        + Vector3.ClampMagnitude(axis * (angle * Mathf.Deg2Rad / SETTLE_SERVO_CLOSING_TIME),
+                              RigidbodyCorrectionState.SETTLE_SERVO_MAX_ANGULAR);
                     SetAngularVelocity(Vector3.Lerp(angularVelocity, desiredAngularVelocity, blend));
                 }
             }
@@ -928,22 +892,9 @@ namespace PurrNet
                 return false;
             }
 
-            if (_correction.rotationRecoveryRemaining <= 0f)
-            {
-                bool rotationStalled = ctx.rotationError > ROTATION_STALL_MIN_ERROR
-                    && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
-
-                if (!rotationStalled)
-                {
-                    _correction.rotationStallTimer = 0f;
-                    return false;
-                }
-
-                if (!_correction.TickRotationStall(Time.fixedDeltaTime, _stallRecoveryDelay))
-                    return false;
-            }
-
-            if (!_correction.TickRotationRecovery(Time.fixedDeltaTime, ctx.rotationError, _acceptableRotationError))
+            bool stalled = _correction.NeedsRotationStallCheck(ctx.rotationError)
+                           && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
+            if (!_correction.UpdateRotationRecovery(stalled, _stallRecoveryDelay, ctx.rotationError, _acceptableRotationError))
                 return false;
 
             var step = Quaternion.RotateTowards(

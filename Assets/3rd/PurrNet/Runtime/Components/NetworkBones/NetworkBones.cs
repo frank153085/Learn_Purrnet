@@ -26,8 +26,7 @@ namespace PurrNet
         [SerializeField, PurrLock, Min(1)] private int _minBufferSize = 2;
         [SerializeField, PurrLock, Min(1)] private int _maxBufferSize = 3;
 
-        private DisposableList<Transform> _bones = DisposableList<Transform>.Create(512);
-        [System.NonSerialized] private BoneInfo[] _bonesInfo;
+        [NonSerialized] private NetworkBoneRig _rig = NetworkBoneRig.Create();
 
         /// <summary>
         /// Extra bones to sync on top of the ones gathered from SkinnedMeshRenderers.
@@ -42,11 +41,7 @@ namespace PurrNet
         /// <summary>
         /// Number of bones gathered for syncing. Populated once spawned.
         /// </summary>
-        public int boneCount => _bones.Count;
-
-        private Interpolated<Vector3>[] _positions;
-        private Interpolated<Quaternion>[] _rotations;
-        private Interpolated<Vector3>[] _scales;
+        public int boneCount => _rig.count;
 
         private DeltaModule _clientDeltaModule;
         private DeltaModule _serverDeltaModule;
@@ -63,15 +58,13 @@ namespace PurrNet
         protected override void OnDestroy()
         {
             base.OnDestroy();
-            _bones.Dispose();
+            _rig.Dispose();
         }
 
         protected override void OnSpawned()
         {
             _sendDelta = 1f / _sendRatePerSecond;
-
-            GatherBones();
-            GatherBonesInfo(ref _bonesInfo);
+            _rig.Rebuild(this, _sendDelta, _minBufferSize, _maxBufferSize);
         }
 
         protected override void OnSpawned(bool asServer)
@@ -117,89 +110,13 @@ namespace PurrNet
             if (!isSpawned)
                 return;
 
-            for (var bIdx = 0; bIdx < _bones.Count; bIdx++)
-            {
-                _positions[bIdx].Teleport(_bones[bIdx].localPosition);
-                _rotations[bIdx].Teleport(_bones[bIdx].localRotation);
-                _scales[bIdx].Teleport(_bones[bIdx].localScale);
-            }
+            _rig.Teleport();
         }
 
         private void OnDisable()
         {
             UnityLatestUpdate.latestUpdate.RemoveAt(_lateLateUpdateHandle, _onLateLateUpdate);
             _lateLateUpdateHandle = PurrAction<Action>.InvalidHandle;
-        }
-
-        private void GatherBones()
-        {
-            using var renderers = DisposableList<SkinnedMeshRenderer>.Create(32);
-
-            gameObject.GetComponentsInChildren<SkinnedMeshRenderer>(true, renderers.list);
-            _bones.Clear();
-
-            for (var rIdx = 0; rIdx < renderers.list.Count; rIdx++)
-            {
-                var r = renderers.list[rIdx];
-                var bones = r.bones;
-
-                for (int bIdx = 0; bIdx < bones.Length; bIdx++)
-                {
-                    if (!_bones.Contains(bones[bIdx]))
-                        _bones.Add(bones[bIdx]);
-                }
-            }
-
-            if (_extraBones != null)
-            {
-                for (var bIdx = 0; bIdx < _extraBones.Length; bIdx++)
-                {
-                    var bone = _extraBones[bIdx];
-
-                    if (!bone)
-                        continue;
-
-                    if (!_bones.Contains(bone))
-                        _bones.Add(bone);
-                }
-            }
-
-            _positions = new Interpolated<Vector3>[_bones.Count];
-            _rotations = new Interpolated<Quaternion>[_bones.Count];
-            _scales = new Interpolated<Vector3>[_bones.Count];
-            _bonesInfo = new BoneInfo[_bones.Count];
-
-            var nid = id!.Value;
-
-            for (var bIdx = 0; bIdx < _bones.Count; bIdx++)
-            {
-                var posId = new NetworkBoneID(sceneId, nid, bIdx, BoneInfoType.Position);
-                var rotId = new NetworkBoneID(sceneId, nid, bIdx, BoneInfoType.Rotation);
-                var scaleId = new NetworkBoneID(sceneId, nid, bIdx, BoneInfoType.Scale);
-                _bonesInfo[bIdx] = new BoneInfo
-                {
-                    posHash = posId,
-                    rotHash = rotId,
-                    scaleHash = scaleId,
-                    posKeyHash = DeltaModule.GetKeyHash(posId),
-                    rotKeyHash = DeltaModule.GetKeyHash(rotId),
-                    scaleKeyHash = DeltaModule.GetKeyHash(scaleId),
-                };
-                _positions[bIdx] = new Interpolated<Vector3>(Vector3.Lerp, _sendDelta, _bones[bIdx].localPosition, _maxBufferSize, _minBufferSize);
-                _rotations[bIdx] = new Interpolated<Quaternion>(Quaternion.Slerp, _sendDelta, _bones[bIdx].localRotation, _maxBufferSize, _minBufferSize);
-                _scales[bIdx] = new Interpolated<Vector3>(Vector3.Lerp, _sendDelta, _bones[bIdx].localScale, _maxBufferSize, _minBufferSize);
-            }
-        }
-
-        private void GatherBonesInfo(ref BoneInfo[] info)
-        {
-            for (var i = 0; i < _bones.Count; i++)
-            {
-                var bone = _bones[i];
-                ref var boneInfo = ref info[i];
-                boneInfo.localScale = bone.localScale;
-                bone.GetLocalPositionAndRotation(out boneInfo.localPosition, out boneInfo.localRotation);
-            }
         }
 
         private float _accumulateTime;
@@ -209,7 +126,7 @@ namespace PurrNet
             if (!isSpawned)
                 return;
 
-            if (_bones.Count == 0)
+            if (_rig.count == 0)
                 return;
 
             bool asServer = isServer;
@@ -234,7 +151,7 @@ namespace PurrNet
 
             if (module != null)
             {
-                GatherBonesInfo(ref _bonesInfo);
+                _rig.Capture();
                 SendTransforms(module, asServer);
             }
         }
@@ -249,26 +166,7 @@ namespace PurrNet
             return true;
         }
 
-        private void UpdateVisuals()
-        {
-            float dt = Time.unscaledDeltaTime;
-            for (var i = 0; i < _bones.Count; i++)
-            {
-                var bone = _bones[i];
-                ref var boneInfo = ref _bonesInfo[i];
-
-                var locPos = _positions[i].Advance(dt);
-                var locRot = _rotations[i].Advance(dt);
-                var locScale = _scales[i].Advance(dt);
-
-                bone.SetLocalPositionAndRotation(locPos, locRot);
-                bone.localScale = locScale;
-
-                boneInfo.localPosition = locPos;
-                boneInfo.localRotation = locRot;
-                boneInfo.localScale = locScale;
-            }
-        }
+        private void UpdateVisuals() => _rig.Advance(Time.unscaledDeltaTime);
 
         const int MAX_BONE_ENTRY_SIZE = 32; // worst-case single bone delta write ~26 bytes, rounded up
         const int RPC_BONE_PARAMS_SIZE = 10; // startingIdx + count + BitPacker size prefix per bone RPC
@@ -355,14 +253,14 @@ namespace PurrNet
 
         private bool ValidateBoneRange(PackedUInt startingIdx, PackedUInt count)
         {
-            if (startingIdx.value + count.value <= (uint)_bones.Count)
+            if (startingIdx.value + count.value <= (uint)_rig.count)
                 return true;
 
             if (!_loggedBoneMismatch)
             {
                 _loggedBoneMismatch = true;
                 PurrLogger.LogError(
-                    $"NetworkBones '{name}': bone set mismatch, peer synced bones {startingIdx.value}..{startingIdx.value + count.value} but only {_bones.Count} were gathered locally. " +
+                    $"NetworkBones '{name}': bone set mismatch, peer synced bones {startingIdx.value}..{startingIdx.value + count.value} but only {_rig.count} were gathered locally. " +
                     "The rigs differ between peers (mesh import settings, stripped transforms or extraBones mismatch); ignoring their bone data.", this);
             }
 
@@ -379,7 +277,7 @@ namespace PurrNet
             uint lastIndex = 0;
             bool writtenAny = false;
 
-            for (uint b = 0; b < _bones.Count; b++)
+            for (uint b = 0; b < _rig.count; b++)
             {
                 if (writtenAny && packer.positionInBytes + MAX_BONE_ENTRY_SIZE > MTU)
                 {
@@ -392,12 +290,12 @@ namespace PurrNet
                     writtenAny = false;
                 }
 
-                writtenAny = write(packer, module, observer, _bonesInfo[b], ref cache) || writtenAny;
+                writtenAny = write(packer, module, observer, _rig[b], ref cache) || writtenAny;
             }
 
             if (writtenAny && packer.positionInBits > 0)
             {
-                var count = (uint)_bones.Count - lastIndex;
+                var count = (uint)_rig.count - lastIndex;
                 forward(observer, lastIndex, count, packer);
             }
         }
@@ -439,7 +337,7 @@ namespace PurrNet
 
         private void ReadPositions(PlayerID sender, PackedUInt startingIdx, PackedUInt count, BitPacker packer, DeltaModule module)
         {
-            if (_bonesInfo == null)
+            if (!_rig.initialized)
                 return;
 
             if (!ValidateBoneRange(startingIdx, count))
@@ -450,10 +348,10 @@ namespace PurrNet
 
             for (uint i = startingIdx; i < lastIndex; i++)
             {
-                var boneInfo = _bonesInfo[(int)i];
+                var boneInfo = _rig[i];
                 Vector3Int newPos = default;
                 module.Read<Vector3Int>(packer, boneInfo.posKeyHash, sender, ref newPos, ref cache);
-                _positions[i].Add(DecompressPosition(newPos));
+                _rig.AddPosition(i, DecompressPosition(newPos));
             }
         }
 
@@ -494,7 +392,7 @@ namespace PurrNet
 
         private void ReadRotations(PlayerID sender, PackedUInt startingIdx, PackedUInt count, BitPacker packer, DeltaModule module)
         {
-            if (_bonesInfo == null)
+            if (!_rig.initialized)
                 return;
 
             if (!ValidateBoneRange(startingIdx, count))
@@ -505,10 +403,10 @@ namespace PurrNet
 
             for (uint i = startingIdx; i < lastIndex; i++)
             {
-                var boneInfo = _bonesInfo[(int)i];
+                var boneInfo = _rig[i];
                 Vector3Int newRot = default;
                 module.Read<Vector3Int>(packer, boneInfo.rotKeyHash, sender, ref newRot, ref cache);
-                _rotations[i].Add(Quaternion.Euler(DecompressEuler(newRot)));
+                _rig.AddRotation(i, Quaternion.Euler(DecompressEuler(newRot)));
             }
         }
 
@@ -549,7 +447,7 @@ namespace PurrNet
 
         private void ReadScales(PlayerID sender, PackedUInt startingIdx, PackedUInt count, BitPacker packer, DeltaModule module)
         {
-            if (_bonesInfo == null)
+            if (!_rig.initialized)
                 return;
 
             if (!ValidateBoneRange(startingIdx, count))
@@ -560,10 +458,10 @@ namespace PurrNet
 
             for (uint i = startingIdx; i < lastIndex; i++)
             {
-                var boneInfo = _bonesInfo[(int)i];
+                var boneInfo = _rig[i];
                 Vector3Int newScale = default;
                 module.Read<Vector3Int>(packer, boneInfo.scaleKeyHash, sender, ref newScale, ref cache);
-                _scales[i].Add(DecompressScale(newScale));
+                _rig.AddScale(i, DecompressScale(newScale));
             }
         }
     }
