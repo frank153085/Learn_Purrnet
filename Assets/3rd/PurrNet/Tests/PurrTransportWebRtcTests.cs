@@ -20,6 +20,9 @@ namespace PurrNet.Tests
             public bool isConnected { get; private set; }
             public byte receivedDeliveryMethod => 2;
             public int sent;
+            public int disconnects;
+            public int receivedSignals;
+            public bool rejectSignal;
 
             public void ConnectPeer(bool initiator, string iceServersJson)
             {
@@ -29,18 +32,121 @@ namespace PurrNet.Tests
 
             public void Disconnect()
             {
+                disconnects++;
                 isConnected = false;
                 onDisconnect?.Invoke();
             }
 
             public void Receive(params byte[] data) => onData?.Invoke(data);
             public void Send(ArraySegment<byte> data, byte deliveryMethod) => sent++;
-            public void ReceiveSignal(string signal) { }
+            public void ReceiveSignal(string signal)
+            {
+                receivedSignals++;
+                if (rejectSignal)
+                    throw new InvalidOperationException("Peer rejected signal");
+            }
             public void ProcessMessageQueue() { }
         }
 
         private static ArraySegment<byte> Signal(string type, string token) =>
             Encoding.UTF8.GetBytes($"\u0007{{\"type\":\"{type}\",\"token\":\"{token}\",\"clientId\":7,\"direct\":true}}");
+
+        [Test]
+        public void FailedClientNegotiationWaitsForRelayDecisionAndIgnoresFurtherSignals()
+        {
+            var previous = PurrWebRtcPeerProvider.nativeFactory;
+            var go = new GameObject("WebRTC negotiation failure");
+            go.SetActive(false);
+            try
+            {
+                var transport = go.AddComponent<PurrTransport>();
+                transport.attemptDirectConnection = true;
+                var peer = new Peer { rejectSignal = true };
+                PurrWebRtcPeerProvider.nativeFactory = () => peer;
+                var sessions = new PurrTransport.WebRtcSessions(transport);
+                sessions.HandleSignal(Signal("introduce", "waiting"), false);
+                var signal = Encoding.UTF8.GetBytes(
+                    "\u0007{\"type\":\"signal\",\"token\":\"waiting\",\"clientId\":7,\"signal\":\"sample\"}");
+                sessions.HandleSignal(signal, false);
+                sessions.HandleSignal(signal, false);
+                Assert.AreEqual(1, peer.receivedSignals);
+                Assert.AreEqual(1, peer.disconnects, "Synchronous disconnect must not fail the peer again");
+                Assert.IsTrue(sessions.clientPending);
+                Assert.IsFalse(sessions.clientDirect);
+
+                sessions.HandleSignal(Encoding.UTF8.GetBytes(
+                    "\u0007{\"type\":\"commit\",\"token\":\"waiting\",\"clientId\":7,\"direct\":false}"), false);
+                Assert.IsFalse(sessions.hasHost);
+                Assert.IsFalse(sessions.clientPending);
+                Assert.AreEqual(2, peer.disconnects);
+            }
+            finally
+            {
+                PurrWebRtcPeerProvider.nativeFactory = previous;
+                Object.Destroy(go);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void HostClearPreservesTheClientAndAReentrantReplacement(bool throwOnDisconnect)
+        {
+            var previous = PurrWebRtcPeerProvider.nativeFactory;
+            var go = new GameObject("WebRTC role cleanup");
+            go.SetActive(false);
+            try
+            {
+                var transport = go.AddComponent<PurrTransport>();
+                transport.attemptDirectConnection = true;
+                var old = new Peer();
+                var client = new Peer();
+                var replacement = new Peer();
+                var peers = new[] { old, client, replacement };
+                int opened = 0;
+                PurrWebRtcPeerProvider.nativeFactory = () => peers[opened++];
+                var sessions = new PurrTransport.WebRtcSessions(transport);
+                sessions.HandleSignal(Signal("introduce", "old"), true);
+                old.Receive(1);
+                sessions.HandleSignal(Signal("introduce", "client"), false);
+                sessions.HandleSignal(Signal("commit", "client"), false);
+                old.onDisconnect += () =>
+                {
+                    sessions.Clear(true);
+                    sessions.HandleSignal(Signal("introduce", "new"), true);
+                    replacement.Receive(2);
+                    sessions.HandleSignal(Signal("commit", "new"), true);
+                    if (throwOnDisconnect)
+                        throw new InvalidOperationException("Disconnect failed");
+                };
+
+                if (throwOnDisconnect)
+                    Assert.Throws<InvalidOperationException>(() => sessions.Clear(true));
+                else
+                    sessions.Clear(true);
+
+                old.Receive(3);
+                Assert.AreEqual(3, opened);
+                Assert.AreEqual(1, old.disconnects);
+                Assert.IsTrue(sessions.clientDirect);
+                Assert.AreEqual(0, client.disconnects);
+                Assert.IsTrue(sessions.IsDirect(7));
+                var pending = sessions.TakePendingHostData(7);
+                Assert.AreEqual(1, pending.Count);
+                CollectionAssert.AreEqual(new byte[] { 2 }, pending[0]);
+
+                sessions.Clear(false);
+                Assert.IsFalse(sessions.hasHost);
+                Assert.AreEqual(1, client.disconnects);
+                Assert.IsTrue(sessions.IsDirect(7));
+                sessions.Clear(true);
+                Assert.AreEqual(1, replacement.disconnects);
+            }
+            finally
+            {
+                PurrWebRtcPeerProvider.nativeFactory = previous;
+                Object.Destroy(go);
+            }
+        }
 
         [Test]
         public void DirectPeerRequiresMatchingCommitAndBuffersReliableDataUntilJoin()
