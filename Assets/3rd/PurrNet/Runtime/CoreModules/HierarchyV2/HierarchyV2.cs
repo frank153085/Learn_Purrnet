@@ -21,7 +21,7 @@ namespace PurrNet.Modules
 
     public delegate void SpawnDelegate(GameObject instance, bool isSceneObject);
 
-    public class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer, IAsyncSpawnHost
+    public partial class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer, IAsyncSpawnHost
     {
         internal const string SpawnLogSource = nameof(HierarchyV2) + ".cs";
 
@@ -33,6 +33,7 @@ namespace PurrNet.Modules
         private readonly ScenePlayersModule _scenePlayers;
         private readonly PlayersManager _playersManager;
         private readonly VisilityV2 _visibility;
+        private readonly ParentChanges _parentChanges;
 
         private readonly HierarchyPool _scenePool;
         private readonly HierarchyPool _prefabsPool;
@@ -153,6 +154,7 @@ namespace PurrNet.Modules
             _visibility = new VisilityV2(_manager);
             _asServer = asServer;
             _playersManager = playersManager;
+            _parentChanges = new ParentChanges(this);
             _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid));
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 () => _prototypeCache.Clear(), KickFailedPlayer);
@@ -402,7 +404,7 @@ namespace PurrNet.Modules
             _playersManager.Subscribe<FinishSpawnPacketBatch>(OnFinishSpawnPacketBatch);
             _playersManager.Subscribe<AsyncSpawnReadyPacket>(OnAsyncSpawnReadyPacket);
             _playersManager.Subscribe<SceneSpawnReconcilePacket>(OnSceneSpawnReconcilePacket);
-            _playersManager.Subscribe<ChangeParentPacket>(OnParentChangedPacket);
+            _playersManager.Subscribe<ChangeParentPacket>(_parentChanges.HandlePacket);
         }
 
         // Spawns are sent at the end of the tick; anything reliable-ordered sent before that flushes them first.
@@ -433,7 +435,7 @@ namespace PurrNet.Modules
                 _playersManager.onBeforeReliableOrderedSend -= _spawnBatches.FlushDeferredSpawns;
                 _manager.onBeforeServerRpc -= _spawnBatches.FlushDeferredSpawns;
             }
-            _pendingUnauthorizedParentReverts.Clear();
+            _parentChanges.ClearPendingReverts();
             ClearAsyncSpawnState();
             AsyncNetworkShapeValidator.shared.ClearPrefabCache();
             _pendingSpawns.ClearLocalEchoes();
@@ -456,7 +458,7 @@ namespace PurrNet.Modules
             _playersManager.Unsubscribe<FinishSpawnPacketBatch>(OnFinishSpawnPacketBatch);
             _playersManager.Unsubscribe<AsyncSpawnReadyPacket>(OnAsyncSpawnReadyPacket);
             _playersManager.Unsubscribe<SceneSpawnReconcilePacket>(OnSceneSpawnReconcilePacket);
-            _playersManager.Unsubscribe<ChangeParentPacket>(OnParentChangedPacket);
+            _playersManager.Unsubscribe<ChangeParentPacket>(_parentChanges.HandlePacket);
 
             if (!_manager.isTranferingToNewServer && (_asServer || !_manager.TryGetModule<HierarchyFactory>(true, out var factory) || !factory.TryGetHierarchy(_sceneId, out _)))
                 NetworkPoolManager.RemovePool(_sceneId);
@@ -617,247 +619,8 @@ namespace PurrNet.Modules
             serverHierarchy.CatchupClient(player);
         }
 
-        private void OnParentChangedPacket(PlayerID player, ChangeParentPacket data, bool asserver)
-        {
-            // when in host mode, let the server handle the spawning on their module
-            if (!_asServer && _manager.isServer)
-                return;
-
-            if (data.sceneId != _sceneId)
-                return;
-
-            if (!TryGetIdentity(data.childId, out var identity))
-                return;
-
-            if (_asServer && !identity.HasChangeParentAuthority(player, !_asServer))
-            {
-                PurrLogger.LogError(
-                    $"Change parent failed for '{identity.gameObject.name}' due to lack of permissions.",
-                    identity.gameObject);
-                return;
-            }
-
-            NetworkIdentity parent = null;
-
-            if (data.newParentId.HasValue && !TryGetIdentity(data.newParentId.Value, out parent))
-            {
-                PurrLogger.LogError($"Change parent failed for '{identity.gameObject.name}'. Parent `{data.newParentId.Value}` not found.",
-                    identity.gameObject);
-                return;
-            }
-
-            if (parent && parent.transform.IsChildOf(identity.transform))
-            {
-                PurrLogger.LogError($"Change parent failed for '{identity.gameObject.name}'. Parent `{data.newParentId.Value}` is the object itself or one of its children.",
-                    identity.gameObject);
-                return;
-            }
-
-            ApplyParentChange(identity, parent, data.path, true, data.worldPositionStays);
-
-            if (_asServer)
-            {
-                // forward parent change to other observers
-                var observers = DisposableList<PlayerID>.Create(identity.observers);
-                observers.Remove(player);
-                if (_playersManager.localPlayerId.HasValue)
-                    observers.Remove(_playersManager.localPlayerId.Value);
-                _playersManager.Send(observers, data);
-            }
-        }
-
-        static NetworkIdentity ClosestParent(Transform trs)
-        {
-            if (!trs)
-                return null;
-
-            var parent = trs;
-            while (parent)
-            {
-                if (parent.TryGetComponent<NetworkIdentity>(out var nid) && nid.isSpawned)
-                    return nid;
-
-                parent = parent.parent;
-            }
-
-            return null;
-        }
-
-        void ApplyParentChange(NetworkIdentity identity, NetworkIdentity parent, int[] path, bool refreshVisibility, bool worldPositionStays = true, bool applyToTransform = true)
-        {
-            var idTrs = identity.transform;
-            var oldParent = identity.parent;
-
-            var tmpList = ListPool<NetworkIdentity>.Instantiate();
-            identity.GetComponents(tmpList);
-
-            var first = tmpList[0];
-
-            for (var i = 0; i < tmpList.Count; i++)
-            {
-                var child = tmpList[i];
-                child.parent = parent;
-                child.invertedPathToNearestParentArray = path;
-            }
-
-            ListPool<NetworkIdentity>.Destroy(tmpList);
-
-            if (applyToTransform)
-            {
-                var nt = identity.GetComponent<NetworkTransform>();
-                if (nt) nt.StartIgnoringParentChanges();
-
-                var nrb = identity.GetComponent<NetworkRigidbodyBase>();
-                if (nrb) nrb.StartIgnoringParentChanges();
-
-                if (parent)
-                    HierarchyPool.WalkThePath(parent.transform, idTrs, path, worldPositionStays);
-                else
-                    idTrs.SetParent(null, worldPositionStays);
-
-                if (nt) nt.StopIgnoringParentChanges();
-                if (nrb) nrb.StopIgnoringParentChanges();
-            }
-
-            if (parent)
-                parent.AddDirectChild(first);
-
-            if (oldParent && parent != oldParent)
-                oldParent.RemoveDirectChild(first);
-
-            if (refreshVisibility && _asServer && _scenePlayers.TryGetPlayersInScene(_sceneId, out var players))
-            {
-                for (var i = 0; i < players.Count; i++)
-                {
-                    var player = players[i];
-                    _visibility.RefreshVisibilityForGameObject(player, first, parent);
-                }
-
-                _spawnBatches.Flush();
-            }
-        }
-
-        private readonly HashSet<NetworkIdentity> _pendingUnauthorizedParentReverts = new();
-
-        private void OnUnauthorizedLocalParentChange(NetworkIdentity identity)
-        {
-            if (!_pendingUnauthorizedParentReverts.Add(identity))
-                return;
-
-            var rules = identity.networkRules;
-            var localPlayer = _playersManager.localPlayerId;
-            bool isOwner = identity.owner.HasValue && identity.owner == localPlayer;
-
-            PurrLogger.LogError(
-                $"Parent change of '{identity.gameObject.name}' was ignored and will be reverted: " +
-                $"local player {localPlayer}{(isOwner ? " (owner)" : " (not the owner)")} lacks change-parent authority " +
-                $"under rules '{(rules && !string.IsNullOrEmpty(rules.name) ? rules.name : "<unnamed>")}'.\n" +
-                "Reparent from the server, use NetworkRules whose 'changeParentAuth' includes this peer, " +
-                "or call StartIgnoringParentChanges() on the NetworkTransform for intentional local-only parenting.",
-                identity.gameObject);
-        }
-
-        private void RevertUnauthorizedParentChanges()
-        {
-            if (_pendingUnauthorizedParentReverts.Count == 0)
-                return;
-
-            var toRevert = ListPool<NetworkIdentity>.Instantiate();
-            toRevert.AddRange(_pendingUnauthorizedParentReverts);
-            _pendingUnauthorizedParentReverts.Clear();
-
-            for (var i = 0; i < toRevert.Count; i++)
-            {
-                var identity = toRevert[i];
-                if (!identity || !identity.isSpawned)
-                    continue;
-
-                ApplyParentChange(identity, identity.parent, identity.invertedPathToNearestParentArray, false);
-            }
-
-            ListPool<NetworkIdentity>.Destroy(toRevert);
-        }
-
-        public void OnParentChanged(NetworkIdentity identity, Transform parent, bool worldPositionStays = true)
-        {
-            if (!_asServer)
-            {
-                if (!_playersManager.localPlayerId.HasValue)
-                    return;
-
-                bool hasAuthority = identity.HasChangeParentAuthority(_playersManager.localPlayerId.Value, _asServer);
-
-                if (!hasAuthority)
-                {
-                    OnUnauthorizedLocalParentChange(identity);
-                    return;
-                }
-            }
-
-            if (parent && parent.gameObject.scene.handle != _scene.handle)
-            {
-                PurrLogger.LogError($"Change parent failed for '{identity.gameObject.name}'.\n" +
-                                    $"Moving networked objects to a different scene is not supported.\n" +
-                                    $"Original scene: `{parent.gameObject.scene.name}`, new parent's scene: `{_scene.name}`\n" +
-                                    $"Try moving the player spawner to it's own game object in the scene or toggle off `DontDestroyOnLoad` on the `NetworkManager`.",
-                    identity.gameObject);
-                return;
-            }
-
-            var closestNid = ClosestParent(parent);
-            var oldParent = identity.parent;
-
-            var tmpList = ListPool<NetworkIdentity>.Instantiate();
-            identity.GetComponents(tmpList);
-
-            var first = tmpList[0];
-            first.parent = closestNid;
-            first.RecalculateNearestPath();
-
-            for (var i = 1; i < tmpList.Count; i++)
-            {
-                var child = tmpList[i];
-                child.parent = closestNid;
-                child.invertedPathToNearestParentArray = first.invertedPathToNearestParentArray;
-            }
-
-            ListPool<NetworkIdentity>.Destroy(tmpList);
-
-            if (closestNid)
-                closestNid.AddDirectChild(first);
-
-            if (oldParent && oldParent != closestNid)
-                oldParent.RemoveDirectChild(first);
-
-            if (_asServer && _scenePlayers.TryGetPlayersInScene(_sceneId, out var players))
-            {
-                for (var i = 0; i < players.Count; i++)
-                {
-                    var player = players[i];
-                    _visibility.RefreshVisibilityForGameObject(player, first, closestNid);
-                }
-
-                _manager.FlushBatchedRPCs();
-                _spawnBatches.Flush();
-            }
-
-            if (identity.id.HasValue)
-            {
-                var packet = new ChangeParentPacket
-                {
-                    sceneId = _sceneId,
-                    childId = identity.id.Value,
-                    newParentId = closestNid?.id,
-                    path = identity.invertedPathToNearestParentArray,
-                    worldPositionStays = worldPositionStays
-                };
-
-                _manager.FlushBatchedRPCs();
-                if (_asServer)
-                    _playersManager.Send(identity.observers, packet);
-                else _playersManager.SendToServer(packet);
-            }
-        }
+        public void OnParentChanged(NetworkIdentity identity, Transform parent, bool worldPositionStays = true) =>
+            _parentChanges.HandleLocal(identity, parent, worldPositionStays);
 
         private int _asyncVisibilityDepth;
         // One-way: later catch-up packets must retain bypass checks after async/unpooled provenance appears.
@@ -1403,7 +1166,7 @@ namespace PurrNet.Modules
         void IAsyncSpawnHost.SendReady(AsyncSpawnReadyPacket packet) => _playersManager.SendToServer(packet);
 
         void IAsyncSpawnHost.ApplyParent(NetworkIdentity identity, NetworkIdentity parent, int[] path) =>
-            ApplyParentChange(identity, parent, path, false);
+            ParentChanges.Apply(identity, parent, path);
 
         GameObject IAsyncSpawnHost.FinalizeInstance(GameObject instance, GameObjectPrototype prototype, bool shouldActivate) =>
             FinalizePrototypeInstance(instance, prototype, shouldActivate);
@@ -2218,7 +1981,7 @@ namespace PurrNet.Modules
             var baseNid = new NetworkID(_nextId++, scope);
             using (_setupIdentitiesMarker.Auto())
                 SetupIdsLocally(id, ref baseNid);
-            ApplyParentChange(id, id.parent, id.invertedPathToNearestParentArray, false, applyToTransform: false);
+            ParentChanges.Apply(id, id.parent, id.invertedPathToNearestParentArray, applyToTransform: false);
 
             if (!_asServer)
             {
@@ -2624,7 +2387,7 @@ namespace PurrNet.Modules
 
         public void PostNetworkMessages()
         {
-            RevertUnauthorizedParentChanges();
+            _parentChanges.RevertUnauthorized();
             if (_asServer)
                 _asyncObservers.RetryCollateralCancelledSpawns();
             _asyncSpawns.FlushHeldReadies();
@@ -2981,7 +2744,7 @@ namespace PurrNet.Modules
                 {
                     result.transform.SetParent(parent.transform, false);
                     if (result.TryGetComponent<NetworkIdentity>(out var nid))
-                        ApplyParentChange(nid, parent, prototype.path, false);
+                        ParentChanges.Apply(nid, parent, prototype.path);
                     SetLocalPosAndRot(resultTrs, prototype.position, prototype.rotation, prototype.scale);
                 }
                 else
