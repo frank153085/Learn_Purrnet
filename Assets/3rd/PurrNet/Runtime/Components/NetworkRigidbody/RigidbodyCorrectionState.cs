@@ -14,7 +14,39 @@ namespace PurrNet
         public float rotationRecoveryRemaining;
         public bool settleServoActive;
 
+        private UnityEngine.Object _settingsSource;
+        public IRigidbodyCorrectionInstance settingsInstance { get; private set; }
+
         public static RigidbodyCorrectionState Create() => new RigidbodyCorrectionState { lastReason = "No" };
+
+        // The asset can be shared. Each body keeps its own instance across snapshot
+        // and timer resets until its owner, override or spawn changes.
+        public void EnsureSettings(NetworkRigidbodyBase body, UnityEngine.Object asset)
+        {
+            if (!asset)
+            {
+                if (settingsInstance != null)
+                    ReleaseSettings();
+                return;
+            }
+
+            if (settingsInstance != null && _settingsSource == asset)
+                return;
+
+            ReleaseSettings();
+            settingsInstance = body.CreateSettingsInstance();
+            _settingsSource = asset;
+        }
+
+        public void ReleaseSettings()
+        {
+            if (settingsInstance == null)
+                return;
+
+            settingsInstance.OnDespawned();
+            settingsInstance = null;
+            _settingsSource = null;
+        }
 
         // A teleport clears history while its guard and diagnostic reason still need to be visible.
         public void ResetTimers()

@@ -177,10 +177,7 @@ namespace PurrNet
         [Tooltip("If true, position error for correction and hard-snap decisions is measured in the parent or soft-parent frame when active.")]
         [SerializeField] private bool _useParentFramePositionError;
 
-        private IRigidbodyCorrectionInstance _settingsInstance;
-        private UnityEngine.Object _settingsInstanceSource;
-
-        [Header("Correction")]
+        [Header("Interpolation and Prediction")]
         [Tooltip("How far behind real-time (in seconds) the interpolation target sits. Higher values absorb more jitter but add latency.")]
         [SerializeField] private float _interpolationDelay = 0.05f;
 
@@ -193,6 +190,7 @@ namespace PurrNet
         [Tooltip("Maximum time in seconds a receiver can extrapolate from the newest snapshot before holding the target near that snapshot.")]
         [SerializeField] private float _maxExtrapolationDuration = 0.25f;
 
+        [Header("Correction")]
         [Tooltip("How aggressively the rigidbody chases the target position. Acts as the natural frequency of a critically-damped spring.")]
         [SerializeField] private float _positionStrength = 5f;
 
@@ -205,6 +203,7 @@ namespace PurrNet
         [Tooltip("How aggressively the rigidbody corrects rotation, as the natural frequency of a critically-damped spring in radians per second. Only used by the Torque rotation mode.")]
         [SerializeField] private float _rotationStrength = 12f;
 
+        [Header("Hard Snap")]
         [Tooltip("If the position error exceeds this distance, teleport instead of using forces.")]
         [SerializeField] private float _hardSnapDistance = 3f;
 
@@ -220,6 +219,7 @@ namespace PurrNet
         [Tooltip("Rotation error (degrees) below which rotation correction stops. Negative to disable rotation correction entirely.")]
         [SerializeField] private float _acceptableRotationError = 1f;
 
+        [Header("Stall Recovery")]
         [Tooltip("Master switch for stall recovery: the settle servo that eases a settling body onto the settled target, the kinematic recovery for rotation errors torque cannot close, and the opt-in settled hard snap (which uses this value as its delay). Negative to disable all of them.")]
         [SerializeField] private float _stallRecoveryDelay = 0.25f;
 
@@ -413,8 +413,7 @@ namespace PurrNet
         protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
         {
             base.OnOwnerChanged(oldOwner, newOwner, asServer);
-            DisposeSettingsInstance();
-            EnsureSettingsInstance();
+            RecreateSettingsInstance();
 
             if (!isSpawned || !hasBody)
                 return;
@@ -534,32 +533,14 @@ namespace PurrNet
                 SendStateToServer(stateData);
         }
 
-        protected void EnsureSettingsInstance()
+        protected void EnsureSettingsInstance() => _correction.EnsureSettings(this, settingsOverrideAsset);
+
+        protected void DisposeSettingsInstance() => _correction.ReleaseSettings();
+
+        private protected void RecreateSettingsInstance()
         {
-            var asset = settingsOverrideAsset;
-            if (!asset)
-            {
-                if (_settingsInstance != null)
-                    DisposeSettingsInstance();
-                return;
-            }
-
-            if (_settingsInstance != null && _settingsInstanceSource == asset)
-                return;
-
             DisposeSettingsInstance();
-            _settingsInstance = CreateSettingsInstance();
-            _settingsInstanceSource = asset;
-        }
-
-        protected void DisposeSettingsInstance()
-        {
-            if (_settingsInstance == null)
-                return;
-
-            _settingsInstance.OnDespawned();
-            _settingsInstance = null;
-            _settingsInstanceSource = null;
+            EnsureSettingsInstance();
         }
 
         public void OnTick(float delta)
@@ -722,30 +703,30 @@ namespace PurrNet
 
             bool rotationRecovery = UpdateRotationStallRecovery(in ctx);
 
-            if (_settingsInstance != null)
+            if (_correction.settingsInstance != null)
             {
-                if (_settingsInstance.ShouldTeleport(in ctx))
+                if (_correction.settingsInstance.ShouldTeleport(in ctx))
                 {
                     _correction.lastReason = "Hard (Distance)";
-                    _settingsInstance.ApplyHardCorrection(in ctx);
-                    _settingsInstance.OnReset(in ctx);
+                    _correction.settingsInstance.ApplyHardCorrection(in ctx);
+                    _correction.settingsInstance.OnReset(in ctx);
                     RaiseTeleportCorrection(in ctx);
                     return;
                 }
 
-                bool hardSnapRotation = !rotationRecovery && _settingsInstance.ShouldSnapRotation(in ctx);
+                bool hardSnapRotation = !rotationRecovery && _correction.settingsInstance.ShouldSnapRotation(in ctx);
                 if (hardSnapRotation)
                 {
                     _correction.lastReason = "Hard (Rotation)";
                     MoveBodyRotation(NormalizeQuaternion(worldTargetRot));
                     SetAngularVelocity(worldTargetAngVel);
-                    _settingsInstance.OnReset(in ctx);
+                    _correction.settingsInstance.OnReset(in ctx);
                 }
 
-                _settingsInstance.ApplyPositionCorrection(in ctx);
+                _correction.settingsInstance.ApplyPositionCorrection(in ctx);
 
-                if (!hardSnapRotation && !rotationRecovery && _settingsInstance.ShouldCorrectRotation(in ctx))
-                    _settingsInstance.ApplyRotationCorrection(in ctx);
+                if (!hardSnapRotation && !rotationRecovery && _correction.settingsInstance.ShouldCorrectRotation(in ctx))
+                    _correction.settingsInstance.ApplyRotationCorrection(in ctx);
 
                 if (rotationRecovery)
                 {
@@ -753,7 +734,7 @@ namespace PurrNet
                 }
                 else if (!hardSnapRotation)
                 {
-                    bool correctingRot = _settingsInstance.ShouldCorrectRotation(in ctx);
+                    bool correctingRot = _correction.settingsInstance.ShouldCorrectRotation(in ctx);
                     _correction.lastReason = correctingRot
                         ? "Position+Rotation (Override)"
                         : positionError > 0.001f ? "Position (Override)" : "No";
@@ -861,10 +842,10 @@ namespace PurrNet
 
             _correction.lastReason = "Hard (Settled Stall)";
 
-            if (_settingsInstance != null)
+            if (_correction.settingsInstance != null)
             {
-                _settingsInstance.ApplyHardCorrection(in ctx);
-                _settingsInstance.OnReset(in ctx);
+                _correction.settingsInstance.ApplyHardCorrection(in ctx);
+                _correction.settingsInstance.OnReset(in ctx);
             }
             else
             {
@@ -1831,7 +1812,7 @@ namespace PurrNet
 
         #region Public API
 
-        internal IRigidbodyCorrectionInstance settingsInstanceInternal => _settingsInstance;
+        internal IRigidbodyCorrectionInstance settingsInstanceInternal => _correction.settingsInstance;
 
         /// <summary>
         /// Active position transform for this rigidbody, or null when positions
@@ -2284,7 +2265,7 @@ namespace PurrNet
             ClearBuffer();
             _correction.hasPendingTeleport = false;
 
-            if (_settingsInstance != null)
+            if (_correction.settingsInstance != null)
             {
                 Vector3 worldTargetPos = worldPos;
                 Quaternion worldTargetRot = ToWorldRotation(_target.rotation, _target.parent);
@@ -2300,7 +2281,7 @@ namespace PurrNet
                     previousPosition,
                     previousRotation
                 );
-                _settingsInstance.OnReset(in ctx);
+                _correction.settingsInstance.OnReset(in ctx);
             }
         }
 

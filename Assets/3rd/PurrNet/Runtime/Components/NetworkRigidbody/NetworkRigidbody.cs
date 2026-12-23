@@ -37,8 +37,7 @@ namespace PurrNet
                 if (_settingsOverride == value)
                     return;
                 _settingsOverride = value;
-                DisposeSettingsInstance();
-                EnsureSettingsInstance();
+                RecreateSettingsInstance();
             }
         }
 
