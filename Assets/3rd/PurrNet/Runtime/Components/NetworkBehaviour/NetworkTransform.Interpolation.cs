@@ -27,23 +27,23 @@ namespace PurrNet
                 {
                     var sample = nt.MakePositionSample(parent, data);
                     ResetChannel(ref _position, nt.interpolatePosition ? PositionLerp : PositionStep,
-                        delta, sample, nt._maxBufferSize, nt._minBufferSize);
+                        delta, sample, nt._buffer.maxBufferSize, nt._buffer.minBufferSize);
                 }
 
                 if (nt.syncRotation)
                 {
-                    var sample = nt._syncRotation == SyncMode.World
+                    var sample = nt._channels.syncRotation == SyncMode.World
                         ? new QuaternionWithParent(parent, false, nt._trs.rotation)
                         : new QuaternionWithParent(parent, true, nt._trs.localRotation);
                     ResetChannel(ref _rotation, nt.interpolateRotation ? RotationLerp : RotationStep,
-                        delta, sample, nt._maxBufferSize, nt._minBufferSize);
+                        delta, sample, nt._buffer.maxBufferSize, nt._buffer.minBufferSize);
                 }
 
                 if (nt.syncScale)
                 {
                     var sample = new ScaleWithParent(parent, nt._trs.localScale);
                     ResetChannel(ref _scale, nt.interpolateScale ? ScaleLerp : ScaleStep,
-                        delta, sample, nt._maxBufferSize, nt._minBufferSize);
+                        delta, sample, nt._buffer.maxBufferSize, nt._buffer.minBufferSize);
                 }
             }
 
@@ -92,7 +92,7 @@ namespace PurrNet
                     Apply(_position, nt.MakePositionSample(parent, data), teleport);
 
                 if (nt.syncRotation)
-                    Apply(_rotation, new QuaternionWithParent(parent, nt._syncRotation == SyncMode.Local, data.rotation),
+                    Apply(_rotation, new QuaternionWithParent(parent, nt._channels.syncRotation == SyncMode.Local, data.rotation),
                         teleport);
 
                 if (nt.syncScale)
@@ -117,11 +117,11 @@ namespace PurrNet
                         _position.Teleport(new Vector3WithParent(nt, nt.positionTransform,
                             nt.positionTransform.ToAbsolute(nt, position.Value)));
                     else
-                        _position.Teleport(new Vector3WithParent(parent, nt._syncPosition == SyncMode.Local, position.Value));
+                        _position.Teleport(new Vector3WithParent(parent, nt._channels.syncPosition == SyncMode.Local, position.Value));
                 }
 
                 if (nt.syncRotation && rotation.HasValue)
-                    _rotation.Teleport(new QuaternionWithParent(parent, nt._syncRotation == SyncMode.Local, rotation.Value));
+                    _rotation.Teleport(new QuaternionWithParent(parent, nt._channels.syncRotation == SyncMode.Local, rotation.Value));
                 if (nt.syncScale && scale.HasValue)
                     _scale.Teleport(new ScaleWithParent(parent, scale.Value));
             }

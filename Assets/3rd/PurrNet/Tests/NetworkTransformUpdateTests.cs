@@ -95,16 +95,16 @@ namespace PurrNet.Tests
             var nt = _object.AddComponent<NetworkTransform>();
             Assert.IsTrue(nt.syncScale && nt.syncParent);
             var serialized = new UnityEditor.SerializedObject(nt);
-            serialized.FindProperty("_syncScale").boolValue = false;
-            serialized.FindProperty("_syncParent").boolValue = false;
-            serialized.FindProperty("_interpolateSettings").intValue = 255;
-            serialized.FindProperty("_ownerAuth").boolValue = false;
+            serialized.FindProperty("_channels.syncScale").boolValue = false;
+            serialized.FindProperty("_channels.syncParent").boolValue = false;
+            serialized.FindProperty("_buffer.interpolateSettings").intValue = 255;
+            serialized.FindProperty("_authority.ownerAuth").boolValue = false;
             serialized.ApplyModifiedPropertiesWithoutUndo();
             Assert.IsFalse(nt.syncScale);
             Assert.IsFalse(nt.syncParent);
             Assert.IsFalse(nt.ownerAuth);
             serialized.Update();
-            Assert.AreEqual(255, serialized.FindProperty("_interpolateSettings").intValue);
+            Assert.AreEqual(255, serialized.FindProperty("_buffer.interpolateSettings").intValue);
         }
 
         [Test]
@@ -112,7 +112,7 @@ namespace PurrNet.Tests
         {
             var nt = _object.AddComponent<NetworkTransform>();
             var serialized = new UnityEditor.SerializedObject(nt);
-            var timing = serialized.FindProperty("_interpolationTiming");
+            var timing = serialized.FindProperty("_authority.interpolationTiming");
             timing.intValue = (int)InterpolationTiming.LateUpdate;
             serialized.ApplyModifiedPropertiesWithoutUndo();
             AssertSubscriptions(late: 1);

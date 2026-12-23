@@ -57,17 +57,20 @@ MonoBehaviour:
   _directChildren: []
   _networkRules: {fileID: 0}
   _visitiblityRules: {fileID: 0}
-  _syncPosition: 1
-  _syncRotation: 1
-  _syncScale: 0
-  _syncParent: 0
-  _interpolateSettings: 255
-  _minBufferSize: 1
-  _maxBufferSize: 2
-  _characterControllerPatch: 0
-  _ownerAuth: 1
-  _interpolationTiming: 0
-  _adaptiveSynchronization: 2
+  _channels:
+    syncPosition: 1
+    syncRotation: 1
+    syncScale: 0
+    syncParent: 0
+  _buffer:
+    interpolateSettings: 255
+    minBufferSize: 1
+    maxBufferSize: 2
+    characterControllerPatch: 0
+  _authority:
+    ownerAuth: 1
+    interpolationTiming: 0
+    adaptiveSynchronization: 2
 --- !u!114 &8665209573712088309
 MonoBehaviour:
   m_ObjectHideFlags: 0

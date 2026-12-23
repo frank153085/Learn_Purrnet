@@ -70,7 +70,7 @@ namespace PurrNet
 #if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
             public void CapturePosition(NetworkTransform nt, Vector3 worldPosition)
             {
-                var nparent = nt._syncPosition == SyncMode.Local ? nt._trs.parent : null;
+                var nparent = nt._channels.syncPosition == SyncMode.Local ? nt._trs.parent : null;
                 _positionParent = nparent;
                 _positionAnchor = nparent
                     ? nparent.InverseTransformPoint(worldPosition)
@@ -90,14 +90,14 @@ namespace PurrNet
                     return positionTrs.ToLocal(nt, _absolute);
 
                 var nparent = _positionParent;
-                return nt._syncPosition == SyncMode.Local && nparent && nt._trs.parent == nparent
+                return nt._channels.syncPosition == SyncMode.Local && nparent && nt._trs.parent == nparent
                     ? nparent.TransformPoint(_positionAnchor)
                     : nt.position;
             }
 
             public void CaptureRotation(NetworkTransform nt, Quaternion worldRotation)
             {
-                var nparent = nt._syncRotation == SyncMode.Local ? nt._trs.parent : null;
+                var nparent = nt._channels.syncRotation == SyncMode.Local ? nt._trs.parent : null;
                 _rotationParent = nparent;
                 _rotationAnchor = nparent
                     ? Quaternion.Inverse(nparent.rotation) * worldRotation
@@ -107,7 +107,7 @@ namespace PurrNet
             private Quaternion ResolveRotation(NetworkTransform nt)
             {
                 var nparent = _rotationParent;
-                return nt._syncRotation == SyncMode.Local && nparent && nt._trs.parent == nparent
+                return nt._channels.syncRotation == SyncMode.Local && nparent && nt._trs.parent == nparent
                     ? nparent.rotation * _rotationAnchor
                     : nt.rotation;
             }
@@ -256,7 +256,7 @@ namespace PurrNet
             private bool MoveController(NetworkTransform nt, bool hasRigidbody, Vector3 worldPos,
                 float positionToleranceSqr, ref bool applyTransformPosition)
             {
-                bool syncController = !hasRigidbody && nt._characterControllerPatch &&
+                bool syncController = !hasRigidbody && nt._buffer.characterControllerPatch &&
                                       _controller && _controller.enabled && _controller.gameObject.activeInHierarchy;
                 if (syncController && applyTransformPosition)
                 {

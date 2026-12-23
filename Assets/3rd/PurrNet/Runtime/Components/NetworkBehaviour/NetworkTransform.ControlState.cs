@@ -44,7 +44,7 @@ namespace PurrNet
 
             public void Refresh(NetworkTransform nt)
             {
-                bool next = nt.IsController(nt._ownerAuth);
+                bool next = nt.IsController(nt._authority.ownerAuth);
                 if (next == isLocal)
                     return;
 
@@ -62,7 +62,7 @@ namespace PurrNet
                 else
                 {
                     nt._send.latest.data = nt.GetCurrentTransformData();
-                    nt._send.RefreshLatestFrame(nt._trs.parent, nt._syncParent);
+                    nt._send.RefreshLatestFrame(nt._trs.parent, nt._channels.syncParent);
                     nt.TeleportToData(nt._send.latest.data);
                     nt.CacheCurrentPose();
                 }

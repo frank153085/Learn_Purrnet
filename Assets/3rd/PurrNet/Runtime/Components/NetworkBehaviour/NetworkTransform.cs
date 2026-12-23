@@ -9,7 +9,6 @@ using PurrNet.Pooling;
 using PurrNet.Utils;
 using Unity.Mathematics;
 using UnityEngine;
-using UnityEngine.Serialization;
 
 namespace PurrNet
 {
@@ -44,54 +43,14 @@ namespace PurrNet
             _rotationTolerance = null;
         }
 
-        [Header("Sync Channels")]
-        [Tooltip("Whether to sync the position of the transform. And if so, in what space.")]
-        [SerializeField, PurrLock]
-        private SyncMode _syncPosition = SyncMode.Local;
+        [SerializeField, InspectorName("Sync Channels")]
+        private ChannelSettings _channels = ChannelSettings.Default;
 
-        [Tooltip("Whether to sync the rotation of the transform. And if so, in what space.")]
-        [SerializeField, PurrLock]
-        private SyncMode _syncRotation = SyncMode.Local;
+        [SerializeField, InspectorName("Interpolation")]
+        private InterpolationSettings _buffer = InterpolationSettings.Default;
 
-        [Tooltip("Whether to sync the scale of the transform.")]
-        [SerializeField, PurrLock]
-        private bool _syncScale = true;
-
-        [Tooltip("Whether to sync the parent of the transform. Only works if the parent is a NetworkIdentity.")]
-        [SerializeField, PurrLock]
-        private bool _syncParent = true;
-
-        [Header("Interpolation")]
-        [Tooltip("What to interpolate when syncing the transform.")]
-        [SerializeField, PurrLock]
-        private TransformSyncMode _interpolateSettings =
-            TransformSyncMode.Position | TransformSyncMode.Rotation | TransformSyncMode.Scale;
-        [Tooltip("The minimum amount of buffered ticks to store.\nThis is used for interpolation.")]
-        [SerializeField, PurrLock, Min(1)] private int _minBufferSize = 1;
-        [Tooltip("The maximum amount of buffered ticks to store.\nThis is used for interpolation.")]
-        [SerializeField, PurrLock, Min(1)] private int _maxBufferSize = 2;
-#if UNITY_PHYSICS_3D
-        [Tooltip("Applies received movement through an active Character Controller while preserving trigger contacts. The received pose remains authoritative if collisions or Min Move Distance prevent reaching it.")]
-        [SerializeField]
-        private bool _characterControllerPatch;
-#endif
-        [Header("Authority and Timing")]
-        [FormerlySerializedAs("_clientAuth")]
-        [Tooltip(
-            "If true, the client can send transform data to the server. If false, the client can't send transform data to the server.")]
-        [SerializeField, PurrLock]
-        private bool _ownerAuth = true;
-
-        [SerializeField]
-        private InterpolationTiming _interpolationTiming = InterpolationTiming.Update;
-
-        [Tooltip("Skips sends while motion stays reconstructible by receivers, reducing bandwidth " +
-                 "for steady motion (linear or curved) without adding render delay. More aggressive " +
-                 "levels skip more at the cost of reconstruction precision on observers. Erratic " +
-                 "motion falls back to normal per-tick syncing automatically. Can be changed at " +
-                 "runtime; inspector changes during play replicate to all peers.")]
-        [SerializeField, InspectorName("Adaptive Sync")]
-        private AdaptiveSyncLevel _adaptiveSynchronization = AdaptiveSyncLevel.Balanced;
+        [SerializeField, InspectorName("Authority and Timing")]
+        private AuthoritySettings _authority = AuthoritySettings.Default;
 
         private bool _adaptiveDebugDump;
 
@@ -100,44 +59,44 @@ namespace PurrNet
         /// <summary>
         /// Whether to sync the parent of the transform. Only works if the parent is a NetworkIdentity.
         /// </summary>
-        public bool syncParent => _syncParent;
+        public bool syncParent => _channels.syncParent;
 
         public int ticksBehind => _buffers.TicksBehind(this);
 
         /// <summary>
         /// Whether to sync the position of the transform.
         /// </summary>
-        public bool syncPosition => _syncPosition != SyncMode.No;
+        public bool syncPosition => _channels.syncPosition != SyncMode.No;
 
         /// <summary>
         /// Whether to sync the rotation of the transform.
         /// </summary>
-        public bool syncRotation => _syncRotation != SyncMode.No;
+        public bool syncRotation => _channels.syncRotation != SyncMode.No;
 
         /// <summary>
         /// Whether to sync the scale of the transform.
         /// </summary>
-        public bool syncScale => _syncScale;
+        public bool syncScale => _channels.syncScale;
 
         /// <summary>
         /// Whether to interpolate the position of the transform.
         /// </summary>
-        public bool interpolatePosition => (_interpolateSettings & TransformSyncMode.Position) != 0;
+        public bool interpolatePosition => (_buffer.interpolateSettings & TransformSyncMode.Position) != 0;
 
         /// <summary>
         /// Whether to interpolate the rotation of the transform.
         /// </summary>
-        public bool interpolateRotation => (_interpolateSettings & TransformSyncMode.Rotation) != 0;
+        public bool interpolateRotation => (_buffer.interpolateSettings & TransformSyncMode.Rotation) != 0;
 
         /// <summary>
         /// Whether to interpolate the scale of the transform.
         /// </summary>
-        public bool interpolateScale => (_interpolateSettings & TransformSyncMode.Scale) != 0;
+        public bool interpolateScale => (_buffer.interpolateSettings & TransformSyncMode.Scale) != 0;
 
         /// <summary>
         /// Whether the client controls the transform if they are the owner.
         /// </summary>
-        public bool ownerAuth => _ownerAuth;
+        public bool ownerAuth => _authority.ownerAuth;
 
         /// <summary>
         /// Whether adaptive reduced-rate syncing is active.
@@ -153,7 +112,7 @@ namespace PurrNet
         /// </summary>
         public bool adaptiveSync
         {
-            get => _adaptiveSynchronization != AdaptiveSyncLevel.Off;
+            get => _authority.adaptiveSynchronization != AdaptiveSyncLevel.Off;
             set => adaptiveSyncLevel = value ? AdaptiveSyncLevel.Balanced : AdaptiveSyncLevel.Off;
         }
 
@@ -169,16 +128,16 @@ namespace PurrNet
         /// </summary>
         public AdaptiveSyncLevel adaptiveSyncLevel
         {
-            get => _adaptiveSynchronization;
+            get => _authority.adaptiveSynchronization;
             set => ApplyAdaptiveLevelInternal(value);
         }
 
         private void ApplyAdaptiveLevelInternal(AdaptiveSyncLevel level)
         {
-            if (_adaptiveSynchronization == level)
+            if (_authority.adaptiveSynchronization == level)
                 return;
 
-            _adaptiveSynchronization = level;
+            _authority.adaptiveSynchronization = level;
 #if UNITY_EDITOR
             _inspectorAdaptiveSync = level;
 #endif
@@ -205,19 +164,19 @@ namespace PurrNet
 
         private void OnValidate()
         {
-            _updates.RefreshFrame(_interpolationTiming);
+            _updates.RefreshFrame(_authority.interpolationTiming);
 
             if (!Application.isPlaying || !isSpawned)
             {
-                _inspectorAdaptiveSync = _adaptiveSynchronization;
+                _inspectorAdaptiveSync = _authority.adaptiveSynchronization;
                 return;
             }
 
-            if (_adaptiveSynchronization == _inspectorAdaptiveSync)
+            if (_authority.adaptiveSynchronization == _inspectorAdaptiveSync)
                 return;
 
-            var level = _adaptiveSynchronization;
-            _adaptiveSynchronization = _inspectorAdaptiveSync;
+            var level = _authority.adaptiveSynchronization;
+            _authority.adaptiveSynchronization = _inspectorAdaptiveSync;
 
             if (isServer)
                 SyncAdaptiveLevelChange(level);
@@ -248,13 +207,13 @@ namespace PurrNet
         {
             _resting = false;
             _playback.Wake();
-            _strategy.Select(_adaptiveSynchronization);
+            _strategy.Select(_authority.adaptiveSynchronization);
 
             var nm = networkManager;
             if (!nm || nm.tickModule == null)
                 return;
 
-            _strategy.ResolveBufferSizes(nm.tickModule.tickRate, _minBufferSize, out int minSize, out int maxSize);
+            _strategy.ResolveBufferSizes(nm.tickModule.tickRate, _buffer.minBufferSize, out int minSize, out int maxSize);
 
             _buffers.SetLimits(minSize, maxSize);
         }
@@ -306,8 +265,8 @@ namespace PurrNet
                 positionTransform = defaultPositionTransform;
 
             _useAbsoluteFrame = positionTransform != null &&
-                                (_syncPosition == SyncMode.World ||
-                                 (_syncPosition == SyncMode.Local && _trs && !_trs.parent));
+                                (_channels.syncPosition == SyncMode.World ||
+                                 (_channels.syncPosition == SyncMode.Local && _trs && !_trs.parent));
         }
 
         private void Awake()
@@ -367,7 +326,7 @@ namespace PurrNet
 
             ResetUnreliableRecvState();
             BumpSendGen();
-            _send.RefreshCurrentFrame(_trs.parent, _syncParent);
+            _send.RefreshCurrentFrame(_trs.parent, _channels.syncParent);
             CaptureUnreliableState();
         }
 
@@ -387,11 +346,11 @@ namespace PurrNet
                 PurrLogger.LogError(
                     $"'{name}' received a {nameof(NetworkTransformData)} with no position in either frame. " +
                     $"Holding the current transform instead of snapping to the parent origin.", this);
-                bool local = _syncPosition == SyncMode.Local;
+                bool local = _channels.syncPosition == SyncMode.Local;
                 return new Vector3WithParent(p, local, local ? _trs.localPosition : _trs.position);
             }
 
-            return new Vector3WithParent(p, _syncPosition == SyncMode.Local, data.position.Value);
+            return new Vector3WithParent(p, _channels.syncPosition == SyncMode.Local, data.position.Value);
         }
 
         private bool TryResolvePositionTransform(out INetworkTransformPositionTransform transform)
@@ -410,7 +369,7 @@ namespace PurrNet
         protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
         {
             _control.ChangeOwner(this, asServer);
-            if (!enabled || !_control.spawned || !_ownerAuth)
+            if (!enabled || !_control.spawned || !_authority.ownerAuth)
                 return;
 
             if (asServer)
@@ -440,7 +399,7 @@ namespace PurrNet
             if (!factory.TryGetModule(sceneId, out var ntModule))
                 return;
 
-            if (!asServer && !isServer && IsController(localPlayerForced, _ownerAuth, false))
+            if (!asServer && !isServer && IsController(localPlayerForced, _authority.ownerAuth, false))
             {
                 RefreshCurrentState();
                 SendLatestStateToServer(currentState, _send.generation);
@@ -486,7 +445,7 @@ namespace PurrNet
             var targets = ListPool<PlayerID>.Instantiate();
             for (int i = 0; i < players.Count; i++)
             {
-                if (TryGetSendTarget(players[i], _ownerAuth, out var target))
+                if (TryGetSendTarget(players[i], _authority.ownerAuth, out var target))
                     targets.Add(target);
             }
 
@@ -568,7 +527,7 @@ namespace PurrNet
 
                 for (var i = 0; i < obCount; i++)
                 {
-                    if (TryGetSendTarget(observers[i], _ownerAuth, out var target))
+                    if (TryGetSendTarget(observers[i], _authority.ownerAuth, out var target))
                         SendLatestState(target, state, true, _send.generation);
                 }
             }
@@ -581,7 +540,7 @@ namespace PurrNet
         [ServerRpc]
         private void ForceSyncServer(NetworkTransformState state, byte gen, RPCInfo info = default)
         {
-            if (!_ownerAuth || !IsControlling(info.sender, false))
+            if (!_authority.ownerAuth || !IsControlling(info.sender, false))
                 return;
 
             if (!_receive.AdoptGeneration(gen))
@@ -618,7 +577,7 @@ namespace PurrNet
         [ServerRpc]
         private void SendLatestStateToServer(NetworkTransformState state, byte gen, RPCInfo info = default)
         {
-            if (!_ownerAuth || !IsControlling(info.sender, false))
+            if (!_authority.ownerAuth || !IsControlling(info.sender, false))
                 return;
 
             if (!_receive.AdoptGeneration(gen))
@@ -769,9 +728,9 @@ namespace PurrNet
 
         private void ReadRawPose(out Vector3 pos, out Quaternion rot, out Vector3 scale)
         {
-            if (_syncPosition == _syncRotation)
+            if (_channels.syncPosition == _channels.syncRotation)
             {
-                switch (_syncPosition)
+                switch (_channels.syncPosition)
                 {
                     case SyncMode.World:
                         _trs.GetPositionAndRotation(out pos, out rot);
@@ -788,14 +747,14 @@ namespace PurrNet
             }
             else
             {
-                pos = _syncPosition switch
+                pos = _channels.syncPosition switch
                 {
                     SyncMode.World => _trs.position,
                     SyncMode.Local => _trs.localPosition,
                     _ => Vector3.zero
                 };
 
-                rot = _syncRotation switch
+                rot = _channels.syncRotation switch
                 {
                     SyncMode.World => _trs.rotation,
                     SyncMode.Local => _trs.localRotation,
@@ -803,7 +762,7 @@ namespace PurrNet
                 };
             }
 
-            scale = _syncScale ? _trs.localScale : default;
+            scale = _channels.syncScale ? _trs.localScale : default;
         }
 
         private NetworkTransformData BuildTransformData(Vector3 pos, Quaternion rot, Vector3 scale)
@@ -828,10 +787,10 @@ namespace PurrNet
             if (_control.isLocal)
             {
                 _send.latest.data = GetCurrentTransformData();
-                _send.RefreshLatestFrame(_trs.parent, _syncParent);
+                _send.RefreshLatestFrame(_trs.parent, _channels.syncParent);
             }
 
-            if (_syncPosition == SyncMode.Local && positionTransform != null)
+            if (_channels.syncPosition == SyncMode.Local && positionTransform != null)
             {
                 bool wasAbsolute = _useAbsoluteFrame;
                 ResolvePositionTransform();
@@ -839,7 +798,7 @@ namespace PurrNet
                     ForceSync();
             }
 
-            if (!_syncParent)
+            if (!_channels.syncParent)
                 return;
 
             HandleParentChanged(_trs.parent);
@@ -1011,7 +970,7 @@ namespace PurrNet
             }
             else if (state.data.position.HasValue)
             {
-                bool isLocal = _syncPosition == SyncMode.Local && p;
+                bool isLocal = _channels.syncPosition == SyncMode.Local && p;
                 var renderedPos = isLocal ? p.InverseTransformPoint(position) : position;
                 var sp = state.data.position.Value;
                 posOffset = renderedPos - new Vector3(sp.x.value, sp.y.value, sp.z.value);
@@ -1024,7 +983,7 @@ namespace PurrNet
             if (NetworkTransformCorrection.IsTeleport(posOffset))
                 return;
 
-            var renderedRot = _syncRotation == SyncMode.Local && p
+            var renderedRot = _channels.syncRotation == SyncMode.Local && p
                 ? Quaternion.Inverse(p.rotation) * rotation
                 : rotation;
             var tr = state.data.rotation;
@@ -1050,7 +1009,7 @@ namespace PurrNet
             {
                 var quantized = state.data.position.Value;
                 var localPos = new Vector3(quantized.x.value, quantized.y.value, quantized.z.value);
-                bool isLocal = _syncPosition == SyncMode.Local && p;
+                bool isLocal = _channels.syncPosition == SyncMode.Local && p;
                 var world = isLocal ? p.TransformPoint(localPos) : localPos;
 
                 if (_playback.BlendFrameChange(state, ref world))
@@ -1144,7 +1103,7 @@ namespace PurrNet
             if (!_send.hasRawPose)
                 RefreshLatestData();
 
-            _send.RefreshLatestFrame(_trs.parent, _syncParent);
+            _send.RefreshLatestFrame(_trs.parent, _channels.syncParent);
 
             if (_send.canReuseCapture)
             {
@@ -1163,9 +1122,9 @@ namespace PurrNet
             _captureHistory.Release();
         }
 
-        private bool usesNetworkFrame => _syncPosition == SyncMode.Local ||
-                                         _syncRotation == SyncMode.Local ||
-                                         _syncScale;
+        private bool usesNetworkFrame => _channels.syncPosition == SyncMode.Local ||
+                                         _channels.syncRotation == SyncMode.Local ||
+                                         _channels.syncScale;
 
         private NetworkTransformState currentState => _send.current;
 
@@ -1174,7 +1133,7 @@ namespace PurrNet
             InvalidateLatest();
             _send.current.data = GetCurrentTransformData();
             _send.latest.data = _send.current.data;
-            _send.RefreshCurrentFrame(_trs.parent, _syncParent);
+            _send.RefreshCurrentFrame(_trs.parent, _channels.syncParent);
         }
 
         private void AdoptState(in NetworkTransformState state)
@@ -1537,7 +1496,7 @@ namespace PurrNet
             return true;
         }
 
-        internal bool HasRemoteController => _ownerAuth && _control.ownerConnected;
+        internal bool HasRemoteController => _authority.ownerAuth && _control.ownerConnected;
 
         protected override void OnOwnerDisconnected(PlayerID ownerId)
         {
@@ -1546,7 +1505,7 @@ namespace PurrNet
 
         public bool IsControlling(PlayerID player, bool asServer)
         {
-            if (!_ownerAuth || !_control.ownerConnected)
+            if (!_authority.ownerAuth || !_control.ownerConnected)
                 return asServer;
 
             if (player == owner)

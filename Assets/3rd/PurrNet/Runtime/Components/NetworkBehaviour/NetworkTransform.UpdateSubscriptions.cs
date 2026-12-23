@@ -30,7 +30,7 @@ namespace PurrNet
 
             public void Enable(NetworkTransform owner)
             {
-                RegisterFrame(owner._interpolationTiming);
+                RegisterFrame(owner._authority.interpolationTiming);
 #if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
                 if (owner._observerPose.hasBody)
                     _fixedHandle = UnityLatestUpdate.fixedUpdate.Add(_onLateFixed);
