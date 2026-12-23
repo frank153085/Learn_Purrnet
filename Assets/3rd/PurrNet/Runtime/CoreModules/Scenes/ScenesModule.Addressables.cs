@@ -75,7 +75,7 @@ namespace PurrNet.Modules
                 if (op.handle.Status == AsyncOperationStatus.Succeeded)
                 {
                     var scene = op.handle.Result.Scene;
-                    _sceneActionScenes.Add(op.idToAssign);
+                    _registry.MarkAction(op.idToAssign);
                     AddScene(scene, op.settings, op.idToAssign);
                     RegisterAddressableSceneHandle(op.idToAssign, op.guid, op.handle);
                     
@@ -96,9 +96,9 @@ namespace PurrNet.Modules
             // first-join batch and once when the player is re-added to the
             // public scene. Loading again would duplicate the addressable scene
             // and clash with the already assigned SceneID.
-            if (_scenes.ContainsKey(action.sceneID) || IsScenePending(action.sceneID))
+            if (_registry.Contains(action.sceneID) || IsScenePending(action.sceneID))
             {
-                _sceneActionScenes.Add(action.sceneID);
+                _registry.MarkAction(action.sceneID);
                 return;
             }
 
@@ -131,7 +131,7 @@ namespace PurrNet.Modules
                 settings = action.parameters,
                 ownsHandle = true
             });
-            _sceneActionScenes.Add(action.sceneID);
+            _registry.MarkAction(action.sceneID);
 
             RegisterAddressableCompletionCallback(handle);
 
@@ -146,7 +146,7 @@ namespace PurrNet.Modules
                     settings = action.parameters,
                     ownsHandle = false
                 });
-                clientModule._sceneActionScenes.Add(action.sceneID);
+                clientModule._registry.MarkAction(action.sceneID);
                 clientModule.RegisterAddressableCompletionCallback(handle);
             }
 
@@ -277,7 +277,7 @@ namespace PurrNet.Modules
                 return default;
             }
 
-            if (_scenes.TryGetValue(sceneId, out var state) && _networkManager.gameObject.scene == state.scene)
+            if (_registry.TryGetState(sceneId, out var state) && _networkManager.gameObject.scene == state.scene)
             {
                 PurrLogger.LogError("Can't unload the network manager scene");
                 return default;
@@ -305,12 +305,11 @@ namespace PurrNet.Modules
             if (string.IsNullOrEmpty(guid))
                 return false;
 
-            if (_scenes.TryGetValue(loadAction.sceneID, out var existing))
+            if (_registry.TryGetState(loadAction.sceneID, out var existing))
             {
                 if (IsLoadedAddressableScene(loadAction.sceneID, guid, existing))
                 {
-                    _scenes[loadAction.sceneID] = new SceneState(existing.scene, loadAction.parameters);
-                    _sceneActionScenes.Add(loadAction.sceneID);
+                    _registry.RefreshTransfer(existing.scene, loadAction.parameters, loadAction.sceneID);
                     RegisterAddressableSceneGuid(loadAction.sceneID, guid);
                     replayLoadEvents.Add(loadAction.sceneID);
                     return true;
@@ -326,7 +325,7 @@ namespace PurrNet.Modules
             for (var i = 0; i < ids.Count; i++)
             {
                 var oldId = ids[i];
-                if (!_scenes.TryGetValue(oldId, out var state))
+                if (!_registry.TryGetState(oldId, out var state))
                     continue;
 
                 if (!state.scene.IsValid() || !state.scene.isLoaded)
@@ -392,13 +391,13 @@ namespace PurrNet.Modules
 
         partial void RebuildAddressableHistoryFromLoadedScenes()
         {
-            for (var i = 0; i < _rawScenes.Count; i++)
+            for (var i = 0; i < _registry.Count; i++)
             {
-                var id = _rawScenes[i];
-                if (!_sceneActionScenes.Contains(id))
+                var id = _registry[i];
+                if (!_registry.HasAction(id))
                     continue;
 
-                if (!_scenes.TryGetValue(id, out var state))
+                if (!_registry.TryGetState(id, out var state))
                     continue;
 
                 if (!state.scene.IsValid() || !state.scene.isLoaded)
@@ -430,7 +429,7 @@ namespace PurrNet.Modules
             if (!hasHandle && !_addressableSceneIdToGuid.ContainsKey(sceneId))
                 return false;
 
-            var hasState = _scenes.TryGetValue(sceneId, out var state);
+            var hasState = _registry.TryGetState(sceneId, out var state);
 
             if (hasHandle && handle.IsValid())
                 unloadHandle = Addressables.UnloadSceneAsync(handle, options, !keepUnloadHandleAlive);
@@ -552,7 +551,7 @@ namespace PurrNet.Modules
                 sceneID = idToAssign,
                 parameters = settings
             });
-            _sceneActionScenes.Add(idToAssign);
+            _registry.MarkAction(idToAssign);
 
             var parameters = new LoadSceneParameters(settings.mode, settings.physicsMode);
             var handle = Addressables.LoadSceneAsync(sceneRef, parameters, true, 100);
@@ -579,7 +578,7 @@ namespace PurrNet.Modules
                     settings = settings,
                     ownsHandle = false
                 });
-                clientModule._sceneActionScenes.Add(idToAssign);
+                clientModule._registry.MarkAction(idToAssign);
                 clientModule.RegisterAddressableCompletionCallback(handle);
             }
 
@@ -630,7 +629,7 @@ namespace PurrNet.Modules
                 sceneID = idToAssign,
                 parameters = settings
             });
-            _sceneActionScenes.Add(idToAssign);
+            _registry.MarkAction(idToAssign);
 
             var parameters = new LoadSceneParameters(settings.mode, settings.physicsMode);
             var handle = Addressables.LoadSceneAsync(guid, parameters, true, 100);
@@ -657,7 +656,7 @@ namespace PurrNet.Modules
                     settings = settings,
                     ownsHandle = false
                 });
-                clientModule._sceneActionScenes.Add(idToAssign);
+                clientModule._registry.MarkAction(idToAssign);
                 clientModule.RegisterAddressableCompletionCallback(handle);
             }
 

@@ -71,9 +71,9 @@ namespace PurrNet.Modules
                     return true;
 
                 // A reconnect can repeat a first-batch load when joining a public scene.
-                if (_owner._scenes.ContainsKey(action.sceneID) || _owner.IsScenePending(action.sceneID))
+                if (_owner._registry.Contains(action.sceneID) || _owner.IsScenePending(action.sceneID))
                 {
-                    _owner._sceneActionScenes.Add(action.sceneID);
+                    _owner._registry.MarkAction(action.sceneID);
                     return true;
                 }
 
@@ -107,7 +107,7 @@ namespace PurrNet.Modules
                     idToAssign = action.sceneID,
                     operation = operation
                 });
-                _owner._sceneActionScenes.Add(action.sceneID);
+                _owner._registry.MarkAction(action.sceneID);
                 return true;
             }
 
@@ -127,7 +127,7 @@ namespace PurrNet.Modules
 
             private bool TryUnload(UnloadSceneAction action)
             {
-                if (_owner.GetCurrentLoadedScenes() == 1)
+                if (_owner._registry.CountLoaded() == 1)
                     return false;
 
                 var id = action.sceneID;
@@ -143,7 +143,7 @@ namespace PurrNet.Modules
                 if (_owner.TryUnloadAddressableScene(id, action.options))
                     return true;
 #endif
-                if (!_owner._scenes.TryGetValue(id, out var state))
+                if (!_owner._registry.TryGetState(id, out var state))
                 {
                     PurrLogger.LogError($"Couldn't find scene with index {id} to unload", filePath: SceneLogSource);
                     return false;
@@ -177,7 +177,7 @@ namespace PurrNet.Modules
                         continue;
 
                     // The matching load stays pending through all three load callbacks.
-                    _owner._sceneActionScenes.Add(load.idToAssign);
+                    _owner._registry.MarkAction(load.idToAssign);
                     _owner.AddScene(scene, load.settings, load.idToAssign);
                     _loads.RemoveAt(i);
                     return;
@@ -235,14 +235,14 @@ namespace PurrNet.Modules
                 {
                     case SceneActionType.Load:
                     case SceneActionType.LoadAddressable:
-                        if (!_scenes.ContainsKey(id) && server.TryGetSceneState(id, out var loaded))
+                        if (!_registry.Contains(id) && server.TryGetSceneState(id, out var loaded))
                         {
-                            _sceneActionScenes.Add(id);
+                            _registry.MarkAction(id);
                             AddScene(loaded.scene, loaded.settings, id);
                         }
                         break;
                     case SceneActionType.Unload:
-                        if (_scenes.ContainsKey(id) && server.TryGetSceneState(id, out var unloaded))
+                        if (_registry.Contains(id) && server.TryGetSceneState(id, out var unloaded))
                             RemoveScene(unloaded.scene);
                         break;
                 }

@@ -66,10 +66,7 @@ namespace PurrNet.Modules
         private readonly SceneOperations _operations;
         private readonly SceneCleanup _cleanup;
 
-        private readonly Dictionary<SceneID, SceneState> _scenes = new Dictionary<SceneID, SceneState>();
-        private readonly Dictionary<Scene, SceneID> _idToScene = new Dictionary<Scene, SceneID>(SceneEqualityComparer.instance);
-        private readonly List<SceneID> _rawScenes = new List<SceneID>();
-        private readonly HashSet<SceneID> _sceneActionScenes = new HashSet<SceneID>();
+        private SceneRegistry _registry = new(firstId: 1);
 
         /// <summary>
         /// First callback for when a scene is loaded
@@ -106,48 +103,27 @@ namespace PurrNet.Modules
         /// </summary>
         public event OnSceneVisibilityEvent onSceneVisibilityChanged;
 
-        private ushort _nextSceneID = 1;
         private ScenePlayersModule _scenePlayers;
 
-        public IReadOnlyList<SceneID> scenes => _rawScenes;
-        public IReadOnlyDictionary<SceneID, SceneState> sceneStates => _scenes;
+        public IReadOnlyList<SceneID> scenes => _registry.order;
+        public IReadOnlyDictionary<SceneID, SceneState> sceneStates => _registry.states;
 
         // Skips ids in use: a promoted host learned its ids from the old server, not from this counter.
         private SceneID GetNextID()
         {
             for (var tries = 0; tries <= ushort.MaxValue; tries++)
             {
-                var id = new SceneID(_nextSceneID++);
-                if (!IsSceneIdInUse(id))
-                    return id;
+                var id = _registry.NextCandidate();
+                if (_registry.Contains(id))
+                    continue;
+#if ADDRESSABLES_PURRNET_SUPPORT
+                if (IsScenePendingAddressable(id))
+                    continue;
+#endif
+                return id;
             }
 
             throw new System.InvalidOperationException("Every scene id is in use.");
-        }
-
-        private bool IsSceneIdInUse(SceneID id)
-        {
-            if (_scenes.ContainsKey(id))
-                return true;
-#if ADDRESSABLES_PURRNET_SUPPORT
-            for (var i = 0; i < _pendingAddressableOperations.Count; i++)
-            {
-                if (_pendingAddressableOperations[i].idToAssign == id)
-                    return true;
-            }
-#endif
-            return false;
-        }
-
-        // Continue after the highest id the old server gave out, so a scene a client may still be unloading is not reused.
-        private void ContinueSceneIdsAfterKnownScenes()
-        {
-            for (var i = 0; i < _rawScenes.Count; i++)
-            {
-                var next = _rawScenes[i].id + 1;
-                if (next > _nextSceneID && next <= ushort.MaxValue)
-                    _nextSceneID = (ushort)next;
-            }
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -174,35 +150,21 @@ namespace PurrNet.Modules
 
         public bool TryGetSceneState(SceneID sceneID, out SceneState state)
         {
-            return _scenes.TryGetValue(sceneID, out state);
+            return _registry.TryGetState(sceneID, out state);
         }
 
-        internal bool IsLoadedBySceneAction(SceneID sceneID) => _sceneActionScenes.Contains(sceneID);
+        internal bool IsLoadedBySceneAction(SceneID sceneID) => _registry.HasAction(sceneID);
 
         private void AddScene(Scene scene, PurrSceneSettings settings, SceneID id)
         {
-            if (_scenes.TryGetValue(id, out var state))
+            if (_registry.TryGetState(id, out var state))
             {
                 PurrLogger.LogError($"Scene with ID {id} already exists under {state.scene.name}");
                 return;
             }
 
-            _scenes.Add(id, new SceneState(scene, settings));
-            _idToScene.Add(scene, id);
-            _rawScenes.Add(id);
-
+            _registry.Add(scene, settings, id);
             PlayLoadEventsForScene(id);
-        }
-
-        private bool HasScene(Scene scene)
-        {
-            foreach (var state in _scenes.Values)
-            {
-                if (state.scene.handle == scene.handle)
-                    return true;
-            }
-
-            return false;
         }
 
         private void PlayLoadEventsForScene(SceneID id)
@@ -225,14 +187,11 @@ namespace PurrNet.Modules
                 return;
             }
 
-            if (!_scenes.TryGetValue(scene, out var state))
+            if (!_registry.SetVisibility(scene, isPublic))
             {
                 PurrLogger.LogError($"Scene with ID {scene} not found");
                 return;
             }
-
-            state.settings.isPublic = isPublic;
-            _scenes[scene] = state;
 
             onSceneVisibilityChanged?.Invoke(scene, isPublic, _asServer);
         }
@@ -244,13 +203,9 @@ namespace PurrNet.Modules
 
         private void RemoveScene(Scene scene, bool playUnloadEventsImmediately)
         {
-            if (!_idToScene.TryGetValue(scene, out var id))
+            if (!_registry.Remove(scene, out var id))
                 return;
 
-            _scenes.Remove(id);
-            _idToScene.Remove(scene);
-            _rawScenes.Remove(id);
-            _sceneActionScenes.Remove(id);
             _operations.CancelUnload(id);
 
             if (playUnloadEventsImmediately)
@@ -298,15 +253,15 @@ namespace PurrNet.Modules
 
         /// <summary>
         /// Forgets every tracked scene except DontDestroyOnLoad, as a LoadSceneMode.Single load unloads them.
-        /// The scenes are collected first because RemoveScene shrinks _rawScenes.
+        /// The scenes are collected first because RemoveScene changes the registration order.
         /// </summary>
         private void RemoveScenesReplacedBySingleLoad()
         {
-            using var toRemove = DisposableList<Scene>.Create(_rawScenes.Count);
+            using var toRemove = DisposableList<Scene>.Create(_registry.Count);
 
-            for (var i = 0; i < _rawScenes.Count; i++)
+            for (var i = 0; i < _registry.Count; i++)
             {
-                var scene = _scenes[_rawScenes[i]].scene;
+                var scene = _registry.GetSceneAt(i);
                 if (!IsDontDestroyOnLoadScene(scene))
                     toRemove.Add(scene);
             }
@@ -319,8 +274,7 @@ namespace PurrNet.Modules
         public void PromoteToServerModule()
         {
             _asServer = true;
-            RemoveUnloadedSceneStates();
-            ContinueSceneIdsAfterKnownScenes();
+            _registry.Promote(_operations);
             _rebuildHistoryOnNextPlayerJoin = true;
             _players.Unsubscribe<SceneActionsBatch>(OnSceneActionsBatch);
             _players.Unsubscribe<FirstSceneActionsBatch>(OnSceneActionsBatch);
@@ -331,44 +285,17 @@ namespace PurrNet.Modules
 
         private bool _rebuildHistoryOnNextPlayerJoin;
 
-        private void RemoveUnloadedSceneStates()
-        {
-            for (var i = _rawScenes.Count - 1; i >= 0; i--)
-            {
-                var id = _rawScenes[i];
-
-                if (!_scenes.TryGetValue(id, out var state))
-                {
-                    _rawScenes.RemoveAt(i);
-                    _sceneActionScenes.Remove(id);
-                    _operations.CancelUnload(id);
-                    continue;
-                }
-
-                if (state.scene.IsValid() && state.scene.isLoaded)
-                    continue;
-
-                _scenes.Remove(id);
-                _rawScenes.RemoveAt(i);
-                _sceneActionScenes.Remove(id);
-                _operations.CancelUnload(id);
-
-                if (_idToScene.TryGetValue(state.scene, out var mappedId) && mappedId == id)
-                    _idToScene.Remove(state.scene);
-            }
-        }
-
         private void RebuildHistoryFromLoadedBuildScenes()
         {
             _history.Clear();
 
-            for (var i = 0; i < _rawScenes.Count; i++)
+            for (var i = 0; i < _registry.Count; i++)
             {
-                var id = _rawScenes[i];
-                if (!_sceneActionScenes.Contains(id))
+                var id = _registry[i];
+                if (!_registry.HasAction(id))
                     continue;
 
-                if (!_scenes.TryGetValue(id, out var state))
+                if (!_registry.TryGetState(id, out var state))
                     continue;
 
                 if (!state.scene.IsValid() || !state.scene.isLoaded)
@@ -472,21 +399,19 @@ namespace PurrNet.Modules
                 var sceneId = pair.Key;
                 var state = pair.Value;
 
-                if (!serverModule._sceneActionScenes.Contains(sceneId))
+                if (!serverModule._registry.HasAction(sceneId))
                     continue;
 
                 if (!state.scene.IsValid() || !state.scene.isLoaded)
                     continue;
 
-                if (_scenes.ContainsKey(sceneId) || HasScene(state.scene))
+                if (_registry.Contains(sceneId) || _registry.HasStateFor(state.scene))
                     continue;
 
-                _sceneActionScenes.Add(sceneId);
+                _registry.MarkAction(sceneId);
                 AddScene(state.scene, state.settings, sceneId);
 
-                var nextSceneId = (int)sceneId.id + 1;
-                if (nextSceneId > _nextSceneID && nextSceneId <= ushort.MaxValue)
-                    _nextSceneID = (ushort)nextSceneId;
+                _registry.ContinueAfter(sceneId);
             }
         }
 
@@ -562,7 +487,7 @@ namespace PurrNet.Modules
             if (!isReconnect)
                 return false;
 
-            return _scenes.TryGetValue(target, out var state) && state.settings.isPublic;
+            return _registry.TryGetState(target, out var state) && state.settings.isPublic;
         }
 
         private void OnPlayerLeftScene(PlayerID player, SceneID scene, bool asServer)
@@ -570,7 +495,7 @@ namespace PurrNet.Modules
             if (!asServer)
                 return;
 
-            bool isSceneStillValid = _scenes.TryGetValue(scene, out var state) && state.scene.IsValid();
+            bool isSceneStillValid = _registry.TryGetState(scene, out var state) && state.scene.IsValid();
 
             if (!isSceneStillValid)
                 return;
@@ -625,25 +550,6 @@ namespace PurrNet.Modules
             return false;
         }
 
-        int GetCurrentLoadedScenes()
-        {
-            int count = 0;
-
-            for (int i = 0; i < _rawScenes.Count; i++)
-            {
-                if (_scenes.TryGetValue(_rawScenes[i], out var state))
-                {
-                    if (IsDontDestroyOnLoadScene(state.scene))
-                        continue;
-
-                    if (state.scene.isLoaded)
-                        count++;
-                }
-            }
-
-            return count;
-        }
-
         private void OnSceneActionsBatch(PlayerID player, FirstSceneActionsBatch data, bool asServer)
         {
             _operations.ReceiveFirstBatch(data.actions);
@@ -673,7 +579,7 @@ namespace PurrNet.Modules
                         var loadAction = action.loadSceneAction;
                         targetScenes.Add(loadAction.sceneID);
                         targetBuildScenes[loadAction.sceneID] = loadAction.scenePathHash;
-                        _sceneActionScenes.Add(loadAction.sceneID);
+                        _registry.MarkAction(loadAction.sceneID);
 
                         var buildIndex = BuildIndexFromScenePathHash(loadAction.scenePathHash);
                         if (buildIndex == -1)
@@ -694,7 +600,7 @@ namespace PurrNet.Modules
                     {
                         var loadAction = action.loadAddressableSceneAction;
                         targetScenes.Add(loadAction.sceneID);
-                        _sceneActionScenes.Add(loadAction.sceneID);
+                        _registry.MarkAction(loadAction.sceneID);
 #if ADDRESSABLES_PURRNET_SUPPORT
                         var guid = loadAction.guid.value;
                         targetAddressableScenes[loadAction.sceneID] = guid;
@@ -734,12 +640,11 @@ namespace PurrNet.Modules
             int buildIndex,
             ICollection<SceneID> replayLoadEvents)
         {
-            if (_scenes.TryGetValue(loadAction.sceneID, out var existing))
+            if (_registry.TryGetState(loadAction.sceneID, out var existing))
             {
                 if (existing.scene.IsValid() && existing.scene.isLoaded && existing.scene.buildIndex == buildIndex)
                 {
-                    _scenes[loadAction.sceneID] = new SceneState(existing.scene, loadAction.parameters);
-                    _sceneActionScenes.Add(loadAction.sceneID);
+                    _registry.RefreshTransfer(existing.scene, loadAction.parameters, loadAction.sceneID);
                     replayLoadEvents.Add(loadAction.sceneID);
                     return true;
                 }
@@ -758,12 +663,11 @@ namespace PurrNet.Modules
 
         private void BindLoadedTransferScene(Scene scene, PurrSceneSettings settings, SceneID id)
         {
-            if (_idToScene.TryGetValue(scene, out var oldId))
+            if (_registry.TryGetId(scene, out var oldId))
             {
                 if (oldId == id)
                 {
-                    _scenes[id] = new SceneState(scene, settings);
-                    _sceneActionScenes.Add(id);
+                    _registry.RefreshTransfer(scene, settings, id);
                     _operations.CancelUnload(id);
                     return;
                 }
@@ -771,15 +675,10 @@ namespace PurrNet.Modules
                 RemoveScene(scene, true);
             }
 
-            if (_scenes.TryGetValue(id, out var oldState))
+            if (_registry.TryGetState(id, out var oldState))
                 RemoveScene(oldState.scene, true);
 
-            _scenes[id] = new SceneState(scene, settings);
-            _idToScene[scene] = id;
-            _sceneActionScenes.Add(id);
-            if (!_rawScenes.Contains(id))
-                _rawScenes.Add(id);
-
+            _registry.BindTransfer(scene, settings, id);
             _operations.CancelUnload(id);
         }
 
@@ -789,13 +688,13 @@ namespace PurrNet.Modules
         {
             _operations.DiscardStaleLoads(targetBuildScenes);
 
-            for (var i = _rawScenes.Count - 1; i >= 0; i--)
+            for (var i = _registry.Count - 1; i >= 0; i--)
             {
-                var id = _rawScenes[i];
+                var id = _registry[i];
                 if (targetScenes.Contains(id))
                     continue;
 
-                if (!_scenes.TryGetValue(id, out var state))
+                if (!_registry.TryGetState(id, out var state))
                     continue;
 
                 if (ShouldKeepLocalSceneDuringTransfer(state.scene))
@@ -964,7 +863,7 @@ namespace PurrNet.Modules
             });
         }
 
-        public SceneID lastSceneId => new((ushort)(_nextSceneID - 1));
+        public SceneID lastSceneId => _registry.lastId;
 
         /// <summary>
         /// Loads a scene asynchronously by its build index - Must be in build settings
@@ -1006,7 +905,7 @@ namespace PurrNet.Modules
                 sceneID = idToAssign,
                 parameters = settings
             });
-            _sceneActionScenes.Add(idToAssign);
+            _registry.MarkAction(idToAssign);
 
             var op = SceneManager.LoadSceneAsync(sceneIndex, parameters);
             var operation = new PendingSceneOperation
@@ -1084,7 +983,7 @@ namespace PurrNet.Modules
                 return null;
             }
 
-            if (!_idToScene.TryGetValue(scene, out var sceneIndex))
+            if (!_registry.TryGetId(scene, out var sceneIndex))
             {
                 PurrLogger.LogError($"Scene {scene.name} not found in scenes list");
                 return null;
@@ -1115,7 +1014,7 @@ namespace PurrNet.Modules
                 return;
             }
 
-            if (!_scenes.TryGetValue(sceneId, out var state))
+            if (!_registry.TryGetState(sceneId, out var state))
             {
                 PurrLogger.LogError($"Scene with ID {sceneId} not found in scenes list");
                 return;
@@ -1206,7 +1105,7 @@ namespace PurrNet.Modules
         /// <returns>Whether it successfully retrieved a scene or not</returns>
         public bool TryGetSceneID(Scene scene, out SceneID sceneId)
         {
-            return _idToScene.TryGetValue(scene, out sceneId);
+            return _registry.TryGetId(scene, out sceneId);
         }
 
 
@@ -1216,41 +1115,14 @@ namespace PurrNet.Modules
         /// <param name="buildIndex">BuildIndex of Scene to try and get</param>
         /// <param name="sceneId">Networked SceneID of the scene</param>
         /// <returns>Whether it successfully retrieved a scene or not</returns>
-        public bool TryGetScene(int buildIndex, out SceneID sceneId)
-        {
-            for (int i = 0; i < _rawScenes.Count; i++)
-            {
-                if (_scenes.TryGetValue(_rawScenes[i], out var state))
-                {
-                    if (state.scene.buildIndex == buildIndex)
-                    {
-                        sceneId = _rawScenes[i];
-                        return true;
-                    }
-                }
-            }
-
-            sceneId = default;
-            return false;
-        }
+        public bool TryGetScene(int buildIndex, out SceneID sceneId) =>
+            _registry.TryGetByBuildIndex(buildIndex, out sceneId);
 
         /// <summary>
         /// Checks whether a scene is loaded on the network
         /// </summary>
         /// <param name="buildIndex">Build index of scene to check</param>
         /// <returns>Whether the scene is loaded on the network or not</returns>
-        public bool IsSceneLoaded(int buildIndex)
-        {
-            for (int i = 0; i < _rawScenes.Count; i++)
-            {
-                if (_scenes.TryGetValue(_rawScenes[i], out var state))
-                {
-                    if (state.scene.buildIndex == buildIndex)
-                        return true;
-                }
-            }
-
-            return false;
-        }
+        public bool IsSceneLoaded(int buildIndex) => _registry.TryGetByBuildIndex(buildIndex, out _);
     }
 }

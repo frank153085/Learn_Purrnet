@@ -162,17 +162,17 @@ namespace PurrNet.Modules
                     _stage = Stage.ResetOriginal;
                 else
                 {
-                    _owner._scenes.Clear();
+                    _owner._registry.ClearStatesOnDisconnect();
                     Finish();
                 }
             }
 
             private bool UnloadScenes(bool keepNetworkManager)
             {
-                if (_owner._scenes.Count > 0)
+                if (_owner._registry.states.Count > 0)
                 {
                     _pendingUnloads.Clear();
-                    foreach (var (id, state) in _owner._scenes)
+                    foreach (var (id, state) in _owner._registry)
                     {
                         var scene = state.scene;
                         if (keepNetworkManager && manager.gameObject.scene.handle == scene.handle)
@@ -187,7 +187,7 @@ namespace PurrNet.Modules
 #endif
                         _pendingUnloads.Add(SceneManager.UnloadSceneAsync(scene));
                     }
-                    _owner._scenes.Clear();
+                    _owner._registry.ClearStatesOnDisconnect();
                 }
 
                 for (int i = 0; i < _pendingUnloads.Count; i++)
