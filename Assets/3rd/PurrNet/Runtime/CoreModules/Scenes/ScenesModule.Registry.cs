@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using UnityEngine.SceneManagement;
 
 namespace PurrNet.Modules
@@ -42,8 +43,13 @@ namespace PurrNet.Modules
             }
 
             public bool Contains(SceneID id) => _states.ContainsKey(id);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool TryGetState(SceneID id, out SceneState state) => _states.TryGetValue(id, out state);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool TryGetId(Scene scene, out SceneID id) => _ids.TryGetValue(scene, out id);
+
             public Scene GetSceneAt(int index) => _states[_order[index]].scene;
             public void MarkAction(SceneID id) => _actions.Add(id);
             public bool HasAction(SceneID id) => _actions.Contains(id);
