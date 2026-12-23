@@ -31,7 +31,7 @@ namespace PurrNet
         [SerializeField] [Tooltip("Parameters names that should not be synced")]
         private List<string> _dontSyncParameters = new List<string>();
 
-        readonly HashSet<int> _dontSyncHashes = new HashSet<int>();
+        [NonSerialized] private ParameterState _parameters = ParameterState.Create();
 
         /// <summary>
         /// If true the owner has authority over this animator, if no owner is set it is controlled by the server
@@ -60,52 +60,12 @@ namespace PurrNet
         {
             _animator = animator;
             _avatarRoot = null;
-            _cachedParameters = null;
-            _cachedController = null;
-            _boolValues.Clear();
-            _floatValues.Clear();
-            _intValues.Clear();
-            _layerWeights.Clear();
-            _pendingTriggerActions.Clear();
-            _hasPendingAnimatorParameterState = false;
-            _dontSyncHashes.Clear();
-            for (var i = 0; i < _dontSyncParameters.Count; i++)
-                _dontSyncHashes.Add(Animator.StringToHash(_dontSyncParameters[i]));
-            if (_animator != null && _animator.isInitialized)
-            {
-                var animParams = _animator.parameters;
-                for (var i = 0; i < animParams.Length; i++)
-                {
-                    var parameter = animParams[i];
-                    if (_animator.IsParameterControlledByCurve(parameter.nameHash))
-                        _dontSyncHashes.Add(parameter.nameHash);
-                }
-            }
-
-            UpdateParamerCache();
+            _parameters.Rebind(animator, _dontSyncParameters);
         }
 
         public List<string> dontSyncParameters => _dontSyncParameters;
 
-        private void Awake()
-        {
-            for (var i = 0; i < _dontSyncParameters.Count; i++)
-            {
-                var param = _dontSyncParameters[i];
-                _dontSyncHashes.Add(Animator.StringToHash(param));
-            }
-
-            if (_animator != null)
-            {
-                var animParams = _animator.parameters;
-                for (var i = 0; i < animParams.Length; i++)
-                {
-                    var parameter = animParams[i];
-                    if (_animator.IsParameterControlledByCurve(parameter.nameHash))
-                        _dontSyncHashes.Add(parameter.nameHash);
-                }
-            }
-        }
+        private void Awake() => _parameters.AddExclusions(_animator, _dontSyncParameters, false);
 
         private void Reset()
         {
@@ -570,10 +530,7 @@ namespace PurrNet
 
         public string GetLayerName(int layerIndex) => _animator.GetLayerName(layerIndex);
 
-        public float GetLayerWeight(int layerIndex) =>
-            !canApplyAnimatorParameters && _layerWeights.TryGetValue(layerIndex, out var weight)
-                ? weight
-                : _animator.GetLayerWeight(layerIndex);
+        public float GetLayerWeight(int layerIndex) => _parameters.GetLayerWeight(_animator, layerIndex);
 
         public Transform GetBoneTransform(HumanBodyBones humanBoneId) => _animator.GetBoneTransform(humanBoneId);
 
@@ -590,19 +547,13 @@ namespace PurrNet
 
         public float GetFloat(string propName) => GetFloat(Animator.StringToHash(propName));
 
-        public float GetFloat(int nameHash) =>
-            !canApplyAnimatorParameters && _floatValues.TryGetValue(nameHash, out var value)
-                ? value
-                : _animator.GetFloat(nameHash);
+        public float GetFloat(int nameHash) => _parameters.GetFloat(_animator, nameHash);
 
         public void SetBool(string propName, bool value) => SetBool(Animator.StringToHash(propName), value);
 
         public bool GetBool(string propName) => GetBool(Animator.StringToHash(propName));
 
-        public bool GetBool(int nameHash) =>
-            !canApplyAnimatorParameters && _boolValues.TryGetValue(nameHash, out var value)
-                ? value
-                : _animator.GetBool(nameHash);
+        public bool GetBool(int nameHash) => _parameters.GetBool(_animator, nameHash);
 
         [Obsolete("Use SetInteger instead")]
         public void SetInt(int nameHash, int value) => SetInteger(nameHash, value);
@@ -611,88 +562,61 @@ namespace PurrNet
 
         public int GetInteger(string propName) => GetInteger(Animator.StringToHash(propName));
 
-        public int GetInteger(int nameHash) =>
-            !canApplyAnimatorParameters && _intValues.TryGetValue(nameHash, out var value)
-                ? value
-                : _animator.GetInteger(nameHash);
+        public int GetInteger(int nameHash) => _parameters.GetInteger(_animator, nameHash);
 
         public void ResetTrigger(int nameHash)
         {
-            if (_dontSyncHashes.Contains(nameHash))
+            if (_parameters.IsExcluded(nameHash))
             {
-                if (canApplyAnimatorParameters)
+                if (CanApplyParameters(_animator))
                     _animator.ResetTrigger(nameHash);
                 else
-                    QueuePendingTrigger(new NetAnimatorRPC(new ResetTrigger { nameHash = nameHash }));
+                    _parameters.QueuePendingTrigger(new NetAnimatorRPC(new ResetTrigger { nameHash = nameHash }));
                 return;
             }
 
             if (!IsController(_ownerAuth))
                 return;
 
-            var resetTrigger = new ResetTrigger
-                { nameHash = nameHash, paramIndexPlusOne = GetParamIndexPlusOne(nameHash) };
-            if (canApplyAnimatorParameters)
-                resetTrigger.Apply(_animator);
-            else
-                QueuePendingTrigger(new NetAnimatorRPC(resetTrigger));
-
+            var resetTrigger = _parameters.ResetTrigger(_animator, nameHash);
             IfSameReplace(new NetAnimatorRPC(resetTrigger),
                 (a, b) => a._resetTrigger.nameHash == b._resetTrigger.nameHash);
         }
 
         public void SetTrigger(int nameHash)
         {
-            if (_dontSyncHashes.Contains(nameHash))
+            if (_parameters.IsExcluded(nameHash))
             {
-                if (canApplyAnimatorParameters)
+                if (CanApplyParameters(_animator))
                     _animator.SetTrigger(nameHash);
                 else
-                    QueuePendingTrigger(new NetAnimatorRPC(new SetTrigger { nameHash = nameHash }));
+                    _parameters.QueuePendingTrigger(new NetAnimatorRPC(new SetTrigger { nameHash = nameHash }));
                 return;
             }
 
             if (!IsController(_ownerAuth))
                 return;
 
-            var trigger = new SetTrigger
-                { nameHash = nameHash, paramIndexPlusOne = GetParamIndexPlusOne(nameHash) };
-            if (canApplyAnimatorParameters)
-                trigger.Apply(_animator);
-            else
-                QueuePendingTrigger(new NetAnimatorRPC(trigger));
-
+            var trigger = _parameters.SetTrigger(_animator, nameHash);
             IfSameReplace(new NetAnimatorRPC(trigger),
                 (a, b) => a._trigger.nameHash == b._trigger.nameHash);
         }
 
         public void SetFloat(int nameHash, float value)
         {
-            if (_dontSyncHashes.Contains(nameHash))
+            if (_parameters.IsExcluded(nameHash))
             {
-                if (canApplyAnimatorParameters)
-                {
+                if (CanApplyParameters(_animator))
                     _animator.SetFloat(nameHash, value);
-                }
                 else
-                {
-                    _floatValues[nameHash] = value;
-                    _hasPendingAnimatorParameterState = true;
-                }
+                    _parameters.Defer(nameHash, value);
                 return;
             }
 
             if (!IsController(_ownerAuth))
                 return;
 
-            var setFloat = new SetFloat
-                { nameHash = nameHash, value = value, paramIndexPlusOne = GetParamIndexPlusOne(nameHash) };
-            if (canApplyAnimatorParameters)
-                setFloat.Apply(_animator);
-            else
-                _hasPendingAnimatorParameterState = true;
-            _floatValues[nameHash] = value;
-
+            var setFloat = _parameters.SetFloat(_animator, nameHash, value);
             IfSameReplace(new NetAnimatorRPC(setFloat),
                 (a, b) => a._float.nameHash == b._float.nameHash);
         }
@@ -705,101 +629,57 @@ namespace PurrNet
         /// </remarks>
         public void SetFloat(int nameHash, float value, float dampTime, float deltaTime)
         {
-            if (_dontSyncHashes.Contains(nameHash))
+            if (_parameters.IsExcluded(nameHash))
             {
-                if (canApplyAnimatorParameters)
-                {
+                if (CanApplyParameters(_animator))
                     _animator.SetFloat(nameHash, value, dampTime, deltaTime);
-                }
                 else
-                {
-                    _floatValues[nameHash] = value;
-                    _hasPendingAnimatorParameterState = true;
-                }
+                    _parameters.Defer(nameHash, value);
                 return;
             }
 
             if (!IsController(_ownerAuth))
                 return;
 
-            float damped;
-            if (canApplyAnimatorParameters)
-            {
-                _animator.SetFloat(nameHash, value, dampTime, deltaTime);
-                damped = _animator.GetFloat(nameHash);
-            }
-            else
-            {
-                damped = value;
-                _hasPendingAnimatorParameterState = true;
-            }
-
-            var setFloat = new SetFloat
-                { nameHash = nameHash, value = damped, paramIndexPlusOne = GetParamIndexPlusOne(nameHash) };
-            _floatValues[nameHash] = damped;
-
+            var setFloat = _parameters.SetFloat(_animator, nameHash, value, dampTime, deltaTime);
             IfSameReplace(new NetAnimatorRPC(setFloat),
                 (a, b) => a._float.nameHash == b._float.nameHash);
         }
 
         public void SetBool(int nameHash, bool value)
         {
-            if (_dontSyncHashes.Contains(nameHash))
+            if (_parameters.IsExcluded(nameHash))
             {
-                if (canApplyAnimatorParameters)
-                {
+                if (CanApplyParameters(_animator))
                     _animator.SetBool(nameHash, value);
-                }
                 else
-                {
-                    _boolValues[nameHash] = value;
-                    _hasPendingAnimatorParameterState = true;
-                }
+                    _parameters.Defer(nameHash, value);
                 return;
             }
 
             if (!IsController(_ownerAuth))
                 return;
 
-            var setBool = new SetBool
-                { nameHash = nameHash, value = value, paramIndexPlusOne = GetParamIndexPlusOne(nameHash) };
-            if (canApplyAnimatorParameters)
-                setBool.Apply(_animator);
-            else
-                _hasPendingAnimatorParameterState = true;
-            _boolValues[nameHash] = value;
-
+            var setBool = _parameters.SetBool(_animator, nameHash, value);
             IfSameReplace(new NetAnimatorRPC(setBool),
                 (a, b) => a._bool.nameHash == b._bool.nameHash);
         }
 
         public void SetInteger(int nameHash, int value)
         {
-            if (_dontSyncHashes.Contains(nameHash))
+            if (_parameters.IsExcluded(nameHash))
             {
-                if (canApplyAnimatorParameters)
-                {
+                if (CanApplyParameters(_animator))
                     _animator.SetInteger(nameHash, value);
-                }
                 else
-                {
-                    _intValues[nameHash] = value;
-                    _hasPendingAnimatorParameterState = true;
-                }
+                    _parameters.Defer(nameHash, value);
                 return;
             }
 
             if (!IsController(_ownerAuth))
                 return;
 
-            var setInteger = new SetInteger
-                { nameHash = nameHash, value = value, paramIndexPlusOne = GetParamIndexPlusOne(nameHash) };
-            if (canApplyAnimatorParameters)
-                setInteger.Apply(_animator);
-            else
-                _hasPendingAnimatorParameterState = true;
-            _intValues[nameHash] = value;
-
+            var setInteger = _parameters.SetInteger(_animator, nameHash, value);
             IfSameReplace(new NetAnimatorRPC(setInteger),
                 (a, b) => a._integer.nameHash == b._integer.nameHash);
         }
@@ -1079,13 +959,7 @@ namespace PurrNet
             if (!IsController(_ownerAuth))
                 return;
 
-            var setLayerWeight = new SetLayerWeight { layerIndex = layerIndex, weight = weight };
-            if (canApplyAnimatorParameters)
-                setLayerWeight.Apply(_animator);
-            else
-                _hasPendingAnimatorParameterState = true;
-            CacheLayerWeight(layerIndex, weight);
-
+            var setLayerWeight = _parameters.SetLayerWeight(_animator, layerIndex, weight);
             IfSameReplace(new NetAnimatorRPC(setLayerWeight),
                 (a, b) => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value);
         }

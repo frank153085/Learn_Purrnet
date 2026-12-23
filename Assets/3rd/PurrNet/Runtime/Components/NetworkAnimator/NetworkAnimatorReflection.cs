@@ -6,51 +6,9 @@ namespace PurrNet
 {
     public sealed partial class NetworkAnimator
     {
-        readonly Dictionary<int, int> _intValues = new Dictionary<int, int>();
-        readonly Dictionary<int, float> _floatValues = new Dictionary<int, float>();
-        readonly Dictionary<int, bool> _boolValues = new Dictionary<int, bool>();
-
-        // keyed by layer index; layer 0 is never tracked since Unity pins its weight to 1
-        readonly Dictionary<int, float> _layerWeights = new Dictionary<int, float>();
-
         private bool _wasController;
-        private bool _hasPendingAnimatorParameterState;
 
-        // triggers can't be represented in the value caches above, so buffer the
-        // actions themselves until the animator can apply them
-        readonly List<NetAnimatorRPC> _pendingTriggerActions = new List<NetAnimatorRPC>();
-
-        [System.NonSerialized] private AnimatorControllerParameter[] _cachedParameters;
-        private RuntimeAnimatorController _cachedController;
-        private readonly Dictionary<int, int> _paramIndexByHash = new Dictionary<int, int>();
-
-        private bool canApplyAnimatorParameters => _animator && _animator.isActiveAndEnabled;
-
-        private AnimatorControllerParameter[] GetCachedParameters()
-        {
-            var controller = _animator.runtimeAnimatorController;
-            if (_cachedParameters == null || _cachedController != controller ||
-                _cachedParameters.Length != _animator.parameterCount)
-            {
-                _cachedController = controller;
-                _cachedParameters = _animator.parameters;
-
-                _paramIndexByHash.Clear();
-                for (var i = 0; i < _cachedParameters.Length; i++)
-                    _paramIndexByHash[_cachedParameters[i].nameHash] = i;
-            }
-
-            return _cachedParameters;
-        }
-
-        private int GetParamIndexPlusOne(int nameHash)
-        {
-            if (!_animator || !_animator.runtimeAnimatorController)
-                return 0;
-
-            GetCachedParameters();
-            return _paramIndexByHash.TryGetValue(nameHash, out var index) ? index + 1 : 0;
-        }
+        private static bool CanApplyParameters(Animator animator) => animator && animator.isActiveAndEnabled;
 
         protected override void OnSpawned()
         {
@@ -75,241 +33,453 @@ namespace PurrNet
             {
                 _wasController = isControlling;
                 if (_autoSyncParameters)
-                    UpdateParamerCache();
+                    _parameters.Capture(_animator);
             }
         }
 
-        private void UpdateParamerCache()
+        [DontPack]
+        private struct ParameterState
         {
-            if (!canApplyAnimatorParameters || !_animator.runtimeAnimatorController)
-                return;
+            private AnimatorParameterLayout _layout;
+            private HashSet<int> _dontSyncHashes;
+            private Dictionary<int, int> _intValues;
+            private Dictionary<int, float> _floatValues;
+            private Dictionary<int, bool> _boolValues;
+            private Dictionary<int, float> _layerWeights;
+            private List<NetAnimatorRPC> _pendingTriggerActions;
+            private bool _hasPending;
 
-            var animParams = GetCachedParameters();
-
-            for (var i = 0; i < animParams.Length; i++)
+            public static ParameterState Create() => new()
             {
-                var param = animParams[i];
+                _layout = AnimatorParameterLayout.Create(),
+                _dontSyncHashes = new(),
+                _intValues = new(),
+                _floatValues = new(),
+                _boolValues = new(),
+                _layerWeights = new(),
+                _pendingTriggerActions = new()
+            };
 
-                if (_dontSyncHashes.Contains(param.nameHash))
-                    continue;
+            // Switching animator instances resets values and triggers. Changing only
+            // the controller invalidates the layout lazily and keeps pending state.
+            public void Rebind(Animator animator, List<string> excluded)
+            {
+                _layout.Invalidate();
+                _boolValues.Clear();
+                _floatValues.Clear();
+                _intValues.Clear();
+                _layerWeights.Clear();
+                _pendingTriggerActions.Clear();
+                _hasPending = false;
+                _dontSyncHashes.Clear();
+                AddExclusions(animator, excluded, true);
+                Capture(animator);
+            }
 
-                switch (param.type)
+            public void AddExclusions(Animator animator, List<string> excluded, bool requireInitialized)
+            {
+                for (var i = 0; i < excluded.Count; i++)
+                    _dontSyncHashes.Add(Animator.StringToHash(excluded[i]));
+
+                if (!animator || (requireInitialized && !animator.isInitialized))
+                    return;
+
+                var animParams = animator.parameters;
+                for (var i = 0; i < animParams.Length; i++)
                 {
-                    case AnimatorControllerParameterType.Bool:
-                        _boolValues[param.nameHash] = _animator.GetBool(param.nameHash);
-                        break;
-                    case AnimatorControllerParameterType.Float:
-                        _floatValues[param.nameHash] = _animator.GetFloat(param.nameHash);
-                        break;
-                    case AnimatorControllerParameterType.Int:
-                        _intValues[param.nameHash] = _animator.GetInteger(param.nameHash);
-                        break;
+                    int hash = animParams[i].nameHash;
+                    if (animator.IsParameterControlledByCurve(hash))
+                        _dontSyncHashes.Add(hash);
                 }
             }
 
-            var layerCount = _animator.layerCount;
-            for (var i = 1; i < layerCount; i++)
-                _layerWeights[i] = _animator.GetLayerWeight(i);
-        }
+            public bool IsExcluded(int hash) => _dontSyncHashes.Contains(hash);
 
-        private void CheckForParameterChanges()
-        {
-            if (!canApplyAnimatorParameters || !_animator.runtimeAnimatorController)
-                return;
+            public float GetLayerWeight(Animator animator, int layerIndex) =>
+                !CanApplyParameters(animator) && _layerWeights.TryGetValue(layerIndex, out var weight)
+                    ? weight
+                    : animator.GetLayerWeight(layerIndex);
 
-            var animParams = GetCachedParameters();
+            public float GetFloat(Animator animator, int nameHash) =>
+                !CanApplyParameters(animator) && _floatValues.TryGetValue(nameHash, out var value)
+                    ? value
+                    : animator.GetFloat(nameHash);
 
-            for (var i = 0; i < animParams.Length; i++)
+            public bool GetBool(Animator animator, int nameHash) =>
+                !CanApplyParameters(animator) && _boolValues.TryGetValue(nameHash, out var value)
+                    ? value
+                    : animator.GetBool(nameHash);
+
+            public int GetInteger(Animator animator, int nameHash) =>
+                !CanApplyParameters(animator) && _intValues.TryGetValue(nameHash, out var value)
+                    ? value
+                    : animator.GetInteger(nameHash);
+
+            public void Defer(int nameHash, float value)
             {
-                var param = animParams[i];
+                _floatValues[nameHash] = value;
+                _hasPending = true;
+            }
 
-                if (_dontSyncHashes.Contains(param.nameHash))
-                    continue;
+            public void Defer(int nameHash, int value)
+            {
+                _intValues[nameHash] = value;
+                _hasPending = true;
+            }
 
-                switch (param.type)
+            public void Defer(int nameHash, bool value)
+            {
+                _boolValues[nameHash] = value;
+                _hasPending = true;
+            }
+
+            public NetAnimatorActionBatch Reconcile(Animator animator, bool isIk) =>
+                NetAnimatorActionBatch.CreateReconcile(_dontSyncHashes, animator, isIk,
+                    _boolValues, _floatValues, _intValues, _layout.GetParameters(animator));
+
+            public NetAnimatorActionBatch ReconcileTime(Animator animator) =>
+                NetAnimatorActionBatch.CreateTimeReconcile(_dontSyncHashes, animator,
+                    _boolValues, _floatValues, _intValues, _layout.GetParameters(animator));
+
+            public ResetTrigger ResetTrigger(Animator animator, int nameHash)
+            {
+                var resetTrigger = new ResetTrigger
+                    { nameHash = nameHash, paramIndexPlusOne = _layout.IndexPlusOne(animator, nameHash) };
+                if (CanApplyParameters(animator))
+                    resetTrigger.Apply(animator);
+                else
+                    QueuePendingTrigger(new NetAnimatorRPC(resetTrigger));
+                return resetTrigger;
+            }
+
+            public SetTrigger SetTrigger(Animator animator, int nameHash)
+            {
+                var trigger = new SetTrigger
+                    { nameHash = nameHash, paramIndexPlusOne = _layout.IndexPlusOne(animator, nameHash) };
+                if (CanApplyParameters(animator))
+                    trigger.Apply(animator);
+                else
+                    QueuePendingTrigger(new NetAnimatorRPC(trigger));
+                return trigger;
+            }
+
+            public SetFloat SetFloat(Animator animator, int nameHash, float value)
+            {
+                var setFloat = new SetFloat
+                    { nameHash = nameHash, value = value, paramIndexPlusOne = _layout.IndexPlusOne(animator, nameHash) };
+                if (CanApplyParameters(animator))
+                    setFloat.Apply(animator);
+                else
+                    _hasPending = true;
+                _floatValues[nameHash] = value;
+                return setFloat;
+            }
+
+            public SetFloat SetFloat(Animator animator, int nameHash, float value, float dampTime, float deltaTime)
+            {
+                float damped;
+                if (CanApplyParameters(animator))
                 {
-                    case AnimatorControllerParameterType.Bool:
+                    animator.SetFloat(nameHash, value, dampTime, deltaTime);
+                    damped = animator.GetFloat(nameHash);
+                }
+                else
+                {
+                    damped = value;
+                    _hasPending = true;
+                }
+
+                var setFloat = new SetFloat
+                    { nameHash = nameHash, value = damped, paramIndexPlusOne = _layout.IndexPlusOne(animator, nameHash) };
+                _floatValues[nameHash] = damped;
+                return setFloat;
+            }
+
+            public SetBool SetBool(Animator animator, int nameHash, bool value)
+            {
+                var setBool = new SetBool
+                    { nameHash = nameHash, value = value, paramIndexPlusOne = _layout.IndexPlusOne(animator, nameHash) };
+                if (CanApplyParameters(animator))
+                    setBool.Apply(animator);
+                else
+                    _hasPending = true;
+                _boolValues[nameHash] = value;
+                return setBool;
+            }
+
+            public SetInteger SetInteger(Animator animator, int nameHash, int value)
+            {
+                var setInteger = new SetInteger
+                    { nameHash = nameHash, value = value, paramIndexPlusOne = _layout.IndexPlusOne(animator, nameHash) };
+                if (CanApplyParameters(animator))
+                    setInteger.Apply(animator);
+                else
+                    _hasPending = true;
+                _intValues[nameHash] = value;
+                return setInteger;
+            }
+
+            public SetLayerWeight SetLayerWeight(Animator animator, int layerIndex, float weight)
+            {
+                var setLayerWeight = new SetLayerWeight { layerIndex = layerIndex, weight = weight };
+                if (CanApplyParameters(animator))
+                    setLayerWeight.Apply(animator);
+                else
+                    _hasPending = true;
+                CacheLayerWeight(layerIndex, weight);
+                return setLayerWeight;
+            }
+
+            public void Capture(Animator animator)
+            {
+                if (!CanApplyParameters(animator) || !animator.runtimeAnimatorController)
+                    return;
+
+                var animParams = _layout.GetParameters(animator);
+
+                for (var i = 0; i < animParams.Length; i++)
+                {
+                    var param = animParams[i];
+
+                    if (_dontSyncHashes.Contains(param.nameHash))
+                        continue;
+
+                    switch (param.type)
                     {
-                        var current = _animator.GetBool(param.nameHash);
-
-                        if (_boolValues.TryGetValue(param.nameHash, out var v) && v == current)
-                            continue;
-
-                        var setBool = new SetBool
-                        {
-                            value = current,
-                            nameHash = param.nameHash,
-                            paramIndexPlusOne = i + 1
-                        };
-
-                        _boolValues[param.nameHash] = setBool.value;
-
-                        IfSameReplace(new NetAnimatorRPC(setBool),
-                            (a, b) => a._bool.nameHash == b._bool.nameHash);
-                        break;
+                        case AnimatorControllerParameterType.Bool:
+                            _boolValues[param.nameHash] = animator.GetBool(param.nameHash);
+                            break;
+                        case AnimatorControllerParameterType.Float:
+                            _floatValues[param.nameHash] = animator.GetFloat(param.nameHash);
+                            break;
+                        case AnimatorControllerParameterType.Int:
+                            _intValues[param.nameHash] = animator.GetInteger(param.nameHash);
+                            break;
                     }
-                    case AnimatorControllerParameterType.Float:
+                }
+
+                var layerCount = animator.layerCount;
+                for (var i = 1; i < layerCount; i++)
+                    _layerWeights[i] = animator.GetLayerWeight(i);
+            }
+
+            public void CheckForChanges(NetworkAnimator owner)
+            {
+                var animator = owner._animator;
+                if (!CanApplyParameters(animator) || !animator.runtimeAnimatorController)
+                    return;
+
+                var animParams = _layout.GetParameters(animator);
+
+                for (var i = 0; i < animParams.Length; i++)
+                {
+                    var param = animParams[i];
+
+                    if (_dontSyncHashes.Contains(param.nameHash))
+                        continue;
+
+                    switch (param.type)
                     {
-                        var current = _animator.GetFloat(param.nameHash);
-
-                        if (_floatValues.TryGetValue(param.nameHash, out var v) &&
-                            Mathf.Approximately(v, current))
-                            continue;
-
-                        var setFloat = new SetFloat
+                        case AnimatorControllerParameterType.Bool:
                         {
-                            value = current,
-                            nameHash = param.nameHash,
-                            paramIndexPlusOne = i + 1
-                        };
+                            var current = animator.GetBool(param.nameHash);
 
-                        _floatValues[param.nameHash] = setFloat.value;
+                            if (_boolValues.TryGetValue(param.nameHash, out var v) && v == current)
+                                continue;
 
-                        IfSameReplace(new NetAnimatorRPC(setFloat),
-                            (a, b) => a._float.nameHash == b._float.nameHash);
-                        break;
-                    }
-                    case AnimatorControllerParameterType.Int:
-                    {
-                        var current = _animator.GetInteger(param.nameHash);
+                            var setBool = new SetBool
+                            {
+                                value = current,
+                                nameHash = param.nameHash,
+                                paramIndexPlusOne = i + 1
+                            };
 
-                        if (_intValues.TryGetValue(param.nameHash, out var v) && v == current)
-                            continue;
+                            _boolValues[param.nameHash] = setBool.value;
 
-                        var setInteger = new SetInteger
+                            owner.IfSameReplace(new NetAnimatorRPC(setBool),
+                                (a, b) => a._bool.nameHash == b._bool.nameHash);
+                            break;
+                        }
+                        case AnimatorControllerParameterType.Float:
                         {
-                            value = current,
-                            nameHash = param.nameHash,
-                            paramIndexPlusOne = i + 1
-                        };
+                            var current = animator.GetFloat(param.nameHash);
 
-                        _intValues[param.nameHash] = setInteger.value;
+                            if (_floatValues.TryGetValue(param.nameHash, out var v) &&
+                                Mathf.Approximately(v, current))
+                                continue;
 
-                        IfSameReplace(new NetAnimatorRPC(setInteger),
-                            (a, b) => a._integer.nameHash == b._integer.nameHash);
-                        break;
+                            var setFloat = new SetFloat
+                            {
+                                value = current,
+                                nameHash = param.nameHash,
+                                paramIndexPlusOne = i + 1
+                            };
+
+                            _floatValues[param.nameHash] = setFloat.value;
+
+                            owner.IfSameReplace(new NetAnimatorRPC(setFloat),
+                                (a, b) => a._float.nameHash == b._float.nameHash);
+                            break;
+                        }
+                        case AnimatorControllerParameterType.Int:
+                        {
+                            var current = animator.GetInteger(param.nameHash);
+
+                            if (_intValues.TryGetValue(param.nameHash, out var v) && v == current)
+                                continue;
+
+                            var setInteger = new SetInteger
+                            {
+                                value = current,
+                                nameHash = param.nameHash,
+                                paramIndexPlusOne = i + 1
+                            };
+
+                            _intValues[param.nameHash] = setInteger.value;
+
+                            owner.IfSameReplace(new NetAnimatorRPC(setInteger),
+                                (a, b) => a._integer.nameHash == b._integer.nameHash);
+                            break;
+                        }
                     }
+                }
+
+                CheckForLayerWeightChanges(owner, animator);
+            }
+
+            private void CheckForLayerWeightChanges(NetworkAnimator owner, Animator animator)
+            {
+                var layerCount = animator.layerCount;
+
+                for (var i = 1; i < layerCount; i++)
+                {
+                    var current = animator.GetLayerWeight(i);
+
+                    if (_layerWeights.TryGetValue(i, out var v) && Mathf.Approximately(v, current))
+                        continue;
+
+                    _layerWeights[i] = current;
+
+                    owner.IfSameReplace(new NetAnimatorRPC(new SetLayerWeight { layerIndex = i, weight = current }),
+                        (a, b) => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value);
                 }
             }
 
-            CheckForLayerWeightChanges();
-        }
-
-        private void CheckForLayerWeightChanges()
-        {
-            var layerCount = _animator.layerCount;
-
-            for (var i = 1; i < layerCount; i++)
+            private void CacheLayerWeight(int layerIndex, float weight)
             {
-                var current = _animator.GetLayerWeight(i);
-
-                if (_layerWeights.TryGetValue(i, out var v) && Mathf.Approximately(v, current))
-                    continue;
-
-                _layerWeights[i] = current;
-
-                IfSameReplace(new NetAnimatorRPC(new SetLayerWeight { layerIndex = i, weight = current }),
-                    (a, b) => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value);
+                // Unity pins the base layer weight to one.
+                if (layerIndex > 0)
+                    _layerWeights[layerIndex] = weight;
             }
-        }
 
-        private void CacheLayerWeight(int layerIndex, float weight)
-        {
-            if (layerIndex > 0)
-                _layerWeights[layerIndex] = weight;
-        }
-
-        private bool CacheActionState(NetAnimatorRPC action)
-        {
-            switch (action.type)
+            public bool PrepareIncoming(Animator animator, ref NetAnimatorRPC action)
             {
-                case NetAnimatorAction.SetBool:
-                    _boolValues[action._bool.nameHash] = action._bool.value;
-                    return true;
-                case NetAnimatorAction.SetFloat:
-                    _floatValues[action._float.nameHash] = action._float.value;
-                    return true;
-                case NetAnimatorAction.SetInteger:
-                    _intValues[action._integer.nameHash] = action._integer.value;
-                    return true;
-                case NetAnimatorAction.SetLayerWeight:
-                    CacheLayerWeight(action._setLayerWeight.layerIndex, action._setLayerWeight.weight);
-                    return true;
-                default:
+                if (!_layout.Resolve(animator, ref action))
                     return false;
-            }
-        }
 
-        private static bool IsCachedStateAction(NetAnimatorAction action)
-        {
-            return action is NetAnimatorAction.SetBool or NetAnimatorAction.SetFloat or
-                NetAnimatorAction.SetInteger or NetAnimatorAction.SetTrigger or
-                NetAnimatorAction.ResetTrigger or NetAnimatorAction.SetLayerWeight;
-        }
+                bool hasCachedValue = CacheActionState(action);
+                if (CanApplyParameters(animator) || !IsCachedStateAction(action.type))
+                    return true;
 
-        private static int GetTriggerNameHash(NetAnimatorRPC action)
-        {
-            return action.type == NetAnimatorAction.SetTrigger
-                ? action._trigger.nameHash
-                : action._resetTrigger.nameHash;
-        }
-
-        private void QueuePendingTrigger(NetAnimatorRPC action)
-        {
-            int nameHash = GetTriggerNameHash(action);
-
-            for (int i = _pendingTriggerActions.Count - 1; i >= 0; i--)
-            {
-                if (GetTriggerNameHash(_pendingTriggerActions[i]) == nameHash)
-                    _pendingTriggerActions.RemoveAt(i);
+                if (hasCachedValue)
+                    _hasPending = true;
+                else if (action.type is NetAnimatorAction.SetTrigger or NetAnimatorAction.ResetTrigger)
+                    QueuePendingTrigger(action);
+                return false;
             }
 
-            _pendingTriggerActions.Add(action);
-            _hasPendingAnimatorParameterState = true;
-        }
-
-        private void ApplyPendingAnimatorParameterState()
-        {
-            if (!_hasPendingAnimatorParameterState || !canApplyAnimatorParameters ||
-                !_animator.runtimeAnimatorController)
-                return;
-
-            var animParams = GetCachedParameters();
-            for (var i = 0; i < animParams.Length; i++)
+            private bool CacheActionState(NetAnimatorRPC action)
             {
-                var param = animParams[i];
-                switch (param.type)
+                switch (action.type)
                 {
-                    case AnimatorControllerParameterType.Bool:
-                        if (_boolValues.TryGetValue(param.nameHash, out var boolValue))
-                            _animator.SetBool(param.nameHash, boolValue);
-                        break;
-                    case AnimatorControllerParameterType.Float:
-                        if (_floatValues.TryGetValue(param.nameHash, out var floatValue))
-                            _animator.SetFloat(param.nameHash, floatValue);
-                        break;
-                    case AnimatorControllerParameterType.Int:
-                        if (_intValues.TryGetValue(param.nameHash, out var intValue))
-                            _animator.SetInteger(param.nameHash, intValue);
-                        break;
-                    case AnimatorControllerParameterType.Trigger:
+                    case NetAnimatorAction.SetBool:
+                        _boolValues[action._bool.nameHash] = action._bool.value;
+                        return true;
+                    case NetAnimatorAction.SetFloat:
+                        _floatValues[action._float.nameHash] = action._float.value;
+                        return true;
+                    case NetAnimatorAction.SetInteger:
+                        _intValues[action._integer.nameHash] = action._integer.value;
+                        return true;
+                    case NetAnimatorAction.SetLayerWeight:
+                        CacheLayerWeight(action._setLayerWeight.layerIndex, action._setLayerWeight.weight);
+                        return true;
                     default:
-                        break;
+                        return false;
                 }
             }
 
-            var layerCount = _animator.layerCount;
-            foreach (var (layerIndex, weight) in _layerWeights)
+            private static bool IsCachedStateAction(NetAnimatorAction action)
             {
-                if (layerIndex < layerCount)
-                    _animator.SetLayerWeight(layerIndex, weight);
+                return action is NetAnimatorAction.SetBool or NetAnimatorAction.SetFloat or
+                    NetAnimatorAction.SetInteger or NetAnimatorAction.SetTrigger or
+                    NetAnimatorAction.ResetTrigger or NetAnimatorAction.SetLayerWeight;
             }
 
-            for (var i = 0; i < _pendingTriggerActions.Count; i++)
-                _pendingTriggerActions[i].Apply(_animator);
-            _pendingTriggerActions.Clear();
+            private static int GetTriggerNameHash(NetAnimatorRPC action)
+            {
+                return action.type == NetAnimatorAction.SetTrigger
+                    ? action._trigger.nameHash
+                    : action._resetTrigger.nameHash;
+            }
 
-            _hasPendingAnimatorParameterState = false;
+            public void QueuePendingTrigger(NetAnimatorRPC action)
+            {
+                int nameHash = GetTriggerNameHash(action);
+
+                for (int i = _pendingTriggerActions.Count - 1; i >= 0; i--)
+                {
+                    if (GetTriggerNameHash(_pendingTriggerActions[i]) == nameHash)
+                        _pendingTriggerActions.RemoveAt(i);
+                }
+
+                _pendingTriggerActions.Add(action);
+                _hasPending = true;
+            }
+
+            public void ApplyPending(Animator animator)
+            {
+                if (!_hasPending || !CanApplyParameters(animator) ||
+                    !animator.runtimeAnimatorController)
+                    return;
+
+                var animParams = _layout.GetParameters(animator);
+                for (var i = 0; i < animParams.Length; i++)
+                {
+                    var param = animParams[i];
+                    switch (param.type)
+                    {
+                        case AnimatorControllerParameterType.Bool:
+                            if (_boolValues.TryGetValue(param.nameHash, out var boolValue))
+                                animator.SetBool(param.nameHash, boolValue);
+                            break;
+                        case AnimatorControllerParameterType.Float:
+                            if (_floatValues.TryGetValue(param.nameHash, out var floatValue))
+                                animator.SetFloat(param.nameHash, floatValue);
+                            break;
+                        case AnimatorControllerParameterType.Int:
+                            if (_intValues.TryGetValue(param.nameHash, out var intValue))
+                                animator.SetInteger(param.nameHash, intValue);
+                            break;
+                        case AnimatorControllerParameterType.Trigger:
+                        default:
+                            break;
+                    }
+                }
+
+                var layerCount = animator.layerCount;
+                foreach (var (layerIndex, weight) in _layerWeights)
+                {
+                    if (layerIndex < layerCount)
+                        animator.SetLayerWeight(layerIndex, weight);
+                }
+
+                for (var i = 0; i < _pendingTriggerActions.Count; i++)
+                    _pendingTriggerActions[i].Apply(animator);
+                _pendingTriggerActions.Clear();
+
+                _hasPending = false;
+            }
         }
     }
 }

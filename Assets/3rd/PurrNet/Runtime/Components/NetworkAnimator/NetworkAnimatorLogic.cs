@@ -42,8 +42,7 @@ namespace PurrNet
                 return;
             }
 
-            using var data = NetAnimatorActionBatch.CreateReconcile(
-                _dontSyncHashes, _animator, false, _boolValues, _floatValues, _intValues, GetCachedParameters());
+            using var data = _parameters.Reconcile(_animator, false);
             ReconcileState(target, data);
             _reconcilePlayers.Add(target);
 
@@ -53,7 +52,7 @@ namespace PurrNet
 
         public void OnTick(float delta)
         {
-            ApplyPendingAnimatorParameterState();
+            _parameters.ApplyPending(_animator);
             TryCatchUpStateReconcile();
 
             if (!IsController(_ownerAuth))
@@ -79,8 +78,7 @@ namespace PurrNet
             }
             else if (isServer)
             {
-                using var data = NetAnimatorActionBatch.CreateReconcile(
-                    _dontSyncHashes, _animator, false, _boolValues, _floatValues, _intValues, GetCachedParameters());
+                using var data = _parameters.Reconcile(_animator, false);
                 ApplyActionsOnObservers(data);
             }
         }
@@ -97,8 +95,7 @@ namespace PurrNet
             if (!isIk && _animator && !_animator.isActiveAndEnabled)
                 _needsStateReconcile = true;
 
-            using var data = NetAnimatorActionBatch.CreateReconcile(
-                _dontSyncHashes, _animator, isIk, _boolValues, _floatValues, _intValues, GetCachedParameters());
+            using var data = _parameters.Reconcile(_animator, isIk);
 
             if (isServer)
             {
@@ -125,8 +122,7 @@ namespace PurrNet
             if (!isIk && _animator && !_animator.isActiveAndEnabled)
                 _needsStateReconcile = true;
 
-            using var data = NetAnimatorActionBatch.CreateReconcile(
-                _dontSyncHashes, _animator, isIk, _boolValues, _floatValues, _intValues, GetCachedParameters());
+            using var data = _parameters.Reconcile(_animator, isIk);
 
             if (isServer)
             {
@@ -143,8 +139,7 @@ namespace PurrNet
             if (!IsController(_ownerAuth))
                 return;
 
-            using var data = NetAnimatorActionBatch.CreateTimeReconcile(
-                _dontSyncHashes, _animator, _boolValues, _floatValues, _intValues, GetCachedParameters());
+            using var data = _parameters.ReconcileTime(_animator);
 
             if (isServer)
             {
@@ -226,10 +221,10 @@ namespace PurrNet
         /// </summary>
         public void FlushImmediately()
         {
-            ApplyPendingAnimatorParameterState();
+            _parameters.ApplyPending(_animator);
 
             if (_autoSyncParameters)
-                CheckForParameterChanges();
+                _parameters.CheckForChanges(this);
             SendDirtyActions();
         }
 
@@ -334,18 +329,8 @@ namespace PurrNet
             {
                 var action = actions.actions[i];
 
-                if (!ResolveParamRef(ref action))
+                if (!_parameters.PrepareIncoming(_animator, ref action))
                     continue;
-
-                bool hasCachedValue = CacheActionState(action);
-                if (!canApplyAnimatorParameters && IsCachedStateAction(action.type))
-                {
-                    if (hasCachedValue)
-                        _hasPendingAnimatorParameterState = true;
-                    else if (action.type is NetAnimatorAction.SetTrigger or NetAnimatorAction.ResetTrigger)
-                        QueuePendingTrigger(action);
-                    continue;
-                }
 
                 bool isIk = action.type is
                     NetAnimatorAction.SetIKPosition or NetAnimatorAction.SetIKRotation or
@@ -359,40 +344,6 @@ namespace PurrNet
                     action.Apply(_animator);
                 else _ikActions.Add(action);
             }
-        }
-
-        private bool ResolveParamRef(ref NetAnimatorRPC action)
-        {
-            switch (action.type)
-            {
-                case NetAnimatorAction.SetBool:
-                    return ResolveParamHash(ref action._bool.nameHash, action._bool.paramIndexPlusOne);
-                case NetAnimatorAction.SetFloat:
-                    return ResolveParamHash(ref action._float.nameHash, action._float.paramIndexPlusOne);
-                case NetAnimatorAction.SetInteger:
-                    return ResolveParamHash(ref action._integer.nameHash, action._integer.paramIndexPlusOne);
-                case NetAnimatorAction.SetTrigger:
-                    return ResolveParamHash(ref action._trigger.nameHash, action._trigger.paramIndexPlusOne);
-                case NetAnimatorAction.ResetTrigger:
-                    return ResolveParamHash(ref action._resetTrigger.nameHash, action._resetTrigger.paramIndexPlusOne);
-                default:
-                    return true;
-            }
-        }
-
-        private bool ResolveParamHash(ref int nameHash, int paramIndexPlusOne)
-        {
-            if (paramIndexPlusOne <= 0)
-                return true;
-
-            var parameters = GetCachedParameters();
-            int index = paramIndexPlusOne - 1;
-
-            if (index >= parameters.Length)
-                return false;
-
-            nameHash = parameters[index].nameHash;
-            return true;
         }
     }
 }
