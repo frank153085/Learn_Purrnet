@@ -32,16 +32,12 @@ namespace PurrNet.Modules
         }
     }
 
-    public class HierarchyPool
+    public partial class HierarchyPool
     {
         private static readonly Unity.Profiling.ProfilerMarker BuildMarker = new("PurrNet.Pool.BuildPrototype");
         private static readonly Unity.Profiling.ProfilerMarker WarmupMarker = new("PurrNet.Pool.Warmup");
-        private readonly Dictionary<PrefabPieceID, Queue<GameObject>> _pool = new();
-        private readonly HashSet<GameObject> _pooledObjects = new();
-        private readonly Dictionary<PrefabPieceID, Queue<GameObject>> _activeScenePieces = new();
-        private readonly HashSet<GameObject> _activeScenePieceSet = new HashSet<GameObject>();
-
-        private readonly Transform _parent;
+        private readonly IdlePieces _idle;
+        private readonly ActiveScenePieces _active = ActiveScenePieces.Create();
 
         [UsedImplicitly] private readonly PrefabResolver _prefabs;
         private readonly bool _forceWarmupPieces;
@@ -96,18 +92,7 @@ namespace PurrNet.Modules
         /// <summary>
         /// Number of idle pooled pieces belonging to the given prefab, summed over all of its pieces.
         /// </summary>
-        public int GetPooledCount(PrefabID prefabId)
-        {
-            int count = 0;
-
-            foreach (var (pid, queue) in _pool)
-            {
-                if (pid.prefabId == prefabId)
-                    count += queue.Count;
-            }
-
-            return count;
-        }
+        public int GetPooledCount(PrefabID prefabId) => _idle.Count(prefabId);
 
         public static void ClearPrototypes()
         {
@@ -121,7 +106,7 @@ namespace PurrNet.Modules
 
         public HierarchyPool(Transform parent, PrefabResolver prefabs = null, bool forceWarmupPieces = false)
         {
-            _parent = parent;
+            _idle = new IdlePieces(parent);
             _prefabs = prefabs;
             _forceWarmupPieces = forceWarmupPieces;
         }
@@ -153,7 +138,7 @@ namespace PurrNet.Modules
         public void Warmup(PrefabData prefabData)
         {
             using var sample = WarmupMarker.Auto();
-            var copy = UnityProxy.InstantiateDirectly(prefabData.prefab, _parent);
+            var copy = UnityProxy.InstantiateDirectly(prefabData.prefab, _idle.parent);
             NetworkManager.SetupPrefabInfo(copy, prefabData.prefabId, prefabData.pooled || _forceWarmupPieces);
 
             if (!_prefabPrototypes.ContainsKey(prefabData.prefabId))
@@ -275,18 +260,7 @@ namespace PurrNet.Modules
                 if (tagName)
                     child.gameObject.name += "-Warmup";
 #endif
-                // get or create the queue
-                if (!pair._pool.TryGetValue(pid, out var queue))
-                {
-                    queue = QueuePool<GameObject>.Instantiate();
-                    pair._pool.Add(pid, queue);
-                }
-
-                // put the object in the queue
-                child.gameObject.SetActive(false);
-                child.transform.SetParent(pair._parent, false);
-
-                pair.Enqueue(child.gameObject, queue);
+                pair._idle.Store(pid, child, true);
             }
 
             if (destroyAsync && root && !root.shouldBePooled)
@@ -309,8 +283,6 @@ namespace PurrNet.Modules
             HashSetPool<NetworkIdentity>.Destroy(realNodes);
         }
 
-        readonly HashSet<GameObject> _toDestroy = new HashSet<GameObject>();
-
         public void PutBackInPool(GameObject target, bool tagName = false, bool respectSkipSceneAutoSpawning = false)
         {
             var children = ListPool<NetworkIdentity>.Instantiate();
@@ -331,7 +303,7 @@ namespace PurrNet.Modules
 
                 // check if we should pool this object or not
                 if (!child.shouldBePooled)
-                    _toDestroy.Add(child.gameObject);
+                    _idle.MarkTemporary(child.gameObject);
 
 #if PURRNET_DEBUG_POOLING
                 // set the tag
@@ -339,187 +311,16 @@ namespace PurrNet.Modules
                     child.gameObject.name += "-Warmup";
 #endif
 
-                // get or create the queue
-                if (!_pool.TryGetValue(pid, out var queue))
-                {
-                    queue = QueuePool<GameObject>.Instantiate();
-                    _pool.Add(pid, queue);
-                }
-
-                // put the object in the queue
-                if (child.shouldBePooled)
-                    child.gameObject.SetActive(false);
-
-                child.transform.SetParent(_parent, false);
-
-                Enqueue(child.gameObject, queue);
+                _idle.Store(pid, child, child.shouldBePooled);
             }
 
             ListPool<NetworkIdentity>.Destroy(children);
             HashSetPool<PrefabPieceID>.Destroy(pidSet);
         }
 
-        public void RegisterActiveScenePiece(NetworkIdentity identity)
-        {
-            if (!identity)
-                return;
+        public void RegisterActiveScenePiece(NetworkIdentity identity) => _active.Register(identity);
 
-            var pieceIdentity = identity.transform.GetComponent<NetworkIdentity>();
-            if (!pieceIdentity || pieceIdentity.prefabId >= 0)
-                return;
-
-            var target = pieceIdentity.gameObject;
-            if (!_activeScenePieceSet.Add(target))
-                return;
-
-            var pid = new PrefabPieceID(pieceIdentity.scopedPrefabId, pieceIdentity.componentIndex);
-            if (!_activeScenePieces.TryGetValue(pid, out var queue))
-            {
-                queue = QueuePool<GameObject>.Instantiate();
-                _activeScenePieces.Add(pid, queue);
-            }
-
-            queue.Enqueue(target);
-        }
-
-        public void ReconcileActiveScenePieces()
-        {
-            if (_activeScenePieceSet.Count == 0)
-            {
-                ClearActiveScenePieceQueues();
-                return;
-            }
-
-            var pieces = ListPool<GameObject>.Instantiate();
-            foreach (var piece in _activeScenePieceSet)
-            {
-                if (piece)
-                    pieces.Add(piece);
-            }
-
-            pieces.Sort((left, right) => GetDepth(right.transform).CompareTo(GetDepth(left.transform)));
-
-            for (var i = 0; i < pieces.Count; i++)
-            {
-                var piece = pieces[i];
-                if (!piece || !_activeScenePieceSet.Remove(piece))
-                    continue;
-
-                PutActiveScenePieceBackInPool(piece);
-            }
-
-            ListPool<GameObject>.Destroy(pieces);
-            _activeScenePieceSet.Clear();
-            ClearActiveScenePieceQueues();
-        }
-
-        private static int GetDepth(Transform transform)
-        {
-            var depth = 0;
-            while (transform)
-            {
-                depth++;
-                transform = transform.parent;
-            }
-
-            return depth;
-        }
-
-        private bool TryGetActiveScenePiece(PrefabPieceID pid, out GameObject instance)
-        {
-            if (!_activeScenePieces.TryGetValue(pid, out var queue))
-            {
-                instance = null;
-                return false;
-            }
-
-            while (queue.Count > 0)
-            {
-                if (queue.TryDequeue(out instance) && instance && _activeScenePieceSet.Remove(instance))
-                    return true;
-            }
-
-            instance = null;
-            return false;
-        }
-
-        private void PutActiveScenePieceBackInPool(GameObject target)
-        {
-            if (!target || !target.TryGetComponent<NetworkIdentity>(out var identity))
-                return;
-
-            DetachAdoptedDirectChildren(identity.transform, identity.transform.parent);
-
-            if (!identity.shouldBePooled)
-            {
-                UnityProxy.DestroyDirectly(target);
-                return;
-            }
-
-            var pid = new PrefabPieceID(identity.scopedPrefabId, identity.componentIndex);
-            if (!_pool.TryGetValue(pid, out var queue))
-            {
-                queue = QueuePool<GameObject>.Instantiate();
-                _pool.Add(pid, queue);
-            }
-
-            if (target.activeSelf)
-                target.SetActive(false);
-
-            identity.transform.SetParent(_parent, false);
-            Enqueue(target, queue);
-        }
-
-        private void Enqueue(GameObject instance, Queue<GameObject> queue)
-        {
-            if (!instance || !_pooledObjects.Add(instance))
-                return;
-
-            queue.Enqueue(instance);
-        }
-
-        private void DetachAdoptedDirectChildren(Transform root, Transform safeParent)
-        {
-            using var directChildren = DisposableList<TransformIdentityPair>.Create(16);
-            GetDirectChildren(root, directChildren);
-
-            for (var i = 0; i < directChildren.Count; i++)
-            {
-                var child = directChildren[i].identity;
-                if (!child)
-                    continue;
-
-                var target = child.gameObject;
-                if (_activeScenePieceSet.Contains(target))
-                    continue;
-
-                child.transform.SetParent(safeParent, true);
-            }
-        }
-
-        private void ClearActiveScenePieceQueues()
-        {
-            foreach (var (_, queue) in _activeScenePieces)
-                QueuePool<GameObject>.Destroy(queue);
-
-            _activeScenePieces.Clear();
-        }
-
-        void ClearToDestroy()
-        {
-            int c = _toDestroy.Count;
-
-            if (c == 0)
-                return;
-
-            foreach (var go in _toDestroy)
-            {
-                if (go)
-                    UnityProxy.DestroyImmediateDirectly(go);
-            }
-
-            _toDestroy.Clear();
-        }
+        public void ReconcileActiveScenePieces() => _active.Reconcile(_idle);
 
         private static bool TryGetFromPool(PoolPair pair, PrefabPieceID pid, out GameObject instance)
         {
@@ -534,14 +335,14 @@ namespace PurrNet.Modules
                     return false;
                 }
 
-                if (!pid.prefabId.isValid && pool.TryGetActiveScenePiece(pid, out instance))
+                if (!pid.prefabId.isValid && pool._active.TryClaim(pid, out instance))
                     return true;
 
-                if (!pool._pool.TryGetValue(pid, out var queue))
+                if (!pool._idle.TryGetQueue(pid, out var queue))
                 {
                     pool.Warmup(pid);
 
-                    if (!pool._pool.TryGetValue(pid, out queue))
+                    if (!pool._idle.TryGetQueue(pid, out queue))
                     {
                         PurrLogger.LogError($"Piece '{pid}' is still missing from the pool after warmup");
                         instance = null;
@@ -561,27 +362,10 @@ namespace PurrNet.Modules
                     }
                 }
 
-                while (queue.Count > 0)
-                {
-                    if (!queue.TryDequeue(out instance))
-                        continue;
+                if (pool._idle.TryTake(queue, out instance))
+                    return true;
 
-                    pool._pooledObjects.Remove(instance);
-
-                    if (instance)
-                    {
-                        pool._toDestroy.Remove(instance);
-                        return true;
-                    }
-                }
-
-                if (queue.Count == 0)
-                {
-                    continue;
-                }
-
-                instance = null;
-                return false;
+                // The entire queue was destroyed externally. Retry the normal warmup path.
             }
         }
 
@@ -991,7 +775,7 @@ namespace PurrNet.Modules
             }
             finally
             {
-                pair.prefabPool?.ClearToDestroy();
+                pair.prefabPool?._idle.DestroyUnclaimed();
             }
         }
 
@@ -1170,16 +954,12 @@ namespace PurrNet.Modules
 
         public void Dispose()
         {
-            foreach (var (_, queue) in _pool)
-                QueuePool<GameObject>.Destroy(queue);
-            _pool.Clear();
-            _pooledObjects.Clear();
+            _idle.Clear();
             _alreadyWarmedUp.Clear();
-            ClearActiveScenePieceQueues();
-            _activeScenePieceSet.Clear();
+            _active.Clear();
 
-            if (_parent)
-                UnityProxy.DestroyDirectly(_parent.gameObject);
+            if (_idle.parent)
+                UnityProxy.DestroyDirectly(_idle.parent.gameObject);
         }
     }
 }
