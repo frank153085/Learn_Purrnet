@@ -138,8 +138,8 @@ namespace PurrNet.Tests
             foreach (var endpoint in new[] { _server, _client })
             {
                 // Reader buffers are recycled after the callback. Preserve only the indicated slice.
-                endpoint.onDataSent += (conn, data, server) => sent.Add((conn, server, new ByteData(data.span.ToArray())));
-                endpoint.onDataReceived += (conn, data, server) => received.Add((conn, server, new ByteData(data.span.ToArray())));
+                endpoint.onDataSent += (conn, data, server) => sent.Add((conn, server, data.Duplicate()));
+                endpoint.onDataReceived += (conn, data, server) => received.Add((conn, server, data.Duplicate()));
             }
 
             Listen();

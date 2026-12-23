@@ -104,7 +104,7 @@ Windows Mono Player 每轮对 16 个键写入 128 次，5 组交替测量。单�
 
 ## 阶段 3 传输
 
-**已有问题，暂不改变行为。** [ByteData.Duplicate()](../Assets/3rd/PurrNet/Runtime/Transports/Interface/ITransport.cs#L54) 复制长度时从数组第 0 字节开始，忽略非零 `offset`。UDP 回环测试最初用它保存回调数据，期望 `07 00` 时得到 `00 07`。测试已改为在回调内复制 `data.span`，以便独立检查传输层实际提供的字节。修复通用复制方法会影响其他调用方，留在本轮行为保持重构之外。
+**阶段 3 发现，阶段 5 后已[单独修复](#切片复制修复)。** [ByteData.Duplicate()](../Assets/3rd/PurrNet/Runtime/Transports/Interface/ITransport.cs#L54) 复制长度时从数组第 0 字节开始，忽略非零 `offset`。UDP 回环测试最初用它保存回调数据，期望 `07 00` 时得到 `00 07`。测试已改为在回调内复制 `data.span`，以便独立检查传输层实际提供的字节。当时仅调整测试取样，后续按单独授权修改复制逻辑并重新运行回环。
 
 ### 阶段 3 综合结论
 
@@ -204,4 +204,10 @@ UDP 单项 P95 首测 +6.78%、复测 −4.96%。Web 单项中位 +2.87%、P95 +
 
 与初始版 `098fe5f` 对齐的 20 个场景中，正式 405,359 包、212,958,192 字节。含预热合计 446,453 包，240,925,868 字节，逐观察者记录和完整消息均一致。见本机 `R4Evidence/r4Stage5Trace`。本阶段没有变更公开接口、场景、预制体或 PurrDiction 文件。
 
-**续做位置。** 第四轮已核验 15/22，采用 13，位流和层级两项保留原实现。Usage 剩余 61% 时收尾，预留 60% 下限。下次从阶段 6 的 [NTUnreliableSendStream](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformUnreliable.cs#L295) 开始。先固定槽位复用、迟到确认、样本引用计数和数组归还基线，再改运行时。阶段 7 和阶段 8 尚未实施。
+**阶段 5 结束时的进度。** 当时已核验 15/22，采用 13，位流和层级两项保留原实现。Usage 剩余 61% 时收尾，预留 60% 下限。下次从阶段 6 的 [NTUnreliableSendStream](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformUnreliable.cs#L295) 开始。先固定槽位复用、迟到确认、样本引用计数和数组归还基线，再改运行时。阶段 7 和阶段 8 尚未实施。
+
+## 切片复制修复
+
+阶段 5 之后单独修复 [ByteData.Duplicate](../Assets/3rd/PurrNet/Runtime/Transports/Interface/ITransport.cs#L54)。复制从源数组的 `offset` 开始，长度仍为 `length`，结果持有独立数组并从 0 开始。有效空切片、无效默认值的异常及原有签名保持不变。
+
+[直接与通用复制测试](../Assets/3rd/PurrNet/Tests/ByteDataDuplicateTests.cs)覆盖整个数组、前缀、中间、尾部、末端空切片、源数组被复用和注册的 PurrCopy。UDP 双模式回环也恢复为实际调用 Duplicate。修复前 12 项定向用例中 4 项失败，分别为两个非零偏移及两种 UDP 回环。修复后补齐两项边界测试，完整 PlayMode 365/365 通过，含预测探针。见本机 `r5SliceBefore.xml` 和 `r5SliceFixed.xml`。这是单独授权的行为修复，未计入 22 项架构原型。

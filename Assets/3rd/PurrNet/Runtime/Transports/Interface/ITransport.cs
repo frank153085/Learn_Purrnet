@@ -54,7 +54,7 @@ namespace PurrNet.Transports
         public ByteData Duplicate()
         {
             var newData = new byte[length];
-            Array.Copy(data, newData, length);
+            Array.Copy(data, offset, newData, 0, length);
             return new ByteData(newData);
         }
 
