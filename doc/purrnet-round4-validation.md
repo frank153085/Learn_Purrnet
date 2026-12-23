@@ -164,3 +164,44 @@ UDP 单项 P95 首测 +6.78%、复测 −4.96%。Web 单项中位 +2.87%、P95 +
 长采样未复现超线。传输层与初始版同测 7 组，三项中位变化 −3.39% 至 +3.45%，P95 变化 −2.5% 至 +4.55%。关闭 GC 后重复两次测量，每次 1,024 轮。Tick、状态、凭据、三项传输热路径两版堆增量均为 0，阳性对照可见 1,052,672 字节。离线换层涉及委托分配，累计堆增量 37,650,432 → 37,646,336 字节，换层后的对照受垃圾回收影响。详见本机 `R4Evidence` 下的 `mgrBind`、`mgrRaw`、`mgrPlayers`、`mgrFull`、`mgrInline`、`mgrInlineCheck`、`mgrLong`、`transOrig`、`s4GC` 及 `r4ManagersTrace`。
 
 **再次检查大类。** NetworkManager 仍有 33 个字段。其中 15 个关联场景或资源。双端模块集合、模块绑定和共享消息泵分别负责生命周期、常用模块及事件、实际收发。迁移过程中客户端模块可以保留，服务端模块会重建，两端仍须共享发送时钟。保留这三处边界，避免复制模块集合或为每个角色另建发送时钟。
+
+## 阶段 5 身份、退场与归属
+
+起点为阶段 4 的 `cd91c53`。按对象生命周期顺序分别验证，保留订阅、控制权更新和发包决策的原始时机。
+
+### 双端生成
+
+[NetworkIdentity](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/NetworkIdentity.cs) 直接成员 2,196 → 2,052 行，11 个显式序列化字段不变，其余 16 → 14。[SpawnLifecycle](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/NetworkIdentity.SpawnLifecycle.cs) 内嵌保存早期回调标记、完整生成计数及延迟队列。角色回调每次执行，共享生成回调在首次完成前执行。退出任一端先减计数并重开早期回调，最后一端退出后才清模块。回池仍在原先的两个时点分别清空队列与早期标志，保留订阅清理的顺序。
+
+[新增 6 例](../Assets/3rd/PurrNet/Tests/NetworkIdentitySpawnLifecycleTests.cs)对照双端回调、单端退出后重生、队列嵌套与异常、回池和晋升。前后均 350/350，8,149 条签名一致。独立复核确认生成后的嵌套类型仍为私有。对照 `r4SpawnBaseFull.xml`、`r4SpawnCandidate.xml` 和 `R4Evidence/spawnAB`。每轮遍历 100 或 1,000 个对象，分别排队、双端生成、客户端退出和身份重置。交替 5 组，每组预热 300 轮后采样 3,000 轮。
+
+| 每轮负载 | 中位微秒 | P95 微秒 |
+| --- | ---: | ---: |
+| 100 个对象 | 36.1 → 36.7 | 37.8 → 37.7 |
+| 1,000 个对象 | 364.0 → 368.6 | 402.9 → 404.5 |
+
+身份仍负责 Unity 生命周期、双端身份、订阅入口和代码生成器要求的模块注册。角色的可见性标志需要在退场回调后更新，不能与回调前变化的已生成计数合并。
+
+### 观察者撤销
+
+[观察者移除用例](../Assets/3rd/PurrNet/Tests/HierarchyObserverRemovalTests.cs)从手动移除和可见性变化进入。先取消当前玩家和对象的过期待发通知，再通知身份，最后读取层级事件的当前订阅者。验证身份回调内更换订阅、重新加入、嵌套排空、重复移除，以及其他玩家的通知保留。对照 352/352。异步取消和销毁仍依靠既有用例与八处调用点的独立静态检查。
+
+第一个原型用代理事件转发，改变了公开访问器的编译器标记，已撤销。第二个原型保留原事件并增加转发委托，无待发通知时的移除中位数两次均 +5.63%，也已撤销。第三个原型用直接调用，将撤销和身份通知放在 ObserverEventBatch，层级在回调返回后读取事件。只请求外层入口内联时中位数 +18.31%。再请求内外两层内联后仍为 +14.08%，P95 +13.89%。撤销两个生产文件的改动，保留原有八处通知逻辑和测试。与 `098fe5f` 对照 [HierarchyV2](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/HierarchyV2.cs) 和 [ObserverEventBatch](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/ObserverEventBatch.cs) 均无差异。前者仍为 2,583 行、25 个非序列化字段，继续共用原有的可见性状态和发包流程。
+
+本机 `R4Evidence` 的 `observerBench`、`observerDispatch`、`observerDispatchAgain`、`observerInline`、`pendingFinal` 保存了对照结果。在无待发事件的路径中，每轮 256 次移除，直接调用的两次中位数分别为 7.1 → 8.4 微秒、7.1 → 8.1 微秒。恢复后复测中位数为 7.1 → 7.1 微秒。
+
+### 待生成对象的归属请求
+
+[GlobalOwnershipModule](../Assets/3rd/PurrNet/Runtime/CoreModules/Ownership/GlobalOwnershipModule.cs) 直接成员 1,018 → 969 行，仍为 11 个非序列化字段。原有列表替换为[内嵌队列](../Assets/3rd/PurrNet/Runtime/CoreModules/Ownership/GlobalOwnershipModule.PendingQueue.cs)，集中决定接收、按场景和对象取消、超时及何时重试，保留现有列表容量和顺序。队列只存单个对象请求的值，不延长池化消息列表的寿命。待发送的每玩家归属变化、权限复查、刷新批次和中继仍由原模块处理。
+
+[归属请求用例](../Assets/3rd/PurrNet/Tests/OwnershipPendingRequestTests.cs)通过本地 Host 的广播入口投递编码消息，手动生成迟到对象。核对队列总数达到 1,024 时拒收新的客户端请求、释放名额、超过 5 秒才失效、授权再移除、同一 ID 的批量取消、重入时当轮可处理追加请求。品控复核了先出队再回调、二次鉴权与先刷新再转发的顺序。补测请求入队后发起者离开场景，迟到的对象未被授权。对照测试使用原归属队列和当时的层级候选，最终版使用新队列和恢复后的原层级。未做真实公网异步收发。
+
+等待对象重试使用空的层级索引。100 条待处理请求的 9 组复测中位数和 P95 均不变。1,000 条首测中位 +2.31%，P95 +12.77%，复测中位 13.1 → 13.2 微秒，P95 13.7 → 13.9 微秒，未再超线。对象迟到后的应用和丢弃由功能测试覆盖。见本机 `R4Evidence/s5Final` 及 `R4Evidence/s5Repeat`。
+
+### 阶段 5 综合结论
+
+3 项已验证，采用 2 项。最后一次原归属队列对照为 `r4OwnerBasePlus.xml`，最终组合为 `r4Stage5Final.xml`，两次均 358/358，无跳过。观察者逻辑恢复后，生成程序集的 8,149 条签名、240 个序列化字段和 170 个 RPC 与初始版一致。隔离的预测发送探针仍为相同的 26 字节。 Windows Mono 播放器构建成功，另按阶段 4 的方法复验五组条件编译，全部通过。
+
+与初始版 `098fe5f` 对齐的 20 个场景中，正式 405,359 包、212,958,192 字节。含预热合计 446,453 包，240,925,868 字节，逐观察者记录和完整消息均一致。见本机 `R4Evidence/r4Stage5Trace`。本阶段没有变更公开接口、场景、预制体或 PurrDiction 文件。
+
+**续做位置。** 第四轮已核验 15/22，采用 13，位流和层级两项保留原实现。Usage 剩余 61% 时收尾，预留 60% 下限。下次从阶段 6 的 [NTUnreliableSendStream](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformUnreliable.cs#L295) 开始。先固定槽位复用、迟到确认、样本引用计数和数组归还基线，再改运行时。阶段 7 和阶段 8 尚未实施。

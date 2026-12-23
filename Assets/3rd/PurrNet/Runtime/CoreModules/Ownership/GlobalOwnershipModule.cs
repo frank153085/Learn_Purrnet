@@ -47,7 +47,7 @@ namespace PurrNet.Modules
     }
 
     [PackerDependencies]
-    public class GlobalOwnershipModule : INetworkModule, IFixedUpdate, IPreFixedUpdate, IPromoteToServerModule
+    public partial class GlobalOwnershipModule : INetworkModule, IFixedUpdate, IPreFixedUpdate, IPromoteToServerModule
     {
         readonly PlayersManager _playersManager;
         readonly ScenePlayersModule _scenePlayers;
@@ -209,7 +209,7 @@ namespace PurrNet.Modules
             if (_sceneOwnerships.TryGetValue(identity.sceneId, out var module))
                 module.RemoveOwnership(identity);
 
-            RemovePendingOwnership(identity.sceneId, identity.id.Value);
+            _pendingOwnership.Remove(identity.sceneId, identity.id.Value);
         }
 
         struct PlayerSceneID : IEquatable<PlayerSceneID>
@@ -693,7 +693,7 @@ namespace PurrNet.Modules
             if (!_sceneOwnerships.TryGetValue(identity.sceneId, out var module))
                 return;
 
-            RemovePendingOwnership(identity.sceneId, identity.id.Value);
+            _pendingOwnership.Remove(identity.sceneId, identity.id.Value);
 
             var oldOwner = identity.GetOwner(false);
             if (oldOwner == player)
@@ -950,30 +950,7 @@ namespace PurrNet.Modules
             }
         }
 
-        struct PendingOwnershipChanges
-        {
-            public PlayerID actor;
-            public SceneID scene;
-            public OwnershipInfo change;
-            public bool isAdding;
-            public bool isSpawner;
-            public bool fromClient;
-            public float timeAdded;
-        }
-
-        const int MAX_PENDING_CLIENT_CHANGES = 1024;
-
-        readonly List<PendingOwnershipChanges> _pendingOwnership = new ();
-
-        private void RemovePendingOwnership(SceneID scene, NetworkID id)
-        {
-            for (var i = 0; i < _pendingOwnership.Count; i++)
-            {
-                var pending = _pendingOwnership[i];
-                if (pending.scene == scene && pending.change.identity == id)
-                    _pendingOwnership.RemoveAt(i--);
-            }
-        }
+        private readonly PendingOwnershipQueue _pendingOwnership = new(initialCapacity: 0);
 
         private void HandleOwnershipBatch(SceneID scene, OwnershipInfo change, bool addToPending)
         {
@@ -1011,19 +988,8 @@ namespace PurrNet.Modules
 
             if (!_hierarchy.TryGetIdentity(change.sceneId, id, out var identity))
             {
-                if (addToPending && (!fromClient || _pendingOwnership.Count < MAX_PENDING_CLIENT_CHANGES))
-                {
-                    _pendingOwnership.Add(new PendingOwnershipChanges
-                    {
-                        actor = actor,
-                        scene = change.sceneId,
-                        change = new OwnershipInfo { identity = id, player = change.player },
-                        isAdding = change.isAdding,
-                        isSpawner = change.isSpawner,
-                        fromClient = fromClient,
-                        timeAdded = Time.time
-                    });
-                }
+                if (addToPending)
+                    _pendingOwnership.Enqueue(actor, change, id, fromClient);
                 return false;
             }
 
@@ -1067,7 +1033,7 @@ namespace PurrNet.Modules
             }
 
             if (addToPending)
-                RemovePendingOwnership(change.sceneId, id);
+                _pendingOwnership.Remove(change.sceneId, id);
 
             var oldOwner = identity.GetOwner(_asServer);
 
@@ -1113,55 +1079,27 @@ namespace PurrNet.Modules
             }
         }
 
-        private void HandleAsyncPendingChanges()
+        private void ApplyPendingOwnership(PlayerID actor, OwnershipChange change, NetworkID id, bool fromClient)
         {
-            const float TIMEOUT = 5f;
+            if (!HandleOwnershipChange(actor, change, id, false, fromClient) || !_asServer)
+                return;
 
-            for (var i = 0; i < _pendingOwnership.Count; ++i)
-            {
-                var change = _pendingOwnership[i];
-
-                if (Time.time - change.timeAdded > TIMEOUT)
-                {
-                    _pendingOwnership.RemoveAt(i--);
-                    continue;
-                }
-
-                if (!_hierarchy.TryGetIdentity(change.scene, change.change.identity, out _))
-                    continue;
-
-                _pendingOwnership.RemoveAt(i--);
-
-                var resolved = new OwnershipChange
-                {
-                    sceneId = change.scene,
-                    player = change.change.player,
-                    isAdding = change.isAdding,
-                    isSpawner = change.isSpawner
-                };
-                if (!HandleOwnershipChange(change.actor, resolved, change.change.identity, false, change.fromClient))
-                    continue;
-
-                if (_asServer)
-                {
-                    using var identities = DisposableList<NetworkID>.Create(1);
-                    identities.Add(change.change.identity);
-                    _manager.FlushBatchedRPCs();
-                    RelayOwnershipChanges(change.actor, change.scene, identities, resolved);
-                }
-            }
+            using var identities = DisposableList<NetworkID>.Create(1);
+            identities.Add(id);
+            _manager.FlushBatchedRPCs();
+            RelayOwnershipChanges(actor, change.sceneId, identities, change);
         }
 
         public void FixedUpdate()
         {
             HandlePendingChanges();
-            HandleAsyncPendingChanges();
+            _pendingOwnership.Process(this);
         }
 
         public void PreFixedUpdate()
         {
             HandlePendingChanges();
-            HandleAsyncPendingChanges();
+            _pendingOwnership.Process(this);
         }
     }
 }

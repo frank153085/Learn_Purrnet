@@ -18,7 +18,7 @@
 
 ## 第四轮分阶段实施计划
 
-**阶段 0 至 4 已完成，阶段 5 进行中。** 已验证 12/22，采用 11，验证后保留原实现 1，待验证 10。见[第四轮验收记录](./purrnet-round4-validation.md)。下表是交付顺序。每个类的具体拆分点和对照场景见后文六组原型提案。
+**阶段 0 至 5 已完成，阶段 6 尚未开始。** 已验证 15/22，采用 13，验证后保留原实现 2，待验证 7。见[第四轮验收记录](./purrnet-round4-validation.md)。Usage 剩余 61% 时暂停，按 60% 下限预留余量。下一步先对照 NTUnreliableSendStream 的确认窗口、迟到确认与槽位复用。每个类的具体拆分点和对照场景见后文六组原型提案。
 
 先用资源索引和统计计时验证组合能否减少跨类写入，再稳定底层编码、传输和管理器。这样排查对象回池或控制权交接时，可以分别核对消息、连接和身份状态。各阶段按表中顺序验证，回退只涉及出错的改动和依赖它的后续改动。
 
@@ -90,8 +90,8 @@
 | 类 | 成员行数 / 实例字段 | 原型拟承担的职责 | 关键对照 |
 | --- | ---: | --- | --- |
 | [HierarchyV2](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/HierarchyV2.cs#L1491) | 2,583 / 25 | 将待派发通知的撤销和移除回调交给同一组件，各入口保留发包决策。 | 比较可见性丢失、手动移除、销毁和异步取消的回调与退场顺序。 |
-| [NetworkIdentity](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/NetworkIdentity.cs#L1121) | 2,196 / 27 | 组合早期生成标志和生成计数，保留双端身份与模块注册表的现有职责。 | 比较 Host 单端退场、晋升、再次生成及回池时标志、订阅和回调次数。 |
-| [GlobalOwnershipModule](../Assets/3rd/PurrNet/Runtime/CoreModules/Ownership/GlobalOwnershipModule.cs#L966) | 1,018 / 11 | 将等待对象生成的归属请求交给独立队列，与待发送的归属变化分开。 | 核对超时、请求上限、对象迟到时的处理和整批通知顺序。 |
+| [NetworkIdentity](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/NetworkIdentity.cs#L1216) | 2,196 / 27 | 组合早期生成标志和生成计数，保留双端身份与模块注册表的现有职责。 | 比较 Host 单端退场、晋升、再次生成及回池时标志、订阅和回调次数。 |
+| [GlobalOwnershipModule](../Assets/3rd/PurrNet/Runtime/CoreModules/Ownership/GlobalOwnershipModule.cs#L953) | 1,018 / 11 | 将等待对象生成的归属请求交给独立队列，与待发送的归属变化分开。 | 核对超时、请求上限、对象迟到时的处理和整批通知顺序。 |
 
 ### 控制权交接与变换同步
 
