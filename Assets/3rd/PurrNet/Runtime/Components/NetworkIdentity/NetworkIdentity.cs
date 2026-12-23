@@ -279,9 +279,14 @@ namespace PurrNet
         /// <summary>
         /// Network id of this object. Holds more information than the ObjectId
         /// </summary>
-        public NetworkID? id => _idServer ?? _idClient;
+        public NetworkID? id
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => _serverRole.id ?? _clientRole.id;
+        }
 
-        public NetworkID? GetNetworkID(bool asServer) => asServer ? _idServer : _idClient;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public NetworkID? GetNetworkID(bool asServer) => asServer ? _serverRole.id : _clientRole.id;
 
         /// <summary>
         /// Unique ObjectId of this object
@@ -296,7 +301,7 @@ namespace PurrNet
         /// <summary>
         /// Is spawned over the network.
         /// </summary>
-        public bool isSpawned => _isSpawnedServer || _isSpawnedClient;
+        public bool isSpawned => _serverRole.isSpawned || _clientRole.isSpawned;
 
         public bool isSceneObject { get; private set; }
 
@@ -380,26 +385,17 @@ namespace PurrNet
             _cachedHasConnectedOwner = ComputeHasConnectedOwner();
         }
 
-        private PlayerID? internalOwnerServer;
-        private PlayerID? internalOwnerClient;
-
-        private bool _isSpawnedClient;
-        private bool _isSpawnedServer;
-
-        private NetworkID? _idServer;
-        private NetworkID? _idClient;
+        private IdentityRoleState _serverRole;
+        private IdentityRoleState _clientRole;
 
         /// <summary>
         /// Returns the owner of this object.
         /// It will return the owner of the closest parent object.
         /// If you can, cache this value for performance.
         /// </summary>
-        public PlayerID? owner => isServer ? internalOwnerServer : internalOwnerClient;
+        public PlayerID? owner => isServer ? _serverRole.owner : _clientRole.owner;
 
         public NetworkManager networkManager { get; private set; }
-
-        private HierarchyV2 _clientHierarchy;
-        private HierarchyV2 _serverHierarchy;
 
         private PlayerID? _localPlayer;
 
@@ -555,20 +551,23 @@ namespace PurrNet
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void ServerTick() => _subscriptions.ServerTick(this);
 
-        internal PlayerID? GetOwner(bool asServer) => asServer ? internalOwnerServer : internalOwnerClient;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal PlayerID? GetOwner(bool asServer) => asServer ? _serverRole.owner : _clientRole.owner;
 
         // Ownership batches update every identity before refreshing caches and notifying observers.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetOwnerForRole(bool asServer, PlayerID? value)
         {
             if (asServer)
-                internalOwnerServer = value;
-            else internalOwnerClient = value;
+                _serverRole.owner = value;
+            else _clientRole.owner = value;
         }
 
         internal bool HasOwner(bool asServer) => GetOwner(asServer).HasValue;
 
         [UsedImplicitly]
-        public bool IsSpawned(bool asServer) => asServer ? _isSpawnedServer : _isSpawnedClient;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsSpawned(bool asServer) => asServer ? _serverRole.isSpawned : _clientRole.isSpawned;
 
         /// <summary>
         /// Invokes custom spawn serialization on all external modules and then this identity.
@@ -784,9 +783,9 @@ namespace PurrNet
         {
             if (isSpawned)
             {
-                if (_serverHierarchy != null)
-                    _serverHierarchy.Despawn(gameObject, false, false, destroyAsync, msPerFrame);
-                else _clientHierarchy?.Despawn(gameObject, false, false, destroyAsync, msPerFrame);
+                if (_serverRole.hierarchy != null)
+                    _serverRole.hierarchy.Despawn(gameObject, false, false, destroyAsync, msPerFrame);
+                else _clientRole.hierarchy?.Despawn(gameObject, false, false, destroyAsync, msPerFrame);
             }
             else if (!isInPool && !isDestroyingAsync)
             {
@@ -803,8 +802,8 @@ namespace PurrNet
 
             _parent = null;
             _directChildren?.Clear();
-            _idServer = null;
-            _idClient = null;
+            _serverRole.id = null;
+            _clientRole.id = null;
             isDestroyingAsync = true;
         }
 
@@ -849,12 +848,8 @@ namespace PurrNet
             networkManager = null;
             sceneId = default;
             _localPlayer = null;
-            _isSpawnedServer = false;
-            _isSpawnedClient = false;
-            _idServer = null;
-            _idClient = null;
-            internalOwnerServer = null;
-            internalOwnerClient = null;
+            _serverRole.ResetForPool();
+            _clientRole.ResetForPool();
             _cachedHasConnectedOwner = false;
             _moduleId = 0;
             _modules.Clear();
@@ -886,18 +881,13 @@ namespace PurrNet
 
             if (asServer)
             {
-                _isSpawnedServer = true;
+                _serverRole.Bind(hierarchy);
                 if (asHost)
-                    _isSpawnedClient = true;
-
-                _serverHierarchy = hierarchy;
-                internalOwnerServer = null;
+                    _clientRole.isSpawned = true;
             }
             else
             {
-                _isSpawnedClient = true;
-                _clientHierarchy = hierarchy;
-                internalOwnerClient = null;
+                _clientRole.Bind(hierarchy);
             }
 
             if (!wasAlreadySpawned)
@@ -937,7 +927,7 @@ namespace PurrNet
             if (!isServer)
                 return;
 
-            _serverHierarchy.EvaluateVisibility(transform);
+            _serverRole.hierarchy.EvaluateVisibility(transform);
         }
 
         /// <summary>
@@ -950,7 +940,7 @@ namespace PurrNet
         {
             if (isServer)
             {
-                _serverHierarchy.EvaluateVisibility(player, transform);
+                _serverRole.hierarchy.EvaluateVisibility(player, transform);
             }
         }
 
@@ -1122,8 +1112,8 @@ namespace PurrNet
                 TriggerDespawnEvent(false);
                 TriggerDespawnEvent(true);
 
-                _serverHierarchy?.CleanupDestroyedIdentity(this);
-                _clientHierarchy?.CleanupDestroyedIdentity(this);
+                _serverRole.hierarchy?.CleanupDestroyedIdentity(this);
+                _clientRole.hierarchy?.CleanupDestroyedIdentity(this);
 
                 _subscriptions.Reset(this);
             }
@@ -1397,11 +1387,11 @@ namespace PurrNet
 
             if (asServer)
             {
-                _isSpawnedServer = false;
+                _serverRole.isSpawned = false;
                 // OnDespawned callbacks can still change visibility while the server flag is set.
                 _subscriptions.CancelVisibility(this);
             }
-            else _isSpawnedClient = false;
+            else _clientRole.isSpawned = false;
 
             RecacheHasConnectedOwner();
 
@@ -1726,15 +1716,15 @@ namespace PurrNet
 
         public void SetID(NetworkID networkID)
         {
-            _idServer = networkID;
-            _idClient = networkID;
+            _serverRole.id = networkID;
+            _clientRole.id = networkID;
         }
 
         public void SetIsSpawned(bool isSpawned, bool asServer)
         {
             if (asServer)
-                _isSpawnedServer = isSpawned;
-            else _isSpawnedClient = isSpawned;
+                _serverRole.isSpawned = isSpawned;
+            else _clientRole.isSpawned = isSpawned;
         }
     }
 }
