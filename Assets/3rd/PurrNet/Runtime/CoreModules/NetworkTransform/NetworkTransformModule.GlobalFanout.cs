@@ -405,7 +405,7 @@ namespace PurrNet.Modules
                 for (int i = 0; i < deferred.Count; i++)
                 {
                     var anchor = deferred[i];
-                    if ((short)(_module._currentTick - anchor.tick) < _module._anchorAdoptDelay)
+                    if (!_module._adoption.IsDue(_module._currentTick, anchor.tick))
                     {
                         deferred[writeIndex++] = anchor;
                         continue;
@@ -418,8 +418,8 @@ namespace PurrNet.Modules
                     if (anchor.patch)
                     {
                         if (decision != NTAnchorDecision.Lost)
-                            _module.AdoptEntries(peer, anchor.entries, anchor.order, true, decision == NTAnchorDecision.Acked,
-                                ref completed);
+                            BaselineAdoption.AdoptEntries(_module, peer, anchor.entries, anchor.order, true,
+                                decision == NTAnchorDecision.Acked, ref completed);
                         else
                             NTSharedEntries.Release(anchor.entries);
                     }
@@ -475,7 +475,7 @@ namespace PurrNet.Modules
 
                 if (completed != null)
                 {
-                    RemovePendingCompleted(peer, completed);
+                    BaselineAdoption.RemovePendingCompleted(peer, completed);
                     ListPool<int>.Destroy(completed);
                 }
             }
@@ -548,7 +548,7 @@ namespace PurrNet.Modules
                 g.tickPackets.Clear();
                 g.lastSendTick = _module._currentTick;
                 g.hasSent = true;
-                _module.AdoptDeferredAnchors(g);
+                _module._adoption.AdoptDeferredAnchors(_module, g);
 
                 if (g.pending.Count > 0)
                 {

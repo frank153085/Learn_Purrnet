@@ -37,7 +37,7 @@ namespace PurrNet.Modules
         private readonly HierarchyFactory _factory;
         private bool _asServer;
         private ushort _currentTick;
-        private int _anchorAdoptDelay = 1;
+        private BaselineAdoption _adoption = BaselineAdoption.Create();
 
         public NetworkTransformModule(NetworkManager manager, PlayersBroadcaster broadcaster,
             ScenePlayersModule scenePlayers, SceneID scene, HierarchyFactory factory)
@@ -320,298 +320,8 @@ namespace PurrNet.Modules
                 ProcessAck(stream, data.seq, data.ackBits);
         }
 
-        internal void ProcessAck(NTUnreliableSendStream stream, ushort seq, uint ackBits)
-        {
-            stream.delivery.ObserveAck(seq, ackBits);
-
-            using var _ = _processAckMarker.Auto();
-            List<int> completed = null;
-
-            try
-            {
-                TryAdoptAck(stream, seq, ref completed);
-                for (int i = 0; i < 32; i++)
-                {
-                    if ((ackBits & (1u << i)) != 0)
-                        TryAdoptAck(stream, (ushort)(seq - 1 - i), ref completed);
-                }
-
-                if (completed != null)
-                    RemovePendingCompleted(stream, completed);
-            }
-            finally
-            {
-                if (completed != null)
-                    ListPool<int>.Destroy(completed);
-            }
-        }
-
-        private static void RemovePendingCompleted(NTUnreliableSendStream stream, List<int> completed)
-        {
-            if (completed.Count == 0)
-                return;
-
-            var flags = stream.ackCompleted;
-            for (int i = 0; i < completed.Count; i++)
-                flags[completed[i]] = true;
-
-            var pending = stream.pending;
-            int writeIndex = 0;
-            for (int readIndex = 0; readIndex < pending.Count; readIndex++)
-            {
-                var nt = pending[readIndex];
-                int index = nt is null ? -1 : nt.registration.GetIndex(stream.asServer);
-                if (index >= 0 && index < flags.Length && flags[index])
-                {
-                    stream.pendingByIndex[index] = false;
-                    continue;
-                }
-
-                pending[writeIndex++] = nt;
-            }
-
-            if (writeIndex < pending.Count)
-                pending.RemoveRange(writeIndex, pending.Count - writeIndex);
-
-            for (int i = 0; i < completed.Count; i++)
-                flags[completed[i]] = false;
-        }
-
-        private void TryAdoptAck(NTUnreliableSendStream stream, ushort seq, ref List<int> completed)
-        {
-            ref var slot = ref stream.delivery.ring[seq % NTUnreliable.RING_SIZE];
-            if (!slot.used || slot.seq != seq || slot.acked)
-                return;
-
-            slot.acked = true;
-
-            // Fan-out streams adopt anchors at a fixed delay after the anchor tick instead of on
-            // arrival: every peer whose ack landed inside the window switches on the same tick,
-            // so their baselines (and therefore their packets) stay identical.
-            // The deferred record takes over the slot entries, since the ring may wrap first.
-            if (slot.anchor && stream.asServer)
-            {
-                stream.delivery.ObserveLag(_currentTick, slot.tick);
-
-                // Adopted before its ack arrived: the ack now confirms delivery, so transforms
-                // whose final state it carried can complete.
-                if (slot.optimistic && (stream.leader != _global || slot.patch))
-                    CompleteAdopted(stream, slot.entries, ref completed);
-
-                NTSharedEntries.Release(slot.entries);
-                slot.entries = null;
-                return;
-            }
-
-            // A global fan-out peer takes the shared packets' baselines from the shared stream; only
-            // its own patch packets carry state it adopts itself.
-            if (stream.leader == _global && _global != null)
-            {
-                if (!slot.patch)
-                {
-                    NTSharedEntries.Release(slot.entries);
-                    slot.entries = null;
-                    return;
-                }
-            }
-            // First-baseline adoption is per-peer state: split the peer from its leader or followers.
-            else if (slot.entries is not NTSharedEntries { hasAbsolute: false })
-                sendGroups.Detach(stream);
-
-            AdoptEntries(stream, slot.entries, slot.order, slot.anchor, true, ref completed);
-            slot.entries = null;
-        }
-
-        private void AdoptDeferredAnchors(NTUnreliableSendStream stream)
-        {
-            var deferred = stream.delivery.deferredAnchors;
-            if (deferred.Count == 0)
-                return;
-
-            List<int> completed = null;
-
-            try
-            {
-                int writeIndex = 0;
-                for (int i = 0; i < deferred.Count; i++)
-                {
-                    var anchor = deferred[i];
-                    if ((short)(_currentTick - anchor.tick) < _anchorAdoptDelay)
-                    {
-                        deferred[writeIndex++] = anchor;
-                        continue;
-                    }
-
-                    switch (stream.delivery.Decide(anchor.seq))
-                    {
-                        case NTAnchorDecision.Lost:
-                            NTSharedEntries.Release(anchor.entries);
-                            break;
-                        case NTAnchorDecision.Acked:
-                            AdoptEntries(stream, anchor.entries, anchor.order, true, true, ref completed);
-                            break;
-                        default:
-                            stream.delivery.MarkOptimistic(anchor.seq);
-                            AdoptEntries(stream, anchor.entries, anchor.order, true, false, ref completed);
-                            break;
-                    }
-                }
-
-                deferred.RemoveRange(writeIndex, deferred.Count - writeIndex);
-
-                if (completed != null)
-                    RemovePendingCompleted(stream, completed);
-            }
-            finally
-            {
-                if (completed != null)
-                    ListPool<int>.Destroy(completed);
-            }
-        }
-
-        private static bool CanComplete(NTUnreliableSendStream state, in NTUnreliableEntry entry, NetworkTransform nt,
-            int index)
-        {
-            bool restSettled = !nt.hasSyncStrategy ||
-                               state.adaptiveByIndex[index] is not { } lastWrite ||
-                               (lastWrite.restConfirmed && lastWrite.redundancy == 0);
-            return entry.genEpoch == nt.sendGenEpoch && entry.revision == nt.capturedRevision && restSettled;
-        }
-
-        // Completes transforms whose optimistically adopted baseline is the acknowledged entry.
-        private void CompleteAdopted(NTUnreliableSendStream stream, List<NTUnreliableEntry> list,
-            ref List<int> completed)
-        {
-            if (list == null)
-                return;
-
-            var state = stream.leader == _global && _global != null ? stream : stream.leader ?? stream;
-            int start = completed?.Count ?? 0;
-
-            for (int i = 0; i < list.Count; i++)
-            {
-                var entry = list[i];
-                var nt = entry.transform;
-                if (!IsLive(nt) || !nt.registration.id.Equals(entry.nid) || entry.life != nt.registration.life)
-                    continue;
-
-                int index = nt.registration.GetIndex(stream.asServer);
-                if (index < 0 || index >= state.baselines.Length)
-                    continue;
-
-                ref var baseline = ref state.baselines[index];
-                if (!baseline.has || baseline.tick != entry.tick || baseline.revision != entry.revision ||
-                    !state.pendingByIndex[index] || !CanComplete(state, entry, nt, index))
-                    continue;
-
-                completed ??= ListPool<int>.Instantiate();
-                completed.Add(index);
-            }
-
-            // Removing pending transforms is per-peer state.
-            if (completed != null && completed.Count > start && stream.leader != _global)
-                sendGroups.Detach(stream);
-        }
-
-        // Whether adopting these entries with completion would change the pending set.
-        private static bool AnyCompletes(NTUnreliableSendStream state, List<NTUnreliableEntry> list)
-        {
-            for (int i = 0; i < list.Count; i++)
-            {
-                var entry = list[i];
-                var nt = entry.transform;
-                if (nt is null || nt.registration.GetIndex(state.asServer) < 0 || !nt.registration.id.Equals(entry.nid))
-                    continue;
-
-                int index = nt.registration.GetIndex(state.asServer);
-                if (index < state.pendingByIndex.Length && state.pendingByIndex[index] &&
-                    CanComplete(state, entry, nt, index))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private void AdoptEntries(NTUnreliableSendStream stream, List<NTUnreliableEntry> list, uint order, bool anchor,
-            bool allowComplete, ref List<int> completed, List<NetworkID> excluded = null)
-        {
-            // Off-anchor packets only establish first baselines, and those entries are absolute.
-            int count = anchor || list is not NTSharedEntries { hasAbsolute: false } ? list.Count : 0;
-            for (int i = 0; i < count; i++)
-            {
-                var entry = list[i];
-                if (excluded != null && excluded.Contains(entry.nid))
-                    continue;
-
-                var nt = entry.transform;
-                if (!IsLive(nt) || !nt.registration.id.Equals(entry.nid))
-                {
-                    if (!TryGetRegisteredTransform(entry.nid, out nt))
-                        continue;
-                }
-
-                // Entries of an earlier registration (pooled respawn, or another instance under
-                // the same id) never become baselines of the current one.
-                if (entry.transform is not null && (!ReferenceEquals(entry.transform, nt) || entry.life != nt.registration.life))
-                    continue;
-
-                // ACK slots are processed newest-first. Once a newer state for this transform was
-                // adopted, older retransmissions cannot improve its baseline or complete a newer
-                // revision, so skip the registration/generation work entirely.
-                int index = nt.registration.GetIndex(stream.asServer);
-                ref var currentBaseline = ref stream.baselines[index];
-                // Ticks order adoptions in any peer's packet numbering (follower state is copied
-                // between peers); the packet order only breaks ties within a tick.
-                if (currentBaseline.has && ((short)(entry.tick - currentBaseline.tick) < 0 ||
-                                            (entry.tick == currentBaseline.tick && order <= currentBaseline.order)))
-                    continue;
-
-                // Only anchor packets move an established baseline, even when an off-anchor packet
-                // already carries the current revision: every peer then holds the same baseline tick
-                // and the per-peer share keys converge.
-                if (currentBaseline.has && !anchor)
-                    continue;
-
-                uint expectedEpoch = stream.generationOverrides.Count > 0 &&
-                                     stream.generationOverrides.TryGetValue(entry.nid, out var generation)
-                    ? generation.epoch
-                    : nt.sendGenEpoch;
-
-                bool restSettled = !nt.hasSyncStrategy ||
-                                   stream.adaptiveByIndex[index] is not { } lastWrite ||
-                                   (lastWrite.restConfirmed && lastWrite.redundancy == 0);
-
-                bool completes = entry.genEpoch == expectedEpoch && entry.revision == nt.capturedRevision &&
-                                 restSettled;
-
-                if (currentBaseline.hasFloor && (short)(entry.tick - currentBaseline.floorTick) <= 0)
-                    continue;
-
-                if (stream.prevBaselines != null)
-                    stream.prevBaselines[index] = currentBaseline;
-
-                currentBaseline.has = true;
-                currentBaseline.hasFloor = false;
-                currentBaseline.state = entry.state;
-                currentBaseline.velocity = entry.velocity;
-                currentBaseline.tick = entry.tick;
-                currentBaseline.gen = entry.gen;
-                currentBaseline.genEpoch = entry.genEpoch;
-                currentBaseline.revision = entry.revision;
-                currentBaseline.order = order;
-
-                if (completes && allowComplete)
-                {
-                    completed ??= ListPool<int>.Instantiate();
-                    completed.Add(index);
-                }
-            }
-
-            // Once this packet is acknowledged, every state needed for future deltas lives
-            // in stream.baselines. Retaining the packet's full snapshots until ring wrap makes
-            // clean-link memory scale with 64 packets instead of the actual in-flight window.
-            NTSharedEntries.Release(list);
-        }
+        internal void ProcessAck(NTUnreliableSendStream stream, ushort seq, uint ackBits) =>
+            BaselineAdoption.ProcessAck(this, stream, seq, ackBits);
 
         internal void SendInitialState(IReadOnlyList<PlayerID> players, NetworkID id, in NetworkTransformState state,
             byte gen)
@@ -1192,45 +902,9 @@ namespace PurrNet.Modules
 
         // A follower keeps following only if exactly the same anchors become due for it as for its
         // leader this tick; it then drops them, since the leader's adoption already covers it.
-        private bool SameDueAnchors(NTUnreliableSendStream follower, NTUnreliableSendStream leader)
-        {
-            var followerAnchors = follower.delivery.deferredAnchors;
-            var leaderAnchors = leader.delivery.deferredAnchors;
-            int f = 0;
-            int l = 0;
-            while (true)
-            {
-                while (f < followerAnchors.Count &&
-                       (short)(_currentTick - followerAnchors[f].tick) < _anchorAdoptDelay)
-                    f++;
-                while (l < leaderAnchors.Count &&
-                       (short)(_currentTick - leaderAnchors[l].tick) < _anchorAdoptDelay)
-                    l++;
-
-                bool fe = f >= followerAnchors.Count;
-                bool le = l >= leaderAnchors.Count;
-                if (fe || le)
-                    return fe && le;
-
-                var fa = followerAnchors[f];
-                var la = leaderAnchors[l];
-                if (!ReferenceEquals(fa.entries, la.entries))
-                    return false;
-
-                var fd = follower.delivery.Decide(fa.seq);
-                var ld = leader.delivery.Decide(la.seq);
-                if (fd != ld && (fd == NTAnchorDecision.Lost || ld == NTAnchorDecision.Lost ||
-                                 AnyCompletes(leader, la.entries)))
-                    return false;
-
-                f++;
-                l++;
-            }
-        }
-
         private void ReplayLeader(PlayerID player, NTUnreliableSendStream stream)
         {
-            stream.delivery.DropDueAnchors(_currentTick, _anchorAdoptDelay);
+            stream.delivery.DropDueAnchors(_currentTick, _adoption.delay);
             stream.tickPackets.Clear();
             stream.lastSendTick = _currentTick;
             stream.hasSent = true;
@@ -1252,33 +926,6 @@ namespace PurrNet.Modules
         internal void ControllerChanged(NetworkTransform nt) =>
             _fanout.ForgetDemotion(nt.registration.GetIndex(_asServer));
 
-        private float[] _ackLags = new float[16];
-
-        // Every peer adopts a sent anchor at the same delay. Waiting for the median ack lag means
-        // most acks (and so most losses) are known by then; the rest adopt optimistically.
-        private void UpdateAnchorAdoptDelay()
-        {
-            int count = 0;
-            foreach (var stream in sendGroups.Values)
-            {
-                float lag = stream.delivery.anchorAckLag;
-                if (lag <= 0)
-                    continue;
-                if (count == _ackLags.Length)
-                    System.Array.Resize(ref _ackLags, count * 2);
-                int j = count++;
-                for (; j > 0 && _ackLags[j - 1] > lag; j--)
-                    _ackLags[j] = _ackLags[j - 1];
-                _ackLags[j] = lag;
-            }
-
-            if (count == 0)
-                return;
-
-            float median = _ackLags[(count - 1) / 2];
-            _anchorAdoptDelay = System.Math.Clamp((int)System.Math.Ceiling(median) + 1, 2, NTUnreliable.ANCHOR_REFRESH_AGE);
-        }
-
         private void SendStatesShared(PlayerID player, PlayerID localPlayer)
         {
             var stream = PrepareSendStream(player, localPlayer);
@@ -1290,7 +937,7 @@ namespace PurrNet.Modules
             stream.tickOrigin = null;
             stream.tickShareable = true;
 
-            AdoptDeferredAnchors(stream);
+            _adoption.AdoptDeferredAnchors(this, stream);
             if (stream.pending.Count == 0)
                 return;
 
@@ -1812,7 +1459,7 @@ namespace PurrNet.Modules
             uint localTick = _manager.tickModule.localTick;
             _currentTick = (ushort)localTick;
             if (_asServer)
-                UpdateAnchorAdoptDelay();
+                _adoption.UpdateDelay(in sendGroups);
 
             _receiver.RenderAdaptiveStates(localTick);
 
@@ -1858,7 +1505,7 @@ namespace PurrNet.Modules
                 // leader adopts, so they copy the pre-adoption state.
                 foreach (var stream in sendGroups.Values)
                 {
-                    if (stream.leader != null && !SameDueAnchors(stream, stream.leader))
+                    if (stream.leader != null && !_adoption.SameDueAnchors(_currentTick, stream, stream.leader))
                         sendGroups.MaterializeFollower(stream);
                 }
 
