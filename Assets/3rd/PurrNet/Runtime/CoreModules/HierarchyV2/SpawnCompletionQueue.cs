@@ -17,12 +17,14 @@ namespace PurrNet.Modules
 
         private HashSet<NetworkIdentity> _pending = new();
         private HashSet<NetworkIdentity> _draining = new();
+        private readonly HashSet<NetworkIdentity> _notified = new();
 
         // Shared with AsyncObserverTracker so a visibility change can still revoke
         // a Ready transaction up to the moment its finish is grouped for sending.
         private readonly List<SpawnID> _finishes;
         private readonly Dictionary<SpawnID, List<PlayerID>> _targets = new();
         private readonly List<SpawnID> _order = new();
+        private bool _flushingFinishes;
 
         public SpawnCompletionQueue(SceneID sceneId, IPlayerBroadcaster players, AsyncObserverTracker asyncObservers,
             List<SpawnID> finishes, Action<NetworkIdentity, bool> completeLocal)
@@ -43,32 +45,41 @@ namespace PurrNet.Modules
         {
             _pending.Remove(identity);
             _draining.Remove(identity);
+            _notified.Remove(identity);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CompleteBeforeDespawn(NetworkIdentity identity, bool isHost)
         {
-            if (_pending.Remove(identity) && identity && identity.isSpawned)
+            if (!_pending.Remove(identity))
+                return;
+
+            _notified.Remove(identity);
+            if (identity && identity.isSpawned)
                 _completeLocal(identity, isHost);
         }
 
         public void NotifySent()
         {
-            if (_pending.Count == 0)
+            // A failed FinishSpawn leaves the local spawns pending until the next flush.
+            if (_pending.Count == _notified.Count)
                 return;
 
-            var snapshot = ListPool<NetworkIdentity>.Instantiate();
-            snapshot.AddRange(_pending);
-
-            for (var i = 0; i < snapshot.Count; i++)
+            var snapshot = ListPool<NetworkIdentity>.Instantiate(_pending.Count);
+            try
             {
-                var nid = snapshot[i];
-                if (!nid || !nid.isSpawned)
-                    continue;
-                nid.TriggerOnSpawnSent();
+                snapshot.AddRange(_pending);
+                for (var i = 0; i < snapshot.Count; i++)
+                {
+                    var nid = snapshot[i];
+                    if (nid && nid.isSpawned && _pending.Contains(nid) && _notified.Add(nid))
+                        nid.TriggerOnSpawnSent();
+                }
             }
-
-            ListPool<NetworkIdentity>.Destroy(snapshot);
+            finally
+            {
+                ListPool<NetworkIdentity>.Destroy(snapshot);
+            }
         }
 
         public void FlushLocal(bool isHost)
@@ -77,6 +88,7 @@ namespace PurrNet.Modules
             var current = _pending;
             _pending = _draining;
             _draining = current;
+            _notified.Clear();
 
             foreach (var identity in current)
             {
@@ -92,40 +104,95 @@ namespace PurrNet.Modules
 
         public void FlushFinishes(bool asServer)
         {
-            if (_finishes.Count == 0)
+            int count = _finishes.Count;
+            if (count == 0 || _flushingFinishes)
                 return;
 
-            if (!asServer)
+            _flushingFinishes = true;
+            try
             {
-                if (_finishes.Count == 1)
-                {
-                    _players.SendToServer(new FinishSpawnPacket
-                    {
-                        sceneId = _sceneId,
-                        packetIdx = _finishes[0]
-                    });
-                }
+                if (asServer)
+                    FlushServer(count);
                 else
-                {
-                    using var ids = DisposableList<SpawnID>.Create(_finishes.Count);
-                    for (var i = 0; i < _finishes.Count; i++)
-                        ids.Add(_finishes[i]);
+                    FlushClient(count);
 
-                    _players.SendToServer(new FinishSpawnPacketBatch
-                    {
-                        sceneId = _sceneId,
-                        packetIds = ids
-                    });
-                }
+                // A synchronous send can append work for the next flush.
+                _finishes.RemoveRange(0, count);
+            }
+            finally
+            {
+                _flushingFinishes = false;
+            }
+        }
 
-                _finishes.Clear();
+        private void FlushClient(int count)
+        {
+            if (count == 1)
+            {
+                _players.SendToServer(FinishPacket(_finishes[0]));
                 return;
             }
 
-            for (var i = 0; i < _finishes.Count; i++)
+            using var ids = DisposableList<SpawnID>.Create(count);
+            for (int i = 0; i < count; i++)
+                ids.Add(_finishes[i]);
+
+            _players.SendToServer(new FinishSpawnPacketBatch { sceneId = _sceneId, packetIds = ids });
+        }
+
+        private void FlushServer(int count)
+        {
+            int sent = 0;
+            try
             {
-                var toComplete = _finishes[i];
-                var key = toComplete.WithTarget(default);
+                // One finish needs neither a grouping table nor a rented recipient list.
+                if (count == 1)
+                {
+                    var id = _finishes[0];
+                    _asyncObservers.BeginFinish(id);
+                    _players.Send(id.target, FinishPacket(id.WithTarget(default)));
+                    return;
+                }
+
+                GroupFinishes(count);
+                while (sent < _order.Count)
+                {
+                    // Only adjacent keys with the same ordered recipients can share a packet.
+                    var targets = _targets[_order[sent]];
+                    int end = sent + 1;
+                    while (end < _order.Count && PlayerListsEqual(targets, _targets[_order[end]]))
+                        end++;
+
+                    SendGroup(sent, end, targets);
+                    sent = end;
+                }
+            }
+            catch
+            {
+                RetainUnsent(count, sent);
+                throw;
+            }
+            finally
+            {
+                _asyncObservers.EndFinishBatch();
+                if (_targets.Count > 0)
+                {
+                    foreach (var targets in _targets.Values)
+                        ListPool<PlayerID>.Destroy(targets);
+                    _targets.Clear();
+                    _order.Clear();
+                }
+            }
+        }
+
+        private FinishSpawnPacket FinishPacket(SpawnID id) => new() { sceneId = _sceneId, packetIdx = id };
+
+        private void GroupFinishes(int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var id = _finishes[i];
+                var key = id.WithTarget(default);
                 if (!_targets.TryGetValue(key, out var targets))
                 {
                     targets = ListPool<PlayerID>.Instantiate();
@@ -133,81 +200,55 @@ namespace PurrNet.Modules
                     _order.Add(key);
                 }
 
-                targets.Add(toComplete.target);
-
-                _asyncObservers.MarkFinished(toComplete);
+                targets.Add(id.target);
+                _asyncObservers.BeginFinish(id);
             }
+        }
 
-            if (_order.Count == 1)
+        private void SendGroup(int start, int end, List<PlayerID> targets)
+        {
+            if (end == start + 1)
             {
-                var key = _order[0];
-                var targets = _targets[key];
-                var packet = new FinishSpawnPacket
-                {
-                    sceneId = _sceneId,
-                    packetIdx = key
-                };
-
+                var packet = FinishPacket(_order[start]);
                 if (targets.Count == 1)
                     _players.Send(targets[0], packet);
                 else
                     _players.Send(targets, packet);
-                ListPool<PlayerID>.Destroy(targets);
+                return;
             }
+
+            using var ids = DisposableList<SpawnID>.Create(end - start);
+            for (int i = start; i < end; i++)
+                ids.Add(_order[i]);
+
+            var batch = new FinishSpawnPacketBatch { sceneId = _sceneId, packetIds = ids };
+            if (targets.Count == 1)
+                _players.Send(targets[0], batch);
             else
+                _players.Send(targets, batch);
+        }
+
+        private void RetainUnsent(int count, int sent)
+        {
+            // One key can occur at multiple positions in the original queue. Remove
+            // successful keys from the lookup before compacting the original prefix.
+            for (int i = 0; i < sent; i++)
             {
-                // Batch consecutive keys targeting the exact same player set into one FinishSpawnPacketBatch.
-                int i = 0;
-                while (i < _order.Count)
-                {
-                    var firstTargets = _targets[_order[i]];
-                    int runEnd = i + 1;
-                    while (runEnd < _order.Count &&
-                           PlayerListsEqual(firstTargets, _targets[_order[runEnd]]))
-                    {
-                        runEnd++;
-                    }
-
-                    int runLen = runEnd - i;
-                    if (runLen == 1)
-                    {
-                        var packet = new FinishSpawnPacket
-                        {
-                            sceneId = _sceneId,
-                            packetIdx = _order[i]
-                        };
-                        if (firstTargets.Count == 1)
-                            _players.Send(firstTargets[0], packet);
-                        else
-                            _players.Send(firstTargets, packet);
-                    }
-                    else
-                    {
-                        using var ids = DisposableList<SpawnID>.Create(runLen);
-                        for (int k = i; k < runEnd; k++)
-                            ids.Add(_order[k]);
-
-                        var batch = new FinishSpawnPacketBatch
-                        {
-                            sceneId = _sceneId,
-                            packetIds = ids
-                        };
-                        if (firstTargets.Count == 1)
-                            _players.Send(firstTargets[0], batch);
-                        else
-                            _players.Send(firstTargets, batch);
-                    }
-
-                    for (int k = i; k < runEnd; k++)
-                        ListPool<PlayerID>.Destroy(_targets[_order[k]]);
-
-                    i = runEnd;
-                }
+                if (_targets.Remove(_order[i], out var targets))
+                    ListPool<PlayerID>.Destroy(targets);
             }
 
-            _targets.Clear();
-            _order.Clear();
-            _finishes.Clear();
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var id = _finishes[i];
+                if (sent > 0 && !_targets.ContainsKey(id.WithTarget(default)))
+                    continue;
+
+                if (_asyncObservers.TryRestoreFinish(id))
+                    _finishes[kept++] = id;
+            }
+            _finishes.RemoveRange(kept, count - kept);
         }
 
         private static bool PlayerListsEqual(List<PlayerID> a, List<PlayerID> b)

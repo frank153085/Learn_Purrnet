@@ -93,7 +93,8 @@ namespace PurrNet.Tests
             CollectionAssert.AreEqual(new[] { Id }, _finishes);
             Assert.IsTrue(_tracker.HasActive);
             Assert.IsFalse(_tracker.IsPending(Id));
-            _tracker.MarkFinished(Id);
+            _tracker.BeginFinish(Id);
+            _tracker.EndFinishBatch();
             Assert.IsFalse(_tracker.HasActive);
             Assert.IsTrue(_root.IsObserver(Player));
             Assert.IsFalse(_child.pendingObserverStorageAllocated);

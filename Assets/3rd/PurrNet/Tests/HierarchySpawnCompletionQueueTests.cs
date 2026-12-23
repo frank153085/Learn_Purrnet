@@ -15,6 +15,12 @@ namespace PurrNet.Tests
         private static readonly PlayerID A = new(1, false);
         private static readonly PlayerID B = new(2, false);
 
+        private sealed class SpawnProbe : NetworkIdentity
+        {
+            public int notifications;
+            protected override void OnSpawnSent() => notifications++;
+        }
+
         private sealed class Recorder : IPlayerBroadcaster
         {
             public readonly List<(string target, SpawnID[] ids)> packets = new();
@@ -160,6 +166,176 @@ namespace PurrNet.Tests
             _queue.FlushFinishes(true);
             Assert.AreEqual(1, _recorder.packets.Count);
             AssertPacket(0, "2,2,1", Id(1));
+        }
+
+        [Test]
+        public void ServerRetriesKeepTheOriginalRecipientsAfterRepeatedFailures()
+        {
+            _queue.EnqueueFinish(Id(1, B));
+            _queue.EnqueueFinish(Id(1, B));
+            _queue.EnqueueFinish(Id(1, A));
+            _recorder.onSend = () => throw new InvalidOperationException("Send failure");
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            _recorder.onSend = null;
+            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true);
+
+            Assert.AreEqual(3, _recorder.packets.Count);
+            for (int i = 0; i < 3; i++)
+                AssertPacket(i, "2,2,1", Id(1));
+        }
+
+        [Test]
+        public void ServerRetriesOnlyFailedAndUnsentGroupsAheadOfNewWork()
+        {
+            foreach (var id in new[] { Id(1, A), Id(2, B), Id(1, B), Id(3, B), Id(4, A, B) })
+                _queue.EnqueueFinish(id);
+
+            _recorder.onSend = () =>
+            {
+                if (_recorder.packets.Count != 2) return;
+                _queue.EnqueueFinish(Id(5, B));
+                throw new InvalidOperationException("Second send failed");
+            };
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.IsTrue(_recorder.lastBatch.isDisposed);
+            _recorder.onSend = null;
+            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true);
+
+            Assert.AreEqual(5, _recorder.packets.Count);
+            AssertPacket(0, "1,2", Id(1));
+            AssertPacket(1, "2", Id(2), Id(3));
+            AssertPacket(2, "2", Id(2), Id(3));
+            AssertPacket(3, "1", Id(4, default, B));
+            AssertPacket(4, "2", Id(5));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void SendCallbackQueuesWorkForTheNextFlush(bool asServer)
+        {
+            _queue.EnqueueFinish(Id(1, A));
+            _recorder.onSend = () =>
+            {
+                _recorder.onSend = null;
+                _queue.EnqueueFinish(Id(2, B));
+                _queue.FlushFinishes(asServer);
+            };
+            _queue.FlushFinishes(asServer);
+            Assert.AreEqual(1, _recorder.packets.Count);
+            _queue.FlushFinishes(asServer);
+            Assert.AreEqual(2, _recorder.packets.Count);
+            AssertPacket(1, asServer ? "2" : "server", asServer ? Id(2) : Id(2, B));
+        }
+
+        [Test]
+        public void SingleAsyncFinishRetriesWithItsOriginalScopeAndCommitsOnSuccess()
+        {
+            var id = Id(7, A, B);
+            Assert.IsTrue(_first.TryAddObserver(A));
+            Assert.IsTrue(_observers.MoveToPending(id, A, new List<NetworkIdentity> { _first }));
+            _observers.MarkSent(id);
+            _observers.ReceiveReady(A, id, true);
+
+            _recorder.onSend = () =>
+            {
+                Assert.IsFalse(_observers.HasActive);
+                if (_recorder.packets.Count == 1)
+                    throw new InvalidOperationException("Send failure");
+            };
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.IsTrue(_observers.HasActive);
+            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true);
+            Assert.IsFalse(_observers.HasActive);
+            Assert.AreEqual(2, _recorder.packets.Count);
+            AssertPacket(0, "1", Id(7, default, B));
+            AssertPacket(1, "1", Id(7, default, B));
+        }
+
+        [Test]
+        public void OnlyUnsentAsyncFinishesRemainCancellableAfterFailure()
+        {
+            var identities = new List<NetworkIdentity> { _first };
+            foreach (var id in new[] { Id(1, A), Id(2, B) })
+            {
+                Assert.IsTrue(_first.TryAddObserver(id.target));
+                Assert.IsTrue(_observers.MoveToPending(id, id.target, identities));
+                _observers.MarkSent(id);
+                _observers.ReceiveReady(id.target, id, true);
+            }
+
+            _recorder.onSend = () =>
+            {
+                Assert.IsFalse(_observers.HasActive);
+                if (_recorder.packets.Count == 2)
+                    throw new InvalidOperationException("Second send failed");
+            };
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.IsTrue(_observers.HasActive);
+            _observers.CancelIntersecting(A, identities);
+            _observers.CancelIntersecting(B, identities);
+            Assert.IsTrue(_first.IsObserver(A));
+            Assert.IsFalse(_first.IsObserver(B));
+            Assert.IsFalse(_observers.HasActive);
+            _queue.FlushFinishes(true);
+            Assert.AreEqual(2, _recorder.packets.Count);
+        }
+
+        [Test]
+        public void ClearingAsyncStateDuringSendDropsStaleRetriesAndKeepsNewWork()
+        {
+            var old = Id(1, A);
+            Assert.IsTrue(_first.TryAddObserver(A));
+            Assert.IsTrue(_observers.MoveToPending(old, A, new List<NetworkIdentity> { _first }));
+            _observers.MarkSent(old);
+            _observers.ReceiveReady(A, old, true);
+            _queue.EnqueueFinish(Id(2, B));
+            _queue.EnqueueFinish(old);
+
+            _recorder.onSend = () =>
+            {
+                _observers.Clear();
+                _queue.EnqueueFinish(Id(3, A));
+                throw new InvalidOperationException("Send interrupted by shutdown");
+            };
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.IsFalse(_observers.HasActive);
+            _recorder.onSend = null;
+            _queue.FlushFinishes(true);
+
+            Assert.AreEqual(3, _recorder.packets.Count);
+            AssertPacket(0, "1,1", Id(1));
+            AssertPacket(1, "2", Id(2));
+            AssertPacket(2, "1", Id(3));
+        }
+
+        [Test]
+        public void RetryingFinishOnlyNotifiesNewLocalSpawns()
+        {
+            var original = _go.AddComponent<SpawnProbe>();
+            var added = _go.AddComponent<SpawnProbe>();
+            original.SetIsSpawned(true, true);
+            added.SetIsSpawned(true, true);
+            _queue.EnqueueLocal(original);
+            _queue.EnqueueFinish(Id(1, A));
+            _queue.NotifySent();
+            _recorder.onSend = () => throw new InvalidOperationException("Send failure");
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+
+            _recorder.onSend = null;
+            _queue.EnqueueLocal(added);
+            _queue.NotifySent();
+            _queue.FlushFinishes(true);
+            _queue.FlushLocal(false);
+            Assert.AreEqual(1, original.notifications);
+            Assert.AreEqual(1, added.notifications);
+            Assert.AreEqual(2, _completed.Count);
+            _queue.EnqueueLocal(original);
+            _queue.NotifySent();
+            Assert.AreEqual(2, original.notifications);
         }
 
         [TestCase(true)]

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using PurrNet.Logging;
 using PurrNet.Pooling;
 using UnityEngine;
@@ -8,7 +7,7 @@ using UnityEngine;
 namespace PurrNet.Modules
 {
     // Server-side Ready handshake. Ownership of each transaction moves from pending
-    // to ready before callbacks run, then ends when FinishSpawn is batched or cancelled.
+    // to ready before callbacks run, then ends when FinishSpawn succeeds or is cancelled.
     [DontPack]
     internal sealed class AsyncObserverTracker
     {
@@ -21,6 +20,8 @@ namespace PurrNet.Modules
 
         private readonly Dictionary<SpawnID, Transaction> _pending = new();
         private readonly Dictionary<SpawnID, Transaction> _ready = new();
+        private Dictionary<SpawnID, Transaction> _sending;
+        private bool _discardSending;
         private readonly HashSet<(PlayerID player, NetworkID root)> _failedRoots = new();
         private NetworkID _rootFilter;
         private Predicate<(PlayerID player, NetworkID root)> _rootPredicate;
@@ -69,11 +70,32 @@ namespace PurrNet.Modules
                 pending.sent = true;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void MarkFinished(in SpawnID id)
+        // Grouped finishes are no longer cancellable during synchronous Send callbacks.
+        // Retain the transaction until Send returns so a failed group can be cancelled again.
+        public void BeginFinish(in SpawnID id)
         {
-            if (_ready.Count > 0)
-                _ready.Remove(id);
+            if (_ready.Count > 0 && _ready.Remove(id, out var ready))
+                (_sending ??= new())[id] = ready;
+        }
+
+        public bool TryRestoreFinish(in SpawnID id)
+        {
+            if (_sending == null || !_sending.TryGetValue(id, out var ready))
+                return true; // Ordinary synchronous finish.
+
+            // Clear can run inside Send during shutdown or migration. The old identities
+            // may have been reused already. Discard every occurrence of this old ID.
+            if (_discardSending)
+                return false;
+
+            _ready.TryAdd(id, ready);
+            return true;
+        }
+
+        public void EndFinishBatch()
+        {
+            _sending?.Clear();
+            _discardSending = false;
         }
 
         public bool MoveToPending(SpawnID spawnId, PlayerID player, List<NetworkIdentity> identities)
@@ -386,6 +408,7 @@ namespace PurrNet.Modules
                 }
             }
             _ready.Clear();
+            _discardSending = _sending is { Count: > 0 };
 
             foreach (var failed in _failedRoots)
             {
