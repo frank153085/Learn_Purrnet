@@ -327,9 +327,9 @@ namespace PurrNet
             if (!_trs)
                 return;
 
-            if (_wasOnSpawnedCalled)
+            if (_control.spawned)
             {
-                if (_cachedIsController)
+                if (_control.isLocal)
                 {
                     ForceSync();
                 }
@@ -350,7 +350,7 @@ namespace PurrNet
             InvalidateLatest();
             _resting = false;
             CacheCurrentPose();
-            ReCacheIsController();
+            _control.Refresh(this);
             ResolvePositionTransform();
 
             float sendDelta = networkManager.tickModule.tickDelta;
@@ -405,27 +405,12 @@ namespace PurrNet
             OnOwnerChanged(ownerId, ownerId, isServer);
         }
 
-        private bool _cachedIsController;
+        private ControlState _control;
 
         protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
         {
-            _cachedConnectedOwner = hasConnectedOwner;
-            ReCacheIsController();
-            BumpSendGen();
-            registration.server?.ControllerChanged(this);
-
-            if (asServer)
-                ResetUnreliableRecvState();
-
-            if (!enabled)
-            {
-                return;
-            }
-
-            if (!_wasOnSpawnedCalled)
-                return;
-
-            if (!_ownerAuth)
+            _control.ChangeOwner(this, asServer);
+            if (!enabled || !_control.spawned || !_ownerAuth)
                 return;
 
             if (asServer)
@@ -445,23 +430,9 @@ namespace PurrNet
             }
         }
 
-        private void ReCacheIsController()
-        {
-            var wasController = _cachedIsController;
-            _cachedIsController = IsController(_ownerAuth);
-            if (wasController != _cachedIsController)
-                OnIsControlledChanged(_cachedIsController);
-        }
-
-        private bool _wasOnSpawnedCalled;
-
         protected override void OnSpawned(bool asServer)
         {
-            var wasController = _cachedIsController;
-            _cachedIsController = IsController(_ownerAuth);
-            if (wasController != _cachedIsController)
-                OnIsControlledChanged(_cachedIsController);
-            _wasOnSpawnedCalled = true;
+            _control.Spawn(this);
 
             if (!networkManager.TryGetModule<NetworkTransformFactory>(asServer, out var factory))
                 return;
@@ -480,7 +451,7 @@ namespace PurrNet
 
         protected override void OnDespawned(bool asServer)
         {
-            _wasOnSpawnedCalled = false;
+            _control.Despawn();
             ReleaseUnreliableHistory();
 
             if (!networkManager.TryGetModule<NetworkTransformFactory>(asServer, out var factory))
@@ -583,7 +554,7 @@ namespace PurrNet
         /// </summary>
         public void ForceSync()
         {
-            if (!_cachedIsController)
+            if (!_control.isLocal)
                 return;
 
             BumpSendGen();
@@ -653,7 +624,7 @@ namespace PurrNet
             if (!_receive.AdoptGeneration(gen))
                 return;
 
-            if (hasSyncStrategy && !_cachedIsController && _receive.hasLivePose)
+            if (hasSyncStrategy && !_control.isLocal && _receive.hasLivePose)
             {
                 // Teleporting to the new owner's render-delayed pose would bake a rewind into
                 // the relayed stream; keep rendering from the current pose instead. The stream
@@ -681,7 +652,7 @@ namespace PurrNet
                 return false;
 
             // Adopting on the controller would briefly replace the outgoing capture with a stale pose.
-            if (_cachedIsController)
+            if (_control.isLocal)
                 return true;
 
             AdoptState(state);
@@ -699,7 +670,7 @@ namespace PurrNet
 #if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
         private void LateFixedUpdate()
         {
-            if (!isSpawned || _cachedIsController)
+            if (!isSpawned || _control.isLocal)
                 return;
 
             _observerPose.Stabilize(this);
@@ -713,30 +684,8 @@ namespace PurrNet
             if (_adaptiveDebugDump && _trs)
             {
                 var wp = _trs.position;
-                DebugDumpLine($"frame,time={Time.unscaledTime:F4},controller={_cachedIsController}," +
+                DebugDumpLine($"frame,time={Time.unscaledTime:F4},controller={_control.isLocal}," +
                               $"pos={wp.x:F4}|{wp.y:F4}|{wp.z:F4}");
-            }
-        }
-
-        private void OnIsControlledChanged(bool isController)
-        {
-            _resting = false;
-            InvalidateLatest();
-            _playback.Wake();
-
-            if (isController)
-            {
-                _receive.hasLivePose = true;
-                // The receive pipeline is inert while controlling; stale anchors and history
-                // must not survive into a later return to observer rendering.
-                ResetUnreliableRecvState();
-            }
-            else
-            {
-                _send.latest.data = GetCurrentTransformData();
-                _send.RefreshLatestFrame(_trs.parent, _syncParent);
-                TeleportToData(_send.latest.data);
-                CacheCurrentPose();
             }
         }
 
@@ -760,7 +709,7 @@ namespace PurrNet
             if (!isSpawned)
                 return;
 
-            bool isLocalController = _cachedIsController;
+            bool isLocalController = _control.isLocal;
 
             if (!isLocalController)
             {
@@ -876,7 +825,7 @@ namespace PurrNet
             if (_isIgnoringParentChanges)
                 return;
 
-            if (_cachedIsController)
+            if (_control.isLocal)
             {
                 _send.latest.data = GetCurrentTransformData();
                 _send.RefreshLatestFrame(_trs.parent, _syncParent);
@@ -975,7 +924,7 @@ namespace PurrNet
 
         [NonSerialized] private NetworkTransformPlayback _playback;
 
-        internal bool needsAdaptiveRender => hasSyncStrategy && !_cachedIsController && _playback.needsRender;
+        internal bool needsAdaptiveRender => hasSyncStrategy && !_control.isLocal && _playback.needsRender;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetAdaptiveAnchor(in NetworkTransformState state, in NetworkTransformVelocity velocity)
@@ -1030,13 +979,13 @@ namespace PurrNet
         internal void DebugDumpLine(string line)
         {
             if (_adaptiveDebugDump)
-                _debug.Write(this, _cachedIsController, line);
+                _debug.Write(this, _control.isLocal, line);
         }
 
         internal bool TryTickAdaptiveRender(uint localTick, ushort vouchedTick, bool hasVouched,
             out NetworkTransformState state)
         {
-            if (!hasSyncStrategy || _cachedIsController)
+            if (!hasSyncStrategy || _control.isLocal)
             {
                 state = default;
                 return false;
@@ -1517,7 +1466,7 @@ namespace PurrNet
         internal bool TryApplyUnreliableState(in NetworkTransformState state, byte gen, long packetOrder,
             ushort senderTick, NetworkIdentity frameParent, bool isAbsolute)
         {
-            if (_cachedIsController)
+            if (_control.isLocal)
                 return true;
 
             if (!_receive.AcceptGeneration(gen, isAbsolute))
@@ -1588,26 +1537,16 @@ namespace PurrNet
             return true;
         }
 
-        private bool _cachedConnectedOwner;
-
-        internal bool HasRemoteController => _ownerAuth && _cachedConnectedOwner;
+        internal bool HasRemoteController => _ownerAuth && _control.ownerConnected;
 
         protected override void OnOwnerDisconnected(PlayerID ownerId)
         {
-            _cachedConnectedOwner = false;
-            BumpSendGen();
-            registration.server?.ControllerChanged(this);
-            if (isServer)
-                ResetUnreliableRecvState();
-            var wasController = _cachedIsController;
-            _cachedIsController = IsController(_ownerAuth);
-            if (wasController != _cachedIsController)
-                OnIsControlledChanged(_cachedIsController);
+            _control.Disconnect(this);
         }
 
         public bool IsControlling(PlayerID player, bool asServer)
         {
-            if (!_ownerAuth || !_cachedConnectedOwner)
+            if (!_ownerAuth || !_control.ownerConnected)
                 return asServer;
 
             if (player == owner)

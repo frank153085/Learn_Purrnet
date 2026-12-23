@@ -88,17 +88,17 @@ namespace PurrNet.Tests
             _nt.SetID(new NetworkID(26));
             _client.Register(_nt);
             var stream = new NTUnreliableSendStream();
-            stream.EnsureBaselineCapacity(1);
+            stream.slots.EnsureCapacity(1);
             QueuePacket(stream, 1);
             _client.Unregister(_nt);
             _client.Register(_nt);
             QueuePacket(stream, 2);
 
             _client.ProcessAck(stream, 1, 0);
-            Assert.IsFalse(stream.baselines[0].has);
+            Assert.IsFalse(stream.slots.baselines[0].has);
             _client.ProcessAck(stream, 2, 0);
-            Assert.IsTrue(stream.baselines[0].has);
-            Assert.AreEqual(2, stream.baselines[0].tick);
+            Assert.IsTrue(stream.slots.baselines[0].has);
+            Assert.AreEqual(2, stream.slots.baselines[0].tick);
         }
 
         private void QueuePacket(NTUnreliableSendStream stream, ushort seq)

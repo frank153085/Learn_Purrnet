@@ -37,7 +37,7 @@ namespace PurrNet.Modules
                 int count = record.entries.Count;
                 int words = record.words;
                 int row = slot * words;
-                bool anyOverride = peer.overrides.Count > 0;
+                bool anyOverride = peer.slots.overrideCount > 0;
                 long budgetBits = peer.budgetBits;
 
                 for (int w = 0; w < words; w++)
@@ -51,7 +51,7 @@ namespace PurrNet.Modules
                             break;
 
                         ref var entryRef = ref refs[e];
-                        if (anyOverride && peer.IsOverridden(entryRef.index))
+                        if (anyOverride && peer.slots.IsOverridden(entryRef.index))
                             continue;
 
                         bool sameDist = !entryRef.absolute && entryRef.dist == _lastDist;

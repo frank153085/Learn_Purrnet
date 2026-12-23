@@ -21,16 +21,16 @@ namespace PurrNet.Tests
             _transform.SetSyncStrategy(new NetworkTransformSyncStrategy { breakRedundancy = 3 });
             _stream = new NTUnreliableSendStream();
             _peer = new NTUnreliableSendStream();
-            _stream.EnsureBaselineCapacity(1);
-            _peer.EnsureBaselineCapacity(1);
+            _stream.slots.EnsureCapacity(1);
+            _peer.slots.EnsureCapacity(1);
             _lastWrite = null;
         }
 
         [TearDown]
         public void TearDown()
         {
-            _stream.ReleaseAdaptive();
-            _peer.ReleaseAdaptive();
+            _stream.slots.ReleaseAdaptive();
+            _peer.slots.ReleaseAdaptive();
             Object.DestroyImmediate(_transform.gameObject);
         }
 

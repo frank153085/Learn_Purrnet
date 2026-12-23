@@ -534,9 +534,9 @@ namespace PurrNet.Modules
                     clientHasVouched = true;
                 }
 
-                for (var i = 0; i < _module._networkTransforms.Count; i++)
+                for (var i = 0; i < _module._registry.Count; i++)
                 {
-                    var nt = _module._networkTransforms[i];
+                    var nt = _module._registry[i];
                     if (!_module.IsLive(nt) || !nt.needsAdaptiveRender)
                         continue;
 

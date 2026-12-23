@@ -57,7 +57,7 @@ namespace PurrNet.Tests
         {
             _module.Register(_nt);
             var peer = Peer(1);
-            peer.prevBaselines = new NTBaselineSlot[peer.baselines.Length];
+            peer.slots.TrackPrevious();
             for (int i = 1; i < ushort.MaxValue; i++)
                 peer.delivery.Advance();
             var last = Queue(peer, ushort.MaxValue, anchor: true);
@@ -66,22 +66,22 @@ namespace PurrNet.Tests
             Assert.AreEqual(0, first.seq);
 
             _module.ProcessAck(peer, first.seq, 1);
-            Assert.IsTrue(peer.baselines[0].has);
-            Assert.AreEqual(0, peer.baselines[0].tick);
-            Assert.AreEqual(65536u, peer.baselines[0].order);
-            Assert.IsFalse(peer.prevBaselines[0].has);
+            Assert.IsTrue(peer.slots.baselines[0].has);
+            Assert.AreEqual(0, peer.slots.baselines[0].tick);
+            Assert.AreEqual(65536u, peer.slots.baselines[0].order);
+            Assert.IsFalse(peer.slots.prevBaselines[0].has);
             Assert.IsEmpty(peer.pending);
-            Assert.IsFalse(peer.pendingByIndex[0]);
-            Assert.IsFalse(peer.ackCompleted[0]);
+            Assert.IsFalse(peer.slots.pendingByIndex[0]);
+            Assert.IsFalse(peer.slots.ackCompleted[0]);
             Assert.AreEqual(0, last.entries.refs);
             Assert.AreEqual(0, first.entries.refs);
 
             NetworkTransformModule.AddPending(peer, _nt);
             _module.ProcessAck(peer, first.seq, 1);
             _module.ProcessAck(peer, last.seq, 0);
-            Assert.IsTrue(peer.pendingByIndex[0]);
+            Assert.IsTrue(peer.slots.pendingByIndex[0]);
             Assert.AreEqual(1, peer.pending.Count);
-            Assert.AreEqual(65536u, peer.baselines[0].order);
+            Assert.AreEqual(65536u, peer.slots.baselines[0].order);
         }
 
         [Test]
@@ -91,20 +91,20 @@ namespace PurrNet.Tests
             var peer = Peer(1);
             uint epoch = _nt.sendGenEpoch + 1;
             peer.generationOverrides[_nt.registration.id] = new NTUnreliableGeneration { epoch = epoch };
-            peer.baselines[0].hasFloor = true;
-            peer.baselines[0].floorTick = 12;
+            peer.slots.baselines[0].hasFloor = true;
+            peer.slots.baselines[0].floorTick = 12;
 
             _module.ProcessAck(peer, Queue(peer, 12, epoch: epoch).seq, 0);
-            Assert.IsFalse(peer.baselines[0].has);
-            Assert.IsTrue(peer.baselines[0].hasFloor);
+            Assert.IsFalse(peer.slots.baselines[0].has);
+            Assert.IsTrue(peer.slots.baselines[0].hasFloor);
 
             _module.ProcessAck(peer, Queue(peer, 13).seq, 0);
-            Assert.IsTrue(peer.baselines[0].has);
-            Assert.IsFalse(peer.baselines[0].hasFloor);
-            Assert.IsTrue(peer.pendingByIndex[0]);
+            Assert.IsTrue(peer.slots.baselines[0].has);
+            Assert.IsFalse(peer.slots.baselines[0].hasFloor);
+            Assert.IsTrue(peer.slots.pendingByIndex[0]);
 
             _module.ProcessAck(peer, Queue(peer, 14, anchor: true, epoch: epoch).seq, 0);
-            Assert.AreEqual(epoch, peer.baselines[0].genEpoch);
+            Assert.AreEqual(epoch, peer.slots.baselines[0].genEpoch);
             Assert.IsEmpty(peer.pending);
         }
 
@@ -121,10 +121,10 @@ namespace PurrNet.Tests
             _module.ProcessAck(follower, Queue(follower, 8).seq, 0);
             Assert.IsNull(follower.leader);
             Assert.AreEqual(0, leader.followers.Count);
-            Assert.IsTrue(follower.baselines[0].has);
+            Assert.IsTrue(follower.slots.baselines[0].has);
             Assert.IsEmpty(follower.pending);
-            Assert.IsFalse(leader.baselines[0].has);
-            Assert.IsTrue(leader.pendingByIndex[0]);
+            Assert.IsFalse(leader.slots.baselines[0].has);
+            Assert.IsTrue(leader.slots.pendingByIndex[0]);
         }
 
         [Test]
@@ -140,8 +140,8 @@ namespace PurrNet.Tests
             Assert.AreEqual(1, packet.entries.refs);
             Assert.AreEqual(NTAnchorDecision.Acked, peer.delivery.Decide(packet.seq));
             Assert.AreEqual(1, peer.delivery.deferredAnchors.Count);
-            Assert.IsFalse(peer.baselines[0].has);
-            Assert.IsTrue(peer.pendingByIndex[0]);
+            Assert.IsFalse(peer.slots.baselines[0].has);
+            Assert.IsTrue(peer.slots.pendingByIndex[0]);
             Assert.AreEqual(1f, peer.delivery.anchorAckLag);
         }
 
@@ -154,7 +154,7 @@ namespace PurrNet.Tests
             var peer = Peer(1);
             var packet = Queue(peer, ushort.MaxValue, anchor: true, patch: true);
             peer.delivery.DropDueAnchors(0, 1);
-            peer.baselines[0] = new NTBaselineSlot
+            peer.slots.baselines[0] = new NTBaselineSlot
             {
                 has = true, tick = matches ? ushort.MaxValue : (ushort)0, revision = _nt.capturedRevision
             };
@@ -162,7 +162,7 @@ namespace PurrNet.Tests
 
             _module.ProcessAck(peer, packet.seq, 0);
             Assert.AreEqual(0, packet.entries.refs);
-            Assert.AreEqual(!matches, peer.pendingByIndex[0]);
+            Assert.AreEqual(!matches, peer.slots.pendingByIndex[0]);
             Assert.AreEqual(matches ? 0 : 1, peer.pending.Count);
         }
     }

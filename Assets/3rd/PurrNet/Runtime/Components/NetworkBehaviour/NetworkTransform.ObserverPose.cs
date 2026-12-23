@@ -126,7 +126,7 @@ namespace PurrNet
 #if UNITY_PHYSICS_3D
             private void StabilizeRigidbody(NetworkTransform nt)
             {
-                if (nt._cachedIsController || _body != Body.Physics3D || !_rb)
+                if (nt._control.isLocal || _body != Body.Physics3D || !_rb)
                     return;
 
                 if (nt._resting && _rb.IsSleeping())
@@ -148,7 +148,7 @@ namespace PurrNet
 #if UNITY_PHYSICS_2D
             private void StabilizeRigidbody2D(NetworkTransform nt)
             {
-                if (nt._cachedIsController || _body != Body.Physics2D || !_rb2d)
+                if (nt._control.isLocal || _body != Body.Physics2D || !_rb2d)
                     return;
 
                 if (nt._resting && _rb2d.IsSleeping())

@@ -118,7 +118,7 @@ namespace PurrNet.Modules
                     if (nt.adaptiveDebugDumpEnabled)
                         return false;
 
-                    ref var baseline = ref stream.baselines[nt.registration.GetIndex(stream.asServer)];
+                    ref var baseline = ref stream.slots.baselines[nt.registration.GetIndex(stream.asServer)];
                     uint epoch = nt.sendGenEpoch;
                     bool hasAcked = baseline.has && baseline.genEpoch == epoch;
 

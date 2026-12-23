@@ -112,7 +112,7 @@ namespace PurrNet.Modules
                 if (completed.Count == 0)
                     return;
 
-                var flags = stream.ackCompleted;
+                var flags = stream.slots.ackCompleted;
                 for (int i = 0; i < completed.Count; i++)
                     flags[completed[i]] = true;
 
@@ -124,7 +124,7 @@ namespace PurrNet.Modules
                     int index = nt is null ? -1 : nt.registration.GetIndex(stream.asServer);
                     if (index >= 0 && index < flags.Length && flags[index])
                     {
-                        stream.pendingByIndex[index] = false;
+                        stream.slots.pendingByIndex[index] = false;
                         continue;
                     }
 
@@ -235,7 +235,7 @@ namespace PurrNet.Modules
                 int index)
             {
                 bool restSettled = !nt.hasSyncStrategy ||
-                                   state.adaptiveByIndex[index] is not { } lastWrite ||
+                                   state.slots.adaptiveByIndex[index] is not { } lastWrite ||
                                    (lastWrite.restConfirmed && lastWrite.redundancy == 0);
                 return entry.genEpoch == nt.sendGenEpoch && entry.revision == nt.capturedRevision && restSettled;
             }
@@ -258,12 +258,12 @@ namespace PurrNet.Modules
                         continue;
 
                     int index = nt.registration.GetIndex(stream.asServer);
-                    if (index < 0 || index >= state.baselines.Length)
+                    if (index < 0 || index >= state.slots.baselines.Length)
                         continue;
 
-                    ref var baseline = ref state.baselines[index];
+                    ref var baseline = ref state.slots.baselines[index];
                     if (!baseline.has || baseline.tick != entry.tick || baseline.revision != entry.revision ||
-                        !state.pendingByIndex[index] || !CanComplete(state, entry, nt, index))
+                        !state.slots.pendingByIndex[index] || !CanComplete(state, entry, nt, index))
                         continue;
 
                     completed ??= ListPool<int>.Instantiate();
@@ -286,7 +286,7 @@ namespace PurrNet.Modules
                         continue;
 
                     int index = nt.registration.GetIndex(state.asServer);
-                    if (index < state.pendingByIndex.Length && state.pendingByIndex[index] &&
+                    if (index < state.slots.pendingByIndex.Length && state.slots.pendingByIndex[index] &&
                         CanComplete(state, entry, nt, index))
                         return true;
                 }
@@ -309,7 +309,7 @@ namespace PurrNet.Modules
                     var nt = entry.transform;
                     if (!module.IsLive(nt) || !nt.registration.id.Equals(entry.nid))
                     {
-                        if (!module.TryGetRegisteredTransform(entry.nid, out nt))
+                        if (!module._registry.TryGet(entry.nid, out nt))
                             continue;
                     }
 
@@ -322,7 +322,7 @@ namespace PurrNet.Modules
                     // adopted, older retransmissions cannot improve its baseline or complete a newer
                     // revision, so skip the registration/generation work entirely.
                     int index = nt.registration.GetIndex(stream.asServer);
-                    ref var currentBaseline = ref stream.baselines[index];
+                    ref var currentBaseline = ref stream.slots.baselines[index];
                     // Ticks order adoptions in any peer's packet numbering (follower state is copied
                     // between peers); the packet order only breaks ties within a tick.
                     if (currentBaseline.has && ((short)(entry.tick - currentBaseline.tick) < 0 ||
@@ -341,7 +341,7 @@ namespace PurrNet.Modules
                         : nt.sendGenEpoch;
 
                     bool restSettled = !nt.hasSyncStrategy ||
-                                       stream.adaptiveByIndex[index] is not { } lastWrite ||
+                                       stream.slots.adaptiveByIndex[index] is not { } lastWrite ||
                                        (lastWrite.restConfirmed && lastWrite.redundancy == 0);
 
                     bool completes = entry.genEpoch == expectedEpoch && entry.revision == nt.capturedRevision &&
@@ -350,8 +350,8 @@ namespace PurrNet.Modules
                     if (currentBaseline.hasFloor && (short)(entry.tick - currentBaseline.floorTick) <= 0)
                         continue;
 
-                    if (stream.prevBaselines != null)
-                        stream.prevBaselines[index] = currentBaseline;
+                    if (stream.slots.prevBaselines != null)
+                        stream.slots.prevBaselines[index] = currentBaseline;
 
                     currentBaseline.has = true;
                     currentBaseline.hasFloor = false;
@@ -371,7 +371,7 @@ namespace PurrNet.Modules
                 }
 
                 // Once this packet is acknowledged, every state needed for future deltas lives
-                // in stream.baselines. Retaining the packet's full snapshots until ring wrap makes
+                // in stream.slots.baselines. Retaining the packet's full snapshots until ring wrap makes
                 // clean-link memory scale with 64 packets instead of the actual in-flight window.
                 NTSharedEntries.Release(list);
             }

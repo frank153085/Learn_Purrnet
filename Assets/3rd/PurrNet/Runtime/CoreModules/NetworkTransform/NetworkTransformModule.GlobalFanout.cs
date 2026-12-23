@@ -65,12 +65,13 @@ namespace PurrNet.Modules
                 if (_module._global != null)
                     return _module._global;
 
-                _module._global = new NTUnreliableSendStream { asServer = _module._asServer, prevBaselines = new NTBaselineSlot[0] };
-                _module._global.EnsureBaselineCapacity(_module._byIndex.Count);
+                _module._global = new NTUnreliableSendStream { asServer = _module._asServer };
+                _module._global.slots.TrackPrevious();
+                _module._global.slots.EnsureCapacity(_module._registry.slotCount);
                 _module._global.pendingInitialized = true;
-                for (int i = 0; i < _module._networkTransforms.Count; i++)
+                for (int i = 0; i < _module._registry.Count; i++)
                 {
-                    var nt = _module._networkTransforms[i];
+                    var nt = _module._registry[i];
                     if (_module.IsLive(nt) && nt.IsSpawned(_module._asServer))
                         AddPending(_module._global, nt);
                 }
@@ -82,66 +83,51 @@ namespace PurrNet.Modules
             public void AddException(NTUnreliableSendStream peer, int index, in NTBaselineSlot? baseline = null)
             {
                 var g = _module._global;
-                if (index < 0 || index >= _module._byIndex.Count || _module._byIndex[index] is not { } nt)
+                if (index < 0 || index >= _module._registry.slotCount || _module._registry.AtSlot(index) is not { } nt)
                     return;
 
-                peer.EnsureBaselineCapacity(_module._byIndex.Count);
-                g.EnsureBaselineCapacity(_module._byIndex.Count);
-                if (!peer.overrideByIndex[index])
-                {
-                    peer.overrideByIndex[index] = true;
-                    peer.overrides.Add(index);
-                    peer.SetAdaptiveAt(index, g.adaptiveByIndex[index]);
-                }
+                peer.slots.EnsureCapacity(_module._registry.slotCount);
+                g.slots.EnsureCapacity(_module._registry.slotCount);
+                peer.slots.BeginOverride(index, g.slots.adaptiveByIndex[index]);
 
-                peer.baselines[index] = baseline ?? g.baselines[index];
-                if (!peer.pendingByIndex[index])
+                peer.slots.baselines[index] = baseline ?? g.slots.baselines[index];
+                if (!peer.slots.pendingByIndex[index])
                     AddPending(peer, nt);
             }
 
             public static void RemoveException(NTUnreliableSendStream peer, int index, NetworkID nid)
             {
-                if (!peer.IsOverridden(index))
+                if (!peer.slots.RemoveOverride(index))
                     return;
 
-                int slot = peer.overrides.IndexOf(index);
-                if (slot < 0)
-                    return;
-
-                peer.overrides[slot] = peer.overrides[peer.overrides.Count - 1];
-                peer.overrides.RemoveAt(peer.overrides.Count - 1);
-                peer.overrideByIndex[index] = false;
-                if (peer.pendingByIndex[index] && !RemovePending(peer, nid))
-                    peer.pendingByIndex[index] = false;
+                if (peer.slots.pendingByIndex[index] && !RemovePending(peer, nid))
+                    peer.slots.pendingByIndex[index] = false;
             }
 
             private void ConvergeExceptions(NTUnreliableSendStream peer)
             {
                 var g = _module._global;
                 bool compact = false;
-                for (int o = peer.overrides.Count - 1; o >= 0; o--)
+                for (int o = peer.slots.overrideCount - 1; o >= 0; o--)
                 {
-                    int i = peer.overrides[o];
-                    if (i >= g.baselines.Length || i >= _module._byIndex.Count || _module._byIndex[i] is not { } nt)
+                    int i = peer.slots.OverrideAt(o);
+                    if (i >= g.slots.baselines.Length || i >= _module._registry.slotCount || _module._registry.AtSlot(i) is not { } nt)
                         continue;
 
-                    ref var x = ref peer.baselines[i];
-                    ref var y = ref g.baselines[i];
+                    ref var x = ref peer.slots.baselines[i];
+                    ref var y = ref g.slots.baselines[i];
                     if (!x.has || !y.has || x.tick != y.tick || x.gen != y.gen || x.genEpoch != y.genEpoch ||
                         x.revision != y.revision || !VelocityEquals(x.velocity, y.velocity) || !x.state.Equals(y.state))
                         continue;
                     if (peer.generationOverrides.Count > 0 && peer.generationOverrides.ContainsKey(nt.registration.id))
                         continue;
-                    if (peer.pendingByIndex[i] && !g.pendingByIndex[i])
+                    if (peer.slots.pendingByIndex[i] && !g.slots.pendingByIndex[i])
                         continue;
 
-                    int last = peer.overrides.Count - 1;
-                    peer.overrides[o] = peer.overrides[last];
-                    peer.overrides.RemoveAt(last);
-                    peer.overrideByIndex[i] = false;
-                    if (peer.pendingByIndex[i])
+                    peer.slots.RemoveOverrideAt(o);
+                    if (peer.slots.pendingByIndex[i])
                     {
-                        peer.pendingByIndex[i] = false;
+                        peer.slots.pendingByIndex[i] = false;
                         compact = true;
                     }
                 }
@@ -192,7 +178,7 @@ namespace PurrNet.Modules
                 bool any = false;
                 foreach (var peer in _module._global.followers)
                 {
-                    if (peer.overrides.Count > 0)
+                    if (peer.slots.overrideCount > 0)
                     {
                         any = true;
                         break;
@@ -202,8 +188,8 @@ namespace PurrNet.Modules
                 if (!any)
                     return;
 
-                if (_changed.Length < _module._byIndex.Count)
-                    System.Array.Resize(ref _changed, _module._byIndex.Count);
+                if (_changed.Length < _module._registry.slotCount)
+                    System.Array.Resize(ref _changed, _module._registry.slotCount);
                 for (int i = 0; i < changed.Count; i++)
                 {
                     int index = changed[i].registration.GetIndex(_module._asServer);
@@ -213,17 +199,17 @@ namespace PurrNet.Modules
 
                 foreach (var peer in _module._global.followers)
                 {
-                    var overrides = peer.overrides;
-                    if (overrides.Count == 0)
+                    int overrideCount = peer.slots.overrideCount;
+                    if (overrideCount == 0)
                         continue;
 
-                    if (overrides.Count <= changed.Count)
+                    if (overrideCount <= changed.Count)
                     {
-                        for (int o = 0; o < overrides.Count; o++)
+                        for (int o = 0; o < overrideCount; o++)
                         {
-                            int index = overrides[o];
-                            if (index < _changed.Length && _changed[index] && !peer.pendingByIndex[index] &&
-                                _module._byIndex[index] is { } nt)
+                            int index = peer.slots.OverrideAt(o);
+                            if (index < _changed.Length && _changed[index] && !peer.slots.pendingByIndex[index] &&
+                                _module._registry.AtSlot(index) is { } nt)
                                 AddPending(peer, nt);
                         }
                     }
@@ -233,7 +219,7 @@ namespace PurrNet.Modules
                         {
                             var nt = changed[i];
                             int index = nt.registration.GetIndex(_module._asServer);
-                            if (peer.IsOverridden(index) && !peer.pendingByIndex[index])
+                            if (peer.slots.IsOverridden(index) && !peer.slots.pendingByIndex[index])
                                 AddPending(peer, nt);
                         }
                     }
@@ -332,22 +318,17 @@ namespace PurrNet.Modules
                             continue;
                         }
 
-                        if (!peer.IsOverridden(index))
+                        if (!peer.slots.IsOverridden(index))
                             AddException(peer, index);
-                        else if (!peer.pendingByIndex[index])
+                        else if (!peer.slots.pendingByIndex[index])
                             AddPending(peer, nt);
                     }
 
                     RemovePending(g, nt.registration.id);
-                    if (index < g.baselines.Length)
-                    {
-                        g.baselines[index] = default;
-                        g.prevBaselines[index] = default;
-                        g.SetAdaptiveAt(index, null);
-                    }
+                    g.slots.ForgetBaseline(index);
 
-                    if (_mixed.Length < _module._byIndex.Count)
-                        System.Array.Resize(ref _mixed, _module._byIndex.Count);
+                    if (_mixed.Length < _module._registry.slotCount)
+                        System.Array.Resize(ref _mixed, _module._registry.slotCount);
                     if (index >= 0)
                         _mixed[index] = true;
                 }
@@ -370,25 +351,20 @@ namespace PurrNet.Modules
                 // A new peer has no baseline of its own yet: everything it observes starts as its own
                 // and joins the shared stream as its anchors are acknowledged.
                 peer.pending.Clear();
-                peer.EnsureBaselineCapacity(_module._byIndex.Count);
-                for (int i = 0; i < peer.baselines.Length; i++)
-                {
-                    peer.pendingByIndex[i] = false;
-                    peer.overrideByIndex[i] = false;
-                }
-                peer.overrides.Clear();
+                peer.slots.EnsureCapacity(_module._registry.slotCount);
+                peer.slots.ResetPeerMembership();
 
                 bool hadState = peer.pendingInitialized;
                 peer.pendingInitialized = true;
                 peer.Follow(g);
 
-                for (int i = 0; i < _module._networkTransforms.Count; i++)
+                for (int i = 0; i < _module._registry.Count; i++)
                 {
-                    var nt = _module._networkTransforms[i];
+                    var nt = _module._registry[i];
                     if (!_module.IsSendCandidate(nt, player, localPlayer))
                         continue;
                     int index = nt.registration.GetIndex(_module._asServer);
-                    AddException(peer, index, hadState ? peer.baselines[index] : default(NTBaselineSlot));
+                    AddException(peer, index, hadState ? peer.slots.baselines[index] : default(NTBaselineSlot));
                 }
 
                 return peer;
@@ -451,12 +427,12 @@ namespace PurrNet.Modules
                                     (anchor.excluded != null && anchor.excluded.Contains(entries[e].nid)))
                                     continue;
                                 int index = nt.registration.GetIndex(_module._asServer);
-                                if (peer.IsOverridden(index) || index >= g.baselines.Length ||
+                                if (peer.slots.IsOverridden(index) || index >= g.slots.baselines.Length ||
                                     !_module.IsSendCandidate(nt, player, localPlayer))
                                     continue;
-                                var current = g.baselines[index];
+                                var current = g.slots.baselines[index];
                                 if (current.has && current.tick == anchor.tick)
-                                    AddException(peer, index, g.prevBaselines[index]);
+                                    AddException(peer, index, g.slots.prevBaselines[index]);
                                 else if (current.has && (short)(current.tick - anchor.tick) < 0)
                                     AddException(peer, index, current);
                                 else
@@ -514,14 +490,14 @@ namespace PurrNet.Modules
                     for (int i = 0; i < peer.tickInvalidations.Count; i++)
                     {
                         var nid = peer.tickInvalidations[i];
-                        if (!_module.TryGetRegisteredTransform(nid, out var nt))
+                        if (!_module._registry.TryGet(nid, out var nt))
                             continue;
                         int index = nt.registration.GetIndex(_module._asServer);
                         if (_module.IsSendCandidate(nt, player, localPlayer))
                         {
                             // The registry lookup above already resolved the observer change.
                             AddException(peer, index, new NTBaselineSlot { hasFloor = true, floorTick = _module._currentTick });
-                            peer.SetAdaptiveAt(index, null);
+                            peer.slots.SetAdaptiveAt(index, null);
                         }
                         else
                         {
@@ -653,7 +629,7 @@ namespace PurrNet.Modules
             {
                 var g = _module._global;
                 ProcessGlobalPeerAnchors(player, peer, localPlayer);
-                if (peer.overrides.Count > 0)
+                if (peer.slots.overrideCount > 0)
                     ConvergeExceptions(peer);
 
                 peer.tickPackets.Clear();
@@ -680,11 +656,11 @@ namespace PurrNet.Modules
                     List<NetworkID> excluded = null;
                     _excluded.Clear();
                     var entries = record.entries;
-                    for (int e = 0; e < entries.Count && peer.overrides.Count > 0; e++)
+                    for (int e = 0; e < entries.Count && peer.slots.overrideCount > 0; e++)
                     {
                         ref var entry = ref record.refs[e];
                         int index = entry.index;
-                        if (peer.IsOverridden(index))
+                        if (peer.slots.IsOverridden(index))
                         {
                             _excluded.Add(entry.nid);
                             if (_forcedSet.Add(index))
@@ -705,7 +681,7 @@ namespace PurrNet.Modules
 
                 observed.Flush();
 
-                if (peer.overrides.Count > 0)
+                if (peer.slots.overrideCount > 0)
                     EncodeGlobalPatches(player, peer, localPlayer);
             }
 
@@ -720,7 +696,7 @@ namespace PurrNet.Modules
                     if (!_module.IsLive(nt))
                         continue;
                     int index = nt.registration.GetIndex(_module._asServer);
-                    if (!peer.IsOverridden(index))
+                    if (!peer.slots.IsOverridden(index))
                         continue;
                     _patches.Add((nt, _forcedSet.Remove(index)));
                 }
@@ -728,7 +704,7 @@ namespace PurrNet.Modules
                 for (int f = 0; f < _forced.Count; f++)
                 {
                     int index = _forced[f];
-                    if (_forcedSet.Contains(index) && index < _module._byIndex.Count && _module._byIndex[index] is { } nt)
+                    if (_forcedSet.Contains(index) && index < _module._registry.slotCount && _module._registry.AtSlot(index) is { } nt)
                         _patches.Add((nt, true));
                 }
 

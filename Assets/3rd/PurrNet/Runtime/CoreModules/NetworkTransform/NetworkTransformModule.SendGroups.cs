@@ -38,7 +38,7 @@ namespace PurrNet.Modules
             public static void ReleaseResources(NTUnreliableSendStream stream)
             {
                 NTUnreliable.Release(stream.delivery.ring);
-                stream.ReleaseAdaptive();
+                stream.slots.ReleaseAdaptive();
                 stream.delivery.ReleaseDeferred();
             }
 
@@ -47,7 +47,7 @@ namespace PurrNet.Modules
                 if (!_sendStreams.TryGetValue(player, out var stream))
                 {
                     stream = new NTUnreliableSendStream { asServer = _module._asServer };
-                    stream.EnsureBaselineCapacity(_module._byIndex.Count);
+                    stream.slots.EnsureCapacity(_module._registry.slotCount);
                     _sendStreams.Add(player, stream);
                     _streamPlayers[stream] = player;
                 }
@@ -114,7 +114,7 @@ namespace PurrNet.Modules
             {
                 if (follower.leader == _module._global && _module._global != null)
                 {
-                    for (int i = 0; i < _module._byIndex.Count; i++)
+                    for (int i = 0; i < _module._registry.slotCount; i++)
                         _module._fanout.AddException(follower, i);
                     return;
                 }
@@ -122,19 +122,7 @@ namespace PurrNet.Modules
                 var leader = follower.leader;
                 follower.StopFollowing();
 
-                follower.EnsureBaselineCapacity(leader.baselines.Length);
-                int n = leader.baselines.Length;
-                System.Array.Copy(leader.baselines, follower.baselines, n);
-                System.Array.Copy(leader.pendingByIndex, follower.pendingByIndex, n);
-                for (int i = n; i < follower.baselines.Length; i++)
-                {
-                    follower.baselines[i] = default;
-                    follower.pendingByIndex[i] = false;
-                }
-
-                for (int i = 0; i < follower.adaptiveByIndex.Length; i++)
-                    follower.SetAdaptiveAt(i, i < n ? leader.adaptiveByIndex[i] : null);
-
+                follower.slots.CopySendState(in leader.slots);
                 follower.pending.Clear();
                 follower.pending.AddRange(leader.pending);
                 follower.pendingInitialized = leader.pendingInitialized;
@@ -192,11 +180,11 @@ namespace PurrNet.Modules
                         return false;
                 }
 
-                int n = System.Math.Max(a.baselines.Length, b.baselines.Length);
+                int n = System.Math.Max(a.slots.baselines.Length, b.slots.baselines.Length);
                 for (int i = 0; i < n; i++)
                 {
-                    var x = i < a.baselines.Length ? a.baselines[i] : default;
-                    var y = i < b.baselines.Length ? b.baselines[i] : default;
+                    var x = i < a.slots.baselines.Length ? a.slots.baselines[i] : default;
+                    var y = i < b.slots.baselines.Length ? b.slots.baselines[i] : default;
                     if (x.has != y.has || x.hasFloor != y.hasFloor || (x.hasFloor && x.floorTick != y.floorTick))
                         return false;
                     if (x.has && (x.tick != y.tick || x.gen != y.gen || x.genEpoch != y.genEpoch ||
@@ -204,13 +192,13 @@ namespace PurrNet.Modules
                                   !x.state.Equals(y.state)))
                         return false;
 
-                    bool px = i < a.pendingByIndex.Length && a.pendingByIndex[i];
-                    bool py = i < b.pendingByIndex.Length && b.pendingByIndex[i];
+                    bool px = i < a.slots.pendingByIndex.Length && a.slots.pendingByIndex[i];
+                    bool py = i < b.slots.pendingByIndex.Length && b.slots.pendingByIndex[i];
                     if (px != py)
                         return false;
 
-                    var wx = i < a.adaptiveByIndex.Length ? a.adaptiveByIndex[i] : null;
-                    var wy = i < b.adaptiveByIndex.Length ? b.adaptiveByIndex[i] : null;
+                    var wx = i < a.slots.adaptiveByIndex.Length ? a.slots.adaptiveByIndex[i] : null;
+                    var wy = i < b.slots.adaptiveByIndex.Length ? b.slots.adaptiveByIndex[i] : null;
                     if (!ReferenceEquals(wx, wy) && (wx == null || wy == null || !wx.ContentEquals(wy)))
                         return false;
                 }

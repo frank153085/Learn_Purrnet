@@ -301,82 +301,34 @@ namespace PurrNet.Modules
         // revision remain here, avoiding a full visible-transform scan every tick.
         public bool pendingInitialized;
         public readonly List<NetworkTransform> pending = new();
-        public NTBaselineSlot[] baselines = System.Array.Empty<NTBaselineSlot>();
-        public bool[] pendingByIndex = System.Array.Empty<bool>();
-        public bool[] ackCompleted = System.Array.Empty<bool>();
-        public NTLastAdaptiveWrite[] adaptiveByIndex = System.Array.Empty<NTLastAdaptiveWrite>();
-
-        public void EnsureBaselineCapacity(int count)
-        {
-            if (overrideByIndex.Length < baselines.Length)
-                System.Array.Resize(ref overrideByIndex, baselines.Length);
-            if (prevBaselines != null && prevBaselines.Length < baselines.Length)
-                System.Array.Resize(ref prevBaselines, baselines.Length);
-            if (baselines.Length >= count)
-                return;
-            int size = System.Math.Max(count, System.Math.Max(16, baselines.Length * 2));
-            System.Array.Resize(ref baselines, size);
-            System.Array.Resize(ref pendingByIndex, size);
-            System.Array.Resize(ref ackCompleted, size);
-            System.Array.Resize(ref adaptiveByIndex, size);
-            System.Array.Resize(ref overrideByIndex, size);
-            if (prevBaselines != null)
-                System.Array.Resize(ref prevBaselines, size);
-        }
-
-        // Global fan-out peer: transforms whose send state is this peer's own instead of the
-        // shared stream's (it missed one of its baselines, or just started observing it).
-        public bool[] overrideByIndex = new bool[0];
-        public readonly List<int> overrides = new();
-
-        public bool IsOverridden(int index) => index >= 0 && index < overrideByIndex.Length && overrideByIndex[index];
-
-        // Shared stream only: the baseline each transform had before its latest adoption.
-        public NTBaselineSlot[] prevBaselines;
+        public NTSendSlots slots = NTSendSlots.Create();
 
         public NTLastAdaptiveWrite GetAdaptive(NetworkTransform nt)
         {
             int index = nt.registration.GetIndex(asServer);
-            return index >= 0 && index < adaptiveByIndex.Length ? adaptiveByIndex[index] : null;
+            return index >= 0 && index < slots.adaptiveByIndex.Length ? slots.adaptiveByIndex[index] : null;
         }
 
         public void SetAdaptive(NetworkTransform nt, NTLastAdaptiveWrite value)
         {
             int index = nt.registration.GetIndex(asServer);
-            if (index >= 0 && index < adaptiveByIndex.Length)
-                SetAdaptiveAt(index, value);
-        }
-
-        public void SetAdaptiveAt(int index, NTLastAdaptiveWrite value)
-        {
-            var current = adaptiveByIndex[index];
-            if (ReferenceEquals(current, value))
-                return;
-
-            if (value != null)
-                value.refs++;
-            adaptiveByIndex[index] = value;
-            NTLastAdaptiveWrite.Release(current);
-        }
-
-        public void ReleaseAdaptive()
-        {
-            for (int i = 0; i < adaptiveByIndex.Length; i++)
-                SetAdaptiveAt(i, null);
+            if (index >= 0 && index < slots.adaptiveByIndex.Length)
+                slots.SetAdaptiveAt(index, value);
         }
 
         public bool IsPending(NetworkTransform nt)
         {
             int index = nt.registration.GetIndex(asServer);
-            return index >= 0 && index < pendingByIndex.Length && pendingByIndex[index];
+            return index >= 0 && index < slots.pendingByIndex.Length && slots.pendingByIndex[index];
         }
 
         public void SetPending(NetworkTransform nt, bool value)
         {
             int index = nt.registration.GetIndex(asServer);
-            if (index >= 0 && index < pendingByIndex.Length)
-                pendingByIndex[index] = value;
+            if (index >= 0 && index < slots.pendingByIndex.Length)
+                slots.pendingByIndex[index] = value;
         }
+
         // A targeted reliable reset advances the NetworkTransform's global generation, while
         // unaffected peers remain on their existing wire generation until the next global reset.
         public readonly Dictionary<NetworkID, NTUnreliableGeneration> generationOverrides = new();

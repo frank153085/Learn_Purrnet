@@ -24,9 +24,7 @@ namespace PurrNet.Modules
         static readonly ProfilerMarker _shareKeysMarker = new ProfilerMarker("NetworkTransform.ShareKeys");
         static readonly ProfilerMarker _commitMarker = new ProfilerMarker("NetworkTransform.CommitPacket");
 
-        private readonly List<NetworkTransform> _networkTransforms = new();
-        private readonly List<NetworkTransform> _byIndex = new();
-        private readonly Stack<int> _freeIndices = new();
+        private readonly TransformRegistry _registry;
         private readonly List<NetworkTransform> _changedTransforms = new();
         internal readonly SendGroups sendGroups;
         private readonly Receiver _receiver;
@@ -47,6 +45,7 @@ namespace PurrNet.Modules
             _broadcaster = broadcaster;
             _scene = scene;
             _factory = factory;
+            _registry = new TransformRegistry(this);
             sendGroups = new SendGroups(this);
             _sharedPackets = new SharedPacketCache(this);
             _fanout = new GlobalFanout(this);
@@ -55,14 +54,12 @@ namespace PurrNet.Modules
 
         public void PromoteToServerModule()
         {
-            for (var i = 0; i < _networkTransforms.Count; i++)
-                _networkTransforms[i].registration.PromoteToServer(this);
+            _registry.PromoteToServer();
 
             _asServer = true;
             ReleaseAllStreams();
 
-            for (var i = 0; i < _networkTransforms.Count; i++)
-                _networkTransforms[i].ResetUnreliableStream();
+            _registry.ResetStreams();
         }
 
         public void PostPromoteToServerModule()
@@ -74,8 +71,7 @@ namespace PurrNet.Modules
         {
             ReleaseAllStreams();
 
-            for (var i = 0; i < _networkTransforms.Count; i++)
-                _networkTransforms[i].ResetUnreliableStream();
+            _registry.ResetStreams();
         }
 
         public void Enable(bool asServer)
@@ -187,13 +183,13 @@ namespace PurrNet.Modules
         // a late ack of an earlier packet must not resurrect the state that was just dropped.
         private void ClearBaseline(NTUnreliableSendStream stream, NetworkID nid)
         {
-            if (!TryGetRegisteredTransform(nid, out var nt))
+            if (!_registry.TryGet(nid, out var nt))
                 return;
 
             int index = nt.registration.GetIndex(_asServer);
-            if (index >= 0 && index < stream.baselines.Length)
+            if (index >= 0 && index < stream.slots.baselines.Length)
             {
-                stream.baselines[index] = new NTBaselineSlot
+                stream.slots.baselines[index] = new NTBaselineSlot
                 {
                     hasFloor = true,
                     floorTick = _currentTick
@@ -203,7 +199,7 @@ namespace PurrNet.Modules
 
         private void ClearAdaptive(NTUnreliableSendStream stream, NetworkID nid)
         {
-            if (TryGetRegisteredTransform(nid, out var nt))
+            if (_registry.TryGet(nid, out var nt))
                 stream.SetAdaptive(nt, null);
         }
 
@@ -368,7 +364,7 @@ namespace PurrNet.Modules
 
                     if (stream.leader == _global && _global != null)
                     {
-                        if (!TryGetRegisteredTransform(id, out var resetNt))
+                        if (!_registry.TryGet(id, out var resetNt))
                             continue;
                         _fanout.AddException(stream, resetNt.registration.GetIndex(_asServer));
                     }
@@ -381,7 +377,7 @@ namespace PurrNet.Modules
                     ClearBaseline(stream, id);
                     ClearAdaptive(stream, id);
 
-                    if (stream.pendingInitialized && TryGetRegisteredTransform(id, out var nt) &&
+                    if (stream.pendingInitialized && _registry.TryGet(id, out var nt) &&
                         IsSendCandidate(nt, key, localPlayer))
                         AddPending(stream, nt);
                 }
@@ -397,15 +393,15 @@ namespace PurrNet.Modules
 
         private bool IsAnsweredNack(NTUnreliableSendStream stream, NetworkID nid, ushort tick)
         {
-            if (!TryGetRegisteredTransform(nid, out var nt))
+            if (!_registry.TryGet(nid, out var nt))
                 return false;
 
             int index = nt.registration.GetIndex(_asServer);
-            var state = stream.leader != null && !stream.IsOverridden(index) ? stream.leader : stream;
-            if (index < 0 || index >= state.baselines.Length)
+            var state = stream.leader != null && !stream.slots.IsOverridden(index) ? stream.leader : stream;
+            if (index < 0 || index >= state.slots.baselines.Length)
                 return false;
 
-            ref var baseline = ref state.baselines[index];
+            ref var baseline = ref state.slots.baselines[index];
             if (baseline.has)
                 return (short)(baseline.tick - tick) > 0;
 
@@ -441,9 +437,9 @@ namespace PurrNet.Modules
 
             stream.pendingInitialized = true;
 
-            for (int i = 0; i < _networkTransforms.Count; i++)
+            for (int i = 0; i < _registry.Count; i++)
             {
-                var nt = _networkTransforms[i];
+                var nt = _registry[i];
                 if (IsSendCandidate(nt, player, localPlayer))
                     AddPending(stream, nt);
             }
@@ -492,7 +488,7 @@ namespace PurrNet.Modules
                 // A continuously moving transform normally remains pending while its previous
                 // revision is in flight. In that common benchmark/gameplay case every changed ID
                 // is already present, so avoid allocating and copying the same full list again.
-                if (stream.pending.Count >= _networkTransforms.Count ||
+                if (stream.pending.Count >= _registry.Count ||
                     !HasMissingSendCandidate(stream, changed, player, localPlayer))
                     continue;
 
@@ -643,7 +639,7 @@ namespace PurrNet.Modules
             gen = generation.gen;
             genEpoch = generation.epoch;
 
-            ref var baseline = ref stream.baselines[nt.registration.GetIndex(stream.asServer)];
+            ref var baseline = ref stream.slots.baselines[nt.registration.GetIndex(stream.asServer)];
             bool hasAcked = baseline.has && baseline.genEpoch == genEpoch;
 
             ref readonly var current = ref nt.capturedState;
@@ -765,12 +761,12 @@ namespace PurrNet.Modules
             sharedPacketCount++;
             CommitPacket(player, stream, record.packet, record.entries);
 
-            int capacity = stream.adaptiveByIndex.Length;
+            int capacity = stream.slots.adaptiveByIndex.Length;
             for (int a = 0; a < record.adaptive.Count; a++)
             {
                 var (index, write) = record.adaptive[a];
                 if (index >= 0 && index < capacity)
-                    stream.SetAdaptiveAt(index, write);
+                    stream.slots.SetAdaptiveAt(index, write);
             }
         }
 
@@ -1102,31 +1098,12 @@ namespace PurrNet.Modules
         {
             if (!networkTransform.id.HasValue)
                 return;
-            AddTrs(networkTransform);
 
-            int registeredIndex = networkTransform.registration.GetIndex(_asServer);
-            if (registeredIndex < 0)
-            {
-                int index;
-                if (_freeIndices.Count > 0)
-                {
-                    index = _freeIndices.Pop();
-                    _byIndex[index] = networkTransform;
-                }
-                else
-                {
-                    index = _byIndex.Count;
-                    _byIndex.Add(networkTransform);
-                    foreach (var stream in sendGroups.Values)
-                        stream.EnsureBaselineCapacity(_byIndex.Count);
-                }
-
-                networkTransform.registration.Register(this, _asServer, index, networkTransform.id.Value);
-            }
+            _registry.Register(networkTransform);
 
             if (_global != null && _global.pendingInitialized)
             {
-                _global.EnsureBaselineCapacity(_byIndex.Count);
+                _global.slots.EnsureCapacity(_registry.slotCount);
                 AddPending(_global, networkTransform);
             }
 
@@ -1145,65 +1122,16 @@ namespace PurrNet.Modules
             }
         }
 
-        private void AddTrs(NetworkTransform networkTransform)
-        {
-            if (networkTransform.registration.GetIndex(_asServer) < 0 && networkTransform.id.HasValue)
-            {
-                var id = networkTransform.id.Value;
-                int lo = 0, hi = _networkTransforms.Count;
-                while (lo < hi)
-                {
-                    int mid = (lo + hi) >> 1;
-                    var midId = _networkTransforms[mid].id;
-                    if (midId != null && midId.Value > id)
-                        hi = mid;
-                    else
-                        lo = mid + 1;
-                }
-
-                _networkTransforms.Insert(lo, networkTransform);
-                return;
-            }
-
-            if (_networkTransforms.Contains(networkTransform))
-                return;
-
-            for (int i = 0; i < _networkTransforms.Count; i++)
-            {
-                var networkID = _networkTransforms[i].id;
-                if (networkID != null && networkTransform.id != null &&
-                    networkID.Value > networkTransform.id.Value)
-                {
-                    _networkTransforms.Insert(i, networkTransform);
-                    return;
-                }
-            }
-
-            _networkTransforms.Add(networkTransform);
-        }
-
         public void Unregister(NetworkTransform networkTransform)
         {
-            _networkTransforms.Remove(networkTransform);
-
-            networkTransform.unreliableEncodeCache?.Dispose();
-            networkTransform.unreliableEncodeCache = null;
-            networkTransform.unreliableRecvHistory?.Clear();
-
-            int index = networkTransform.registration.GetIndex(_asServer);
-            if (index >= _byIndex.Count || (index >= 0 && !ReferenceEquals(_byIndex[index], networkTransform)))
-                index = -1;
+            int index = _registry.BeginUnregister(networkTransform);
             bool wasRegistered = index >= 0;
             var nid = wasRegistered ? networkTransform.registration.id : networkTransform.id.GetValueOrDefault();
 
             if (_global != null && (wasRegistered || networkTransform.id.HasValue))
             {
-                if (wasRegistered && index < _global.baselines.Length)
-                {
-                    _global.baselines[index] = default;
-                    _global.prevBaselines[index] = default;
-                    _global.SetAdaptiveAt(index, null);
-                }
+                if (wasRegistered)
+                    _global.slots.ForgetBaseline(index);
                 RemovePending(_global, nid);
             }
 
@@ -1216,60 +1144,20 @@ namespace PurrNet.Modules
                     // Followers share the leader's per-transform state, which is cleared below.
                     if (stream.leader != null)
                     {
-                        if (wasRegistered && stream.IsOverridden(index))
+                        if (wasRegistered && stream.slots.IsOverridden(index))
                             GlobalFanout.RemoveException(stream, index, nid);
                         continue;
                     }
 
-                    if (wasRegistered && index < stream.baselines.Length)
-                    {
-                        stream.baselines[index] = default;
-                        stream.SetAdaptiveAt(index, null);
-                    }
+                    if (wasRegistered)
+                        stream.slots.ForgetBaseline(index);
                     stream.generationOverrides.Remove(nid);
                     RemovePending(stream, nid);
                 }
             }
 
             if (wasRegistered)
-            {
-                _byIndex[index] = null;
-                _fanout.ForgetDemotion(index);
-                _freeIndices.Push(index);
-                networkTransform.registration.Unregister(this, _asServer);
-            }
-        }
-
-        private bool TryGetRegisteredTransform(NetworkID nid, out NetworkTransform result)
-        {
-            int lo = 0;
-            int hi = _networkTransforms.Count - 1;
-
-            while (lo <= hi)
-            {
-                int mid = (lo + hi) >> 1;
-                var nt = _networkTransforms[mid];
-                if (!nt || !nt.id.HasValue)
-                {
-                    result = null;
-                    return false;
-                }
-
-                var midNid = nt.id.Value;
-                if (midNid.Equals(nid))
-                {
-                    result = nt;
-                    return true;
-                }
-
-                if (midNid < nid)
-                    lo = mid + 1;
-                else
-                    hi = mid - 1;
-            }
-
-            result = null;
-            return false;
+                _registry.FinishUnregister(networkTransform, index);
         }
 
         internal void InvalidateSendBaseline(PlayerID player, NetworkID nid, bool enqueue = true)
@@ -1315,22 +1203,22 @@ namespace PurrNet.Modules
             if (stream.followers.Count > 0)
                 stream.tickInvalidations.Add(nid);
 
-            if (index < stream.baselines.Length)
+            if (index < stream.slots.baselines.Length)
             {
-                stream.baselines[index] = new NTBaselineSlot
+                stream.slots.baselines[index] = new NTBaselineSlot
                 {
                     hasFloor = true,
                     floorTick = _currentTick
                 };
 
-                if (stream.adaptiveByIndex[index] != null)
-                    stream.SetAdaptiveAt(index, null);
+                if (stream.slots.adaptiveByIndex[index] != null)
+                    stream.slots.SetAdaptiveAt(index, null);
             }
 
             if (stream.generationOverrides.Count > 0)
                 stream.generationOverrides.Remove(nid);
 
-            bool pending = index < stream.pendingByIndex.Length && stream.pendingByIndex[index];
+            bool pending = index < stream.slots.pendingByIndex.Length && stream.slots.pendingByIndex[index];
             bool candidate = enqueue && stream.pendingInitialized && IsSendCandidate(nt, player, GetLocalPlayer());
 
             if (candidate)
@@ -1350,7 +1238,7 @@ namespace PurrNet.Modules
             ClearAdaptive(stream, nid);
             stream.generationOverrides.Remove(nid);
 
-            if (enqueue && stream.pendingInitialized && TryGetRegisteredTransform(nid, out var nt) &&
+            if (enqueue && stream.pendingInitialized && _registry.TryGet(nid, out var nt) &&
                 IsSendCandidate(nt, player, GetLocalPlayer()))
                 AddPending(stream, nt);
             else
@@ -1381,7 +1269,7 @@ namespace PurrNet.Modules
 
         private void ReapplyMembership(PlayerID player, NTUnreliableSendStream stream, NetworkID nid)
         {
-            bool candidate = TryGetRegisteredTransform(nid, out var nt) &&
+            bool candidate = _registry.TryGet(nid, out var nt) &&
                              IsSendCandidate(nt, player, GetLocalPlayer());
             ApplyInvalidation(player, stream, nid, candidate);
         }
@@ -1402,7 +1290,7 @@ namespace PurrNet.Modules
 
         internal void PrepareTargetedReset(PlayerID target, NetworkID nid, byte gen, uint genEpoch)
         {
-            if (_global != null && TryGetRegisteredTransform(nid, out var resetNt))
+            if (_global != null && _registry.TryGet(nid, out var resetNt))
             {
                 int index = resetNt.registration.GetIndex(_asServer);
                 foreach (var stream in sendGroups.Values)
@@ -1428,7 +1316,7 @@ namespace PurrNet.Modules
 
         internal void ClearGenerationOverrides(NetworkID nid)
         {
-            bool hasTransform = TryGetRegisteredTransform(nid, out var nt);
+            bool hasTransform = _registry.TryGet(nid, out var nt);
             var localPlayer = hasTransform ? GetLocalPlayer() : default;
 
             if (hasTransform)
@@ -1468,13 +1356,13 @@ namespace PurrNet.Modules
             if (_manager.tickModule.hasQueuedTicks && !NTUnreliable.IsAnchorTick(_currentTick))
                 return;
 
-            int ntCount = _networkTransforms.Count;
+            int ntCount = _registry.Count;
             _changedTransforms.Clear();
 
             _gatherStateMarker.Begin();
             for (var i = 0; i < ntCount; i++)
             {
-                var nt = _networkTransforms[i];
+                var nt = _registry[i];
                 if (nt.IsControlling(localPlayer, _asServer))
                 {
                     uint previousRevision = nt.capturedRevision;
