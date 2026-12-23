@@ -91,7 +91,8 @@ namespace PurrNet
         }
 
         /// <summary>
-        /// Subscribe to a broadcast
+        /// Subscribe to a broadcast once per message type, callback and role.
+        /// Repeating a subscription preserves its original callback order.
         /// </summary>
         /// <param name="callback">The callback of the broadcast upon receiving data</param>
         /// <param name="asServer">Whether it's the server or client listening for data</param>
@@ -101,7 +102,7 @@ namespace PurrNet
             => _subscriptions.Subscribe(this, callback, asServer);
 
         /// <summary>
-        /// Subscribe to a broadcast
+        /// Subscribe to a broadcast on both roles. Existing subscriptions are kept in place.
         /// </summary>
         /// <param name="callback">The callback of the broadcast upon receiving data</param>
         /// <typeparam name="T">The data type to broadcast</typeparam>

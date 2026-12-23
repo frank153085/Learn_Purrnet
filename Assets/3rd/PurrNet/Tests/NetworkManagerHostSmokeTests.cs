@@ -165,6 +165,81 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator DuplicateSubscriptionsKeepOneCallbackPerRoleAcrossRestart()
+        {
+            var server = new List<int>();
+            var client = new List<int>();
+            void First(PlayerID _, int value, bool asServer) => (asServer ? server : client).Add(value);
+            void Last(PlayerID _, int value, bool asServer) => (asServer ? server : client).Add(-value);
+
+            manager.Subscribe<int>(First);
+            manager.Subscribe<int>(Last);
+            manager.Subscribe<int>(First, false);
+            for (int run = 1; run <= 2; run++)
+            {
+                manager.StartHost();
+                yield return WaitForHost($"subscription login #{run}");
+                if (run == 1)
+                    manager.Subscribe<int>(First, true);
+
+                manager.SendToServer(run);
+                manager.Send(manager.localPlayer, run);
+                yield return WaitFor(manager, () => server.Contains(-run) && client.Contains(-run), "both broadcasts");
+
+                manager.StopClient();
+                manager.StopServer();
+                yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected &&
+                    manager.serverState == ConnectionState.Disconnected, $"subscription cleanup #{run}");
+            }
+
+            CollectionAssert.AreEqual(new[] { 1, -1, 2, -2 }, server);
+            CollectionAssert.AreEqual(new[] { 1, -1, 2, -2 }, client);
+        }
+
+        [UnityTest]
+        public IEnumerator UnsubscribeRemovesRepeatedLiveBroadcastRegistration()
+        {
+            manager.StartHost();
+            yield return WaitForHost("login");
+
+            var received = new List<int>();
+            void Removed(PlayerID _, int value, bool server) => received.Add(-value);
+            manager.Subscribe<int>(Removed, true);
+            manager.Subscribe<int>((_, value, _) => received.Add(value), true);
+            manager.Subscribe<int>(Removed, true);
+            manager.Unsubscribe<int>(Removed, true);
+
+            manager.SendToServer(1);
+            yield return WaitFor(manager, () => received.Contains(1), "server broadcast");
+            CollectionAssert.AreEqual(new[] { 1 }, received);
+        }
+
+        [UnityTest]
+        public IEnumerator ResetDetachesManagerSubscriptionsAndPreservesDirectCallbackOrder()
+        {
+            manager.StartHost();
+            yield return WaitForHost("login");
+
+            var received = new List<int>();
+            void Shared(PlayerID _, int value, bool server) => received.Add(value);
+            void ManagerOnly(PlayerID _, int value, bool server) => received.Add(value * 10);
+            var direct = manager.GetModule<PlayersBroadcaster>(true);
+            direct.Subscribe<int>(Shared);
+            direct.Subscribe<int>((_, value, _) => received.Add(-value));
+            direct.Subscribe<int>(Shared);
+            manager.Subscribe<int>(Shared, true);
+            manager.Subscribe<int>((_, _, _) => received.Add(0), true);
+            manager.ResetInternalState();
+            manager.Unsubscribe<int>(Shared, true);
+            manager.Subscribe<int>(ManagerOnly, true);
+            direct.Unsubscribe<int>(ManagerOnly);
+
+            manager.SendToServer(1);
+            yield return WaitFor(manager, () => received.Contains(-1), "direct broadcast");
+            CollectionAssert.AreEqual(new[] { 1, -1, 1, 10 }, received);
+        }
+
+        [UnityTest]
         public IEnumerator HostSubscriptionsPreserveRoleOrderAndReplayBroadcastsOnRestart()
         {
             var starts = new List<string>();

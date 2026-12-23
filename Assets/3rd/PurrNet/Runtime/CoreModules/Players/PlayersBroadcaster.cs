@@ -11,6 +11,8 @@ namespace PurrNet
 
     internal interface IPlayerBroadcastCallback
     {
+        bool fromManager { get; }
+
         bool IsSame(object callback);
 
         void TriggerCallback(PlayerID playerId, BitPacker data, bool asServer);
@@ -19,10 +21,12 @@ namespace PurrNet
     internal readonly partial struct PlayerBroadcastCallback<T> : IPlayerBroadcastCallback
     {
         readonly PlayerBroadcastDelegate<T> callback;
+        public bool fromManager { get; }
 
-        public PlayerBroadcastCallback(PlayerBroadcastDelegate<T> callback)
+        public PlayerBroadcastCallback(PlayerBroadcastDelegate<T> callback, bool fromManager)
         {
             this.callback = callback;
+            this.fromManager = fromManager;
         }
 
         public bool IsSame(object callbackToCmp)
@@ -99,37 +103,54 @@ namespace PurrNet
         }
 
         public void Subscribe<T>(PlayerBroadcastDelegate<T> callback) where T : new()
+            => Subscribe(callback, false);
+
+        // Direct subscriptions may repeat. Manager subscriptions are replayed on reconnect or promotion.
+        internal void Subscribe<T>(PlayerBroadcastDelegate<T> callback, bool fromManager) where T : new()
         {
             var hash = Hasher.GetStableHashU32(typeof(T));
-
-            if (_actions.TryGetValue(hash, out var actions))
+            if (!_actions.TryGetValue(hash, out var actions))
             {
-                actions.Add(new PlayerBroadcastCallback<T>(callback));
+                actions = new List<IPlayerBroadcastCallback>();
+                _actions.Add(hash, actions);
+            }
+            else if (fromManager && FindCallback(actions, callback, true) >= 0)
+            {
                 return;
             }
 
-            _actions.Add(hash, new List<IPlayerBroadcastCallback>
-            {
-                new PlayerBroadcastCallback<T>(callback)
-            });
+            actions.Add(new PlayerBroadcastCallback<T>(callback, fromManager));
         }
 
         public void Unsubscribe<T>(PlayerBroadcastDelegate<T> callback) where T : new()
+            => Unsubscribe(callback, false);
+
+        internal void Unsubscribe<T>(PlayerBroadcastDelegate<T> callback, bool fromManager) where T : new()
         {
             var hash = Hasher.GetStableHashU32(typeof(T));
             if (!_actions.TryGetValue(hash, out var actions))
                 return;
 
-            object boxed = callback;
+            int index = FindCallback(actions, callback, fromManager);
+            if (index >= 0)
+                actions.RemoveAt(index);
+        }
 
+        private static int FindCallback(List<IPlayerBroadcastCallback> actions, object callback, bool fromManager)
+        {
             for (int i = 0; i < actions.Count; i++)
             {
-                if (actions[i].IsSame(boxed))
-                {
-                    actions.RemoveAt(i);
-                    return;
-                }
+                var action = actions[i];
+                if (action.fromManager == fromManager && action.IsSame(callback))
+                    return i;
             }
+            return -1;
+        }
+
+        internal void ClearManagerSubscriptions()
+        {
+            foreach (var actions in _actions.Values)
+                actions.RemoveAll(action => action.fromManager);
         }
 
         /// <summary>

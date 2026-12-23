@@ -344,7 +344,7 @@ namespace PurrNet
             onNetworkStartedSimple = null;
             onNetworkShutdownSimple = null;
 
-            _subscriptions.ClearBroadcasts();
+            _subscriptions.ClearBroadcasts(this);
         }
 
         public ITransport currentTransport => _transport ? _transport.transport : null;

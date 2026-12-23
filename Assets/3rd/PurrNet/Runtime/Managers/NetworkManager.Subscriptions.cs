@@ -95,14 +95,21 @@ namespace PurrNet
                 }
             }
 
-            public void ClearBroadcasts()
+            public void ClearBroadcasts(NetworkManager manager)
             {
+                if (manager.TryGetModule(out PlayersBroadcaster server, true))
+                    server.ClearManagerSubscriptions();
+                if (manager.TryGetModule(out PlayersBroadcaster client, false))
+                    client.ClearManagerSubscriptions();
                 _server.Clear();
                 _client.Clear();
             }
 
             public void Subscribe<T>(NetworkManager manager, PlayerBroadcastDelegate<T> callback, bool asServer) where T : new()
             {
+                if (callback == null)
+                    return;
+
                 var handlers = asServer ? _server : _client;
                 if (!handlers.TryGetValue(typeof(T), out var group))
                 {
@@ -110,19 +117,21 @@ namespace PurrNet
                     handlers.Add(typeof(T), group);
                 }
 
-                ((BroadcastHandlers<T>)group).Add(callback);
+                if (!((BroadcastHandlers<T>)group).TryAdd(callback))
+                    return;
+
                 if (manager.TryGetModule(out PlayersBroadcaster broadcaster, asServer))
-                    broadcaster.Subscribe(callback);
+                    broadcaster.Subscribe(callback, fromManager: true);
             }
 
             public void Unsubscribe<T>(NetworkManager manager, PlayerBroadcastDelegate<T> callback, bool asServer) where T : new()
             {
                 var handlers = asServer ? _server : _client;
-                if (handlers.TryGetValue(typeof(T), out var group))
-                    ((BroadcastHandlers<T>)group).RemoveAll(callback);
+                if (!handlers.TryGetValue(typeof(T), out var group) || !((BroadcastHandlers<T>)group).Remove(callback))
+                    return;
 
                 if (manager.TryGetModule(out PlayersBroadcaster broadcaster, asServer))
-                    broadcaster.Unsubscribe(callback);
+                    broadcaster.Unsubscribe(callback, fromManager: true);
             }
 
             public void Replay(NetworkManager manager, bool asServer)
@@ -139,8 +148,7 @@ namespace PurrNet
             {
                 // The new server inherits the client's broadcaster, including client-only handlers.
                 if (manager.TryGetModule(out PlayersBroadcaster broadcaster, true))
-                    foreach (var group in _client.Values)
-                        group.Unsubscribe(broadcaster);
+                    broadcaster.ClearManagerSubscriptions();
 
                 Replay(manager, true);
             }
@@ -149,39 +157,26 @@ namespace PurrNet
             private interface IBroadcastHandlers
             {
                 void Subscribe(PlayersBroadcaster broadcaster);
-                void Unsubscribe(PlayersBroadcaster broadcaster);
             }
 
             private sealed class BroadcastHandlers<T> : IBroadcastHandlers where T : new()
             {
                 private readonly List<PlayerBroadcastDelegate<T>> _callbacks = new();
 
-                public void Add(PlayerBroadcastDelegate<T> callback) => _callbacks.Add(callback);
-
-                // Keep the replay order while removing all duplicates without allocating a predicate.
-                public void RemoveAll(PlayerBroadcastDelegate<T> callback)
+                public bool TryAdd(PlayerBroadcastDelegate<T> callback)
                 {
-                    int kept = 0;
-                    for (int i = 0; i < _callbacks.Count; i++)
-                    {
-                        var current = _callbacks[i];
-                        if (current == callback) continue;
-                        if (kept != i) _callbacks[kept] = current;
-                        kept++;
-                    }
-                    _callbacks.RemoveRange(kept, _callbacks.Count - kept);
+                    if (_callbacks.Contains(callback))
+                        return false;
+                    _callbacks.Add(callback);
+                    return true;
                 }
+
+                public bool Remove(PlayerBroadcastDelegate<T> callback) => _callbacks.Remove(callback);
 
                 public void Subscribe(PlayersBroadcaster broadcaster)
                 {
                     foreach (var callback in _callbacks)
-                        broadcaster.Subscribe(callback);
-                }
-
-                public void Unsubscribe(PlayersBroadcaster broadcaster)
-                {
-                    foreach (var callback in _callbacks)
-                        broadcaster.Unsubscribe(callback);
+                        broadcaster.Subscribe(callback, fromManager: true);
                 }
             }
         }
