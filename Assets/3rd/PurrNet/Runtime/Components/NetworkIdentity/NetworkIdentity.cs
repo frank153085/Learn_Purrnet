@@ -576,8 +576,8 @@ namespace PurrNet
         /// <param name="packer">The packer to write custom data into.</param>
         public void TriggerOnSerialize(BitPacker packer)
         {
-            for (int i = 0; i < _externalModulesView.Count; i++)
-                _externalModulesView[i].OnSerialize(packer);
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
+                _moduleRegistry.registered[i].OnSerialize(packer);
             OnSerialize(packer);
         }
 
@@ -588,8 +588,8 @@ namespace PurrNet
         /// <param name="packer">The packer to read custom data from.</param>
         public void TriggerOnDeserialize(BitPacker packer)
         {
-            for (int i = 0; i < _externalModulesView.Count; i++)
-                _externalModulesView[i].OnDeserialize(packer);
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
+                _moduleRegistry.registered[i].OnDeserialize(packer);
             OnDeserialize(packer);
         }
 
@@ -826,11 +826,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnPoolReset();
+                    _moduleRegistry.registered[i].OnPoolReset();
                 }
                 catch (Exception e)
                 {
@@ -851,10 +851,7 @@ namespace PurrNet
             _serverRole.ResetForPool();
             _clientRole.ResetForPool();
             _cachedHasConnectedOwner = false;
-            _moduleId = 0;
-            _modules.Clear();
-            _nullModules?.Clear();
-            _externalModulesView.Clear();
+            _moduleRegistry.ResetForPool();
             _spawnedCount = 0;
             _onSpawnedQueue?.Clear();
             _subscriptions.Reset(this);
@@ -892,18 +889,15 @@ namespace PurrNet
 
             if (!wasAlreadySpawned)
             {
-                _modules.Clear();
-                _nullModules?.Clear();
-                _externalModulesView.Clear();
-                _moduleId = 0;
+                _moduleRegistry.BeginRegistration();
 
                 OnInitializeModules();
                 CallGeneratedInitMethods();
 
-                foreach (var module in _externalModulesView)
+                foreach (var module in _moduleRegistry.registered)
                     module.OnInitializeModules();
 
-                _subscriptions.BindModules(_externalModulesView);
+                _subscriptions.BindModules(_moduleRegistry.registered);
             }
 
             if (_visitiblityRules && !_visitiblityRules.isInitialized)
@@ -1149,11 +1143,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].PromoteToServer();
+                    _moduleRegistry.registered[i].PromoteToServer();
                 }
                 catch (Exception e)
                 {
@@ -1180,11 +1174,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnSpawnSent();
+                    _moduleRegistry.registered[i].OnSpawnSent();
                 }
                 catch (Exception e)
                 {
@@ -1211,11 +1205,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnSpawnReceived();
+                    _moduleRegistry.registered[i].OnSpawnReceived();
                 }
                 catch (Exception e)
                 {
@@ -1239,11 +1233,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnSpawn(asServer);
+                    _moduleRegistry.registered[i].OnSpawn(asServer);
                 }
                 catch (Exception e)
                 {
@@ -1265,11 +1259,11 @@ namespace PurrNet
                     Debug.LogException(e);
                 }
 
-                for (int i = 0; i < _externalModulesView.Count; i++)
+                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
                 {
                     try
                     {
-                        _externalModulesView[i].OnSpawn();
+                        _moduleRegistry.registered[i].OnSpawn();
                     }
                     catch (Exception e)
                     {
@@ -1292,11 +1286,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnEarlySpawn(asServer);
+                    _moduleRegistry.registered[i].OnEarlySpawn(asServer);
                 }
                 catch (Exception e)
                 {
@@ -1315,11 +1309,11 @@ namespace PurrNet
                     Debug.LogException(e);
                 }
 
-                for (int i = 0; i < _externalModulesView.Count; i++)
+                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
                 {
                     try
                     {
-                        _externalModulesView[i].OnEarlySpawn();
+                        _moduleRegistry.registered[i].OnEarlySpawn();
                     }
                     catch (Exception e)
                     {
@@ -1349,11 +1343,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnDespawned(asServer);
+                    _moduleRegistry.registered[i].OnDespawned(asServer);
                 }
                 catch (Exception e)
                 {
@@ -1372,11 +1366,11 @@ namespace PurrNet
                     Debug.LogException(e);
                 }
 
-                for (int i = 0; i < _externalModulesView.Count; i++)
+                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
                 {
                     try
                     {
-                        _externalModulesView[i].OnDespawned();
+                        _moduleRegistry.registered[i].OnDespawned();
                     }
                     catch (Exception e)
                     {
@@ -1396,11 +1390,7 @@ namespace PurrNet
             RecacheHasConnectedOwner();
 
             if (_spawnedCount == 0 && !preserveModules)
-            {
-                _externalModulesView.Clear();
-                _modules.Clear();
-                _nullModules?.Clear();
-            }
+                _moduleRegistry.ClearAfterDespawn();
         }
 
         internal void TriggerOnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer, bool isSpawner)
@@ -1425,11 +1415,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnOwnerChanged(oldOwner, newOwner, asServer);
+                    _moduleRegistry.registered[i].OnOwnerChanged(oldOwner, newOwner, asServer);
                 }
                 catch (Exception e)
                 {
@@ -1438,7 +1428,7 @@ namespace PurrNet
 
                 try
                 {
-                    _externalModulesView[i].OnOwnerChanged(oldOwner, newOwner, isSpawner, asServer);
+                    _moduleRegistry.registered[i].OnOwnerChanged(oldOwner, newOwner, isSpawner, asServer);
                 }
                 catch (Exception e)
                 {
@@ -1450,9 +1440,9 @@ namespace PurrNet
             // change on transfer, so no add/remove fires. Emulate it so their catch-up logic runs.
             if (asServer && !isSpawner)
             {
-                for (int i = 0; i < _externalModulesView.Count; i++)
+                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
                 {
-                    var module = _externalModulesView[i];
+                    var module = _moduleRegistry.registered[i];
 
                     if (!module.ownerOnly)
                         continue;
@@ -1498,11 +1488,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnOwnerDisconnected(ownerId);
+                    _moduleRegistry.registered[i].OnOwnerDisconnected(ownerId);
                 }
                 catch (Exception e)
                 {
@@ -1524,11 +1514,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnOwnerReconnected(ownerId);
+                    _moduleRegistry.registered[i].OnOwnerReconnected(ownerId);
                 }
                 catch (Exception e)
                 {
@@ -1557,9 +1547,9 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
-                var module = _externalModulesView[i];
+                var module = _moduleRegistry.registered[i];
 
                 if (module.ownerOnly && target != owner)
                     continue;
@@ -1640,9 +1630,9 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
-                var module = _externalModulesView[i];
+                var module = _moduleRegistry.registered[i];
 
                 if (module.ownerOnly && target != owner)
                     continue;
@@ -1690,11 +1680,11 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _externalModulesView.Count; i++)
+            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
             {
                 try
                 {
-                    _externalModulesView[i].OnObserverRemoved(target);
+                    _moduleRegistry.registered[i].OnObserverRemoved(target);
                 }
                 catch (Exception e)
                 {
