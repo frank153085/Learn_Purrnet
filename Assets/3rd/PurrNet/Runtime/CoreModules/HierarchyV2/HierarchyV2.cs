@@ -159,12 +159,11 @@ namespace PurrNet.Modules
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 () => _prototypeCache.Clear(), KickFailedPlayer);
             _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
-            var finishes = new List<SpawnID>();
-            _asyncObservers = new AsyncObserverTracker(finishes, OnAsyncObserverAdded,
+            _completions = new SpawnCompletionQueue(sceneId, playersManager, CompleteLocalSpawn);
+            _asyncObservers = new AsyncObserverTracker(_completions, OnAsyncObserverAdded,
                 SendAsyncObserverState, (player, root) => SendDespawnPacket(player, root, false),
                 EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
             _asyncSpawns = new AsyncSpawnCoordinator(this, sceneId, _registry, _pendingSpawns);
-            _completions = new SpawnCompletionQueue(sceneId, playersManager, _asyncObservers, finishes, CompleteLocalSpawn);
 
             _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
             _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
@@ -2398,7 +2397,7 @@ namespace PurrNet.Modules
             _completions.NotifySent();
             _manager.FlushBatchedRPCs();
             onPreFinishSpawn?.Invoke(_sceneId);
-            _completions.FlushFinishes(_asServer);
+            _completions.FlushFinishes(_asServer, _asyncObservers);
             _completions.FlushLocal(IsServerHost());
             _spawnBatches.KickFailedPlayers();
         }

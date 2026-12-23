@@ -13,7 +13,13 @@ namespace PurrNet.Tests
         private static readonly PlayerID Other = new(2, false);
         private static readonly SpawnID Id = new(3, Player, default);
 
-        private readonly List<SpawnID> _finishes = new();
+        private sealed class RecordedFinishes : List<SpawnID>, ISpawnFinishQueue
+        {
+            public void EnqueueFinish(SpawnID id) => Add(id);
+            public void RevokeFinish(SpawnID id) => Remove(id);
+        }
+
+        private readonly RecordedFinishes _finishes = new();
         private readonly List<string> _events = new();
         private AsyncObserverTracker _tracker;
         private List<NetworkIdentity> _transaction;
@@ -219,7 +225,7 @@ namespace PurrNet.Tests
         public void ClearReleasesReadyPendingAndFailedObserversWhilePreservingUnrelatedFinishes()
         {
             var unrelated = new SpawnID(99, Player, default);
-            _finishes.Add(unrelated);
+            _finishes.EnqueueFinish(unrelated);
             Stage(Player);
             _tracker.MarkSent(Id);
             _tracker.ReceiveReady(Player, Id, true);

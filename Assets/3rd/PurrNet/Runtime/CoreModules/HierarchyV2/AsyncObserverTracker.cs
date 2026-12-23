@@ -11,7 +11,7 @@ namespace PurrNet.Modules
     [DontPack]
     internal sealed class AsyncObserverTracker
     {
-        private readonly List<SpawnID> _toCompleteNextFrame;
+        private readonly ISpawnFinishQueue _finishes;
         private readonly ObserverAction _observerAdded;
         private readonly Action<PlayerID, List<NetworkIdentity>> _sendObserverState;
         private readonly ObserverAction _despawn;
@@ -50,11 +50,11 @@ namespace PurrNet.Modules
             }
         }
 
-        public AsyncObserverTracker(List<SpawnID> toCompleteNextFrame, ObserverAction observerAdded,
+        public AsyncObserverTracker(ISpawnFinishQueue finishes, ObserverAction observerAdded,
             Action<PlayerID, List<NetworkIdentity>> sendObserverState, ObserverAction despawn,
             Action<PlayerID, Transform> evaluateVisibility, Func<NetworkID, NetworkIdentity> resolve)
         {
-            _toCompleteNextFrame = toCompleteNextFrame;
+            _finishes = finishes;
             _observerAdded = observerAdded;
             _sendObserverState = sendObserverState;
             _despawn = despawn;
@@ -154,7 +154,7 @@ namespace PurrNet.Modules
                 // Finish must be sent only after observer-state packets produced above have flushed,
                 // and only if no callback cancelled the transaction while it was being promoted.
                 if (_ready.ContainsKey(id))
-                    _toCompleteNextFrame.Add(id);
+                    _finishes.EnqueueFinish(id);
             }
             finally
             {
@@ -218,7 +218,7 @@ namespace PurrNet.Modules
                 var key = readyIds[keyIndex];
                 if (!_ready.Remove(key, out var ready))
                     continue;
-                _toCompleteNextFrame.Remove(key);
+                _finishes.RevokeFinish(key);
                 AddRoot(ready, cancelledRoots);
 
                 for (var i = 0; i < ready.identities.Count; i++)
@@ -399,7 +399,7 @@ namespace PurrNet.Modules
             foreach (var pair in _ready)
             {
                 var ready = pair.Value;
-                _toCompleteNextFrame.Remove(pair.Key);
+                _finishes.RevokeFinish(pair.Key);
                 for (var i = 0; i < ready.identities.Count; i++)
                 {
                     var identity = ready.identities[i];

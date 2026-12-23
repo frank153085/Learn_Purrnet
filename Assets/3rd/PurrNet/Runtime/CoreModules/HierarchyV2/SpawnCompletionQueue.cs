@@ -5,34 +5,36 @@ using PurrNet.Pooling;
 
 namespace PurrNet.Modules
 {
+    // Ready transactions may enqueue or revoke a finish until grouping starts.
+    internal interface ISpawnFinishQueue
+    {
+        void EnqueueFinish(SpawnID id);
+        void RevokeFinish(SpawnID id);
+    }
+
     // A local spawn has two separate milestones. Notify OnSpawnSent before RPCs
     // flush, then send FinishSpawn packets and drain local OnSpawned callbacks.
     [DontPack]
-    internal sealed class SpawnCompletionQueue
+    internal sealed class SpawnCompletionQueue : ISpawnFinishQueue
     {
         private readonly SceneID _sceneId;
         private readonly IPlayerBroadcaster _players;
-        private readonly AsyncObserverTracker _asyncObservers;
         private readonly Action<NetworkIdentity, bool> _completeLocal;
 
         private HashSet<NetworkIdentity> _pending = new();
         private HashSet<NetworkIdentity> _draining = new();
         private readonly HashSet<NetworkIdentity> _notified = new();
 
-        // Shared with AsyncObserverTracker so a visibility change can still revoke
-        // a Ready transaction up to the moment its finish is grouped for sending.
-        private readonly List<SpawnID> _finishes;
+        private readonly List<SpawnID> _finishes = new();
         private readonly Dictionary<SpawnID, List<PlayerID>> _targets = new();
         private readonly List<SpawnID> _order = new();
         private bool _flushingFinishes;
 
-        public SpawnCompletionQueue(SceneID sceneId, IPlayerBroadcaster players, AsyncObserverTracker asyncObservers,
-            List<SpawnID> finishes, Action<NetworkIdentity, bool> completeLocal)
+        public SpawnCompletionQueue(SceneID sceneId, IPlayerBroadcaster players,
+            Action<NetworkIdentity, bool> completeLocal)
         {
             _sceneId = sceneId;
             _players = players;
-            _asyncObservers = asyncObservers;
-            _finishes = finishes;
             _completeLocal = completeLocal;
         }
 
@@ -102,7 +104,10 @@ namespace PurrNet.Modules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void EnqueueFinish(SpawnID id) => _finishes.Add(id);
 
-        public void FlushFinishes(bool asServer)
+        // Preserve duplicate targets. Each cancelled transaction revokes one occurrence.
+        void ISpawnFinishQueue.RevokeFinish(SpawnID id) => _finishes.Remove(id);
+
+        public void FlushFinishes(bool asServer, AsyncObserverTracker asyncObservers)
         {
             int count = _finishes.Count;
             if (count == 0 || _flushingFinishes)
@@ -112,7 +117,7 @@ namespace PurrNet.Modules
             try
             {
                 if (asServer)
-                    FlushServer(count);
+                    FlushServer(count, asyncObservers);
                 else
                     FlushClient(count);
 
@@ -140,7 +145,7 @@ namespace PurrNet.Modules
             _players.SendToServer(new FinishSpawnPacketBatch { sceneId = _sceneId, packetIds = ids });
         }
 
-        private void FlushServer(int count)
+        private void FlushServer(int count, AsyncObserverTracker asyncObservers)
         {
             int sent = 0;
             try
@@ -149,12 +154,12 @@ namespace PurrNet.Modules
                 if (count == 1)
                 {
                     var id = _finishes[0];
-                    _asyncObservers.BeginFinish(id);
+                    asyncObservers.BeginFinish(id);
                     _players.Send(id.target, FinishPacket(id.WithTarget(default)));
                     return;
                 }
 
-                GroupFinishes(count);
+                GroupFinishes(count, asyncObservers);
                 while (sent < _order.Count)
                 {
                     // Only adjacent keys with the same ordered recipients can share a packet.
@@ -169,12 +174,12 @@ namespace PurrNet.Modules
             }
             catch
             {
-                RetainUnsent(count, sent);
+                RetainUnsent(count, sent, asyncObservers);
                 throw;
             }
             finally
             {
-                _asyncObservers.EndFinishBatch();
+                asyncObservers.EndFinishBatch();
                 if (_targets.Count > 0)
                 {
                     foreach (var targets in _targets.Values)
@@ -187,7 +192,7 @@ namespace PurrNet.Modules
 
         private FinishSpawnPacket FinishPacket(SpawnID id) => new() { sceneId = _sceneId, packetIdx = id };
 
-        private void GroupFinishes(int count)
+        private void GroupFinishes(int count, AsyncObserverTracker asyncObservers)
         {
             for (int i = 0; i < count; i++)
             {
@@ -201,7 +206,7 @@ namespace PurrNet.Modules
                 }
 
                 targets.Add(id.target);
-                _asyncObservers.BeginFinish(id);
+                asyncObservers.BeginFinish(id);
             }
         }
 
@@ -228,7 +233,7 @@ namespace PurrNet.Modules
                 _players.Send(targets, batch);
         }
 
-        private void RetainUnsent(int count, int sent)
+        private void RetainUnsent(int count, int sent, AsyncObserverTracker asyncObservers)
         {
             // One key can occur at multiple positions in the original queue. Remove
             // successful keys from the lookup before compacting the original prefix.
@@ -245,7 +250,7 @@ namespace PurrNet.Modules
                 if (sent > 0 && !_targets.ContainsKey(id.WithTarget(default)))
                     continue;
 
-                if (_asyncObservers.TryRestoreFinish(id))
+                if (asyncObservers.TryRestoreFinish(id))
                     _finishes[kept++] = id;
             }
             _finishes.RemoveRange(kept, count - kept);

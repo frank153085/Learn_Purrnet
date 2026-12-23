@@ -82,13 +82,12 @@ namespace PurrNet.Tests
             _recorder = new Recorder();
             _completed.Clear();
             _onComplete = null;
-            var finishes = new List<SpawnID>();
-            _observers = new AsyncObserverTracker(finishes, (_, _) => { }, (_, _) => { }, null, null, null);
-            _queue = new SpawnCompletionQueue(Scene, _recorder, _observers, finishes, (identity, host) =>
+            _queue = new SpawnCompletionQueue(Scene, _recorder, (identity, host) =>
             {
                 _completed.Add((identity, host));
                 _onComplete?.Invoke();
             });
+            _observers = new AsyncObserverTracker(_queue, (_, _) => { }, (_, _) => { }, null, null, null);
 
             _go = new GameObject("Spawn completion tests");
             _go.SetActive(false);
@@ -120,17 +119,17 @@ namespace PurrNet.Tests
         public void ClientPreservesIdsAndReleasesFailedBatchBeforeRetry()
         {
             _queue.EnqueueFinish(Id(1, A, B));
-            _queue.FlushFinishes(false);
+            _queue.FlushFinishes(false, _observers);
             AssertPacket(0, "server", Id(1, A, B));
 
             _queue.EnqueueFinish(Id(2, A));
             _queue.EnqueueFinish(Id(3, B));
             _recorder.onSend = () => throw new InvalidOperationException("Send failure");
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(false));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(false, _observers));
             Assert.IsTrue(_recorder.lastBatch.isDisposed);
             _recorder.onSend = null;
-            _queue.FlushFinishes(false);
-            _queue.FlushFinishes(false);
+            _queue.FlushFinishes(false, _observers);
+            _queue.FlushFinishes(false, _observers);
             Assert.AreEqual(3, _recorder.packets.Count);
             AssertPacket(1, "server", Id(2, A), Id(3, B));
             AssertPacket(2, "server", Id(2, A), Id(3, B));
@@ -146,8 +145,8 @@ namespace PurrNet.Tests
                          Id(4, A, B), Id(5, A, B)
                      })
                 _queue.EnqueueFinish(id);
-            _queue.FlushFinishes(true);
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
+            _queue.FlushFinishes(true, _observers);
 
             Assert.AreEqual(4, _recorder.packets.Count);
             AssertPacket(0, "1,2", Id(1), Id(2));
@@ -163,7 +162,7 @@ namespace PurrNet.Tests
             _queue.EnqueueFinish(Id(1, B));
             _queue.EnqueueFinish(Id(1, B));
             _queue.EnqueueFinish(Id(1, A));
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
             Assert.AreEqual(1, _recorder.packets.Count);
             AssertPacket(0, "2,2,1", Id(1));
         }
@@ -175,11 +174,11 @@ namespace PurrNet.Tests
             _queue.EnqueueFinish(Id(1, B));
             _queue.EnqueueFinish(Id(1, A));
             _recorder.onSend = () => throw new InvalidOperationException("Send failure");
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
             _recorder.onSend = null;
-            _queue.FlushFinishes(true);
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
+            _queue.FlushFinishes(true, _observers);
 
             Assert.AreEqual(3, _recorder.packets.Count);
             for (int i = 0; i < 3; i++)
@@ -198,11 +197,11 @@ namespace PurrNet.Tests
                 _queue.EnqueueFinish(Id(5, B));
                 throw new InvalidOperationException("Second send failed");
             };
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
             Assert.IsTrue(_recorder.lastBatch.isDisposed);
             _recorder.onSend = null;
-            _queue.FlushFinishes(true);
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
+            _queue.FlushFinishes(true, _observers);
 
             Assert.AreEqual(5, _recorder.packets.Count);
             AssertPacket(0, "1,2", Id(1));
@@ -221,11 +220,11 @@ namespace PurrNet.Tests
             {
                 _recorder.onSend = null;
                 _queue.EnqueueFinish(Id(2, B));
-                _queue.FlushFinishes(asServer);
+                _queue.FlushFinishes(asServer, _observers);
             };
-            _queue.FlushFinishes(asServer);
+            _queue.FlushFinishes(asServer, _observers);
             Assert.AreEqual(1, _recorder.packets.Count);
-            _queue.FlushFinishes(asServer);
+            _queue.FlushFinishes(asServer, _observers);
             Assert.AreEqual(2, _recorder.packets.Count);
             AssertPacket(1, asServer ? "2" : "server", asServer ? Id(2) : Id(2, B));
         }
@@ -245,14 +244,54 @@ namespace PurrNet.Tests
                 if (_recorder.packets.Count == 1)
                     throw new InvalidOperationException("Send failure");
             };
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
             Assert.IsTrue(_observers.HasActive);
-            _queue.FlushFinishes(true);
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
+            _queue.FlushFinishes(true, _observers);
             Assert.IsFalse(_observers.HasActive);
             Assert.AreEqual(2, _recorder.packets.Count);
             AssertPacket(0, "1", Id(7, default, B));
             AssertPacket(1, "1", Id(7, default, B));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RevokingNewReadyDuringSendPreservesOtherWorkAndFailedPrefix(bool fail)
+        {
+            var identities = new List<NetworkIdentity> { _first };
+            var ready = Id(4, B);
+            Assert.IsTrue(_first.TryAddObserver(B));
+            Assert.IsTrue(_observers.MoveToPending(ready, B, identities));
+            _observers.MarkSent(ready);
+            _queue.EnqueueFinish(Id(1, A));
+            _recorder.onSend = () =>
+            {
+                _recorder.onSend = null;
+                _queue.EnqueueFinish(Id(2, B));
+                _observers.ReceiveReady(B, ready, true);
+                _queue.EnqueueFinish(Id(3, A));
+                _observers.CancelIntersecting(B, identities);
+                if (fail)
+                    throw new InvalidOperationException("Interrupted after cancelling a new finish");
+            };
+
+            if (fail)
+                Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
+            else
+                _queue.FlushFinishes(true, _observers);
+
+            Assert.IsFalse(_observers.HasActive);
+            Assert.IsFalse(_first.IsObserver(B));
+            Assert.AreEqual(1, _recorder.packets.Count);
+            _queue.FlushFinishes(true, _observers);
+            _queue.FlushFinishes(true, _observers);
+            int next = fail ? 2 : 1;
+            Assert.AreEqual(next + 2, _recorder.packets.Count);
+            AssertPacket(0, "1", Id(1));
+            if (fail)
+                AssertPacket(1, "1", Id(1));
+            AssertPacket(next, "2", Id(2));
+            AssertPacket(next + 1, "1", Id(3));
         }
 
         [Test]
@@ -273,14 +312,14 @@ namespace PurrNet.Tests
                 if (_recorder.packets.Count == 2)
                     throw new InvalidOperationException("Second send failed");
             };
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
             Assert.IsTrue(_observers.HasActive);
             _observers.CancelIntersecting(A, identities);
             _observers.CancelIntersecting(B, identities);
             Assert.IsTrue(_first.IsObserver(A));
             Assert.IsFalse(_first.IsObserver(B));
             Assert.IsFalse(_observers.HasActive);
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
             Assert.AreEqual(2, _recorder.packets.Count);
         }
 
@@ -301,10 +340,10 @@ namespace PurrNet.Tests
                 _queue.EnqueueFinish(Id(3, A));
                 throw new InvalidOperationException("Send interrupted by shutdown");
             };
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
             Assert.IsFalse(_observers.HasActive);
             _recorder.onSend = null;
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
 
             Assert.AreEqual(3, _recorder.packets.Count);
             AssertPacket(0, "1,1", Id(1));
@@ -323,12 +362,12 @@ namespace PurrNet.Tests
             _queue.EnqueueFinish(Id(1, A));
             _queue.NotifySent();
             _recorder.onSend = () => throw new InvalidOperationException("Send failure");
-            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true));
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushFinishes(true, _observers));
 
             _recorder.onSend = null;
             _queue.EnqueueLocal(added);
             _queue.NotifySent();
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
             _queue.FlushLocal(false);
             Assert.AreEqual(1, original.notifications);
             Assert.AreEqual(1, added.notifications);
@@ -353,11 +392,30 @@ namespace PurrNet.Tests
             if (revoke)
                 _observers.CancelIntersecting(A, identities);
             _recorder.onSend = () => Assert.IsFalse(_observers.HasActive);
-            _queue.FlushFinishes(true);
+            _queue.FlushFinishes(true, _observers);
             Assert.IsFalse(_observers.HasActive);
             Assert.AreEqual(revoke ? 0 : 1, _recorder.packets.Count);
             if (!revoke)
                 AssertPacket(0, "1", Id(1));
+        }
+
+        [Test]
+        public void RevokingOneAsyncFinishKeepsTheMatchingRegularFinish()
+        {
+            var identities = new List<NetworkIdentity> { _first };
+            var id = Id(1, A);
+            _queue.EnqueueFinish(id);
+            Assert.IsTrue(_first.TryAddObserver(A));
+            Assert.IsTrue(_observers.MoveToPending(id, A, identities));
+            _observers.MarkSent(id);
+            _observers.ReceiveReady(A, id, true);
+
+            _observers.CancelIntersecting(A, identities);
+            _queue.FlushFinishes(true, _observers);
+
+            Assert.IsFalse(_observers.HasActive);
+            Assert.AreEqual(1, _recorder.packets.Count);
+            AssertPacket(0, "1", Id(1));
         }
 
         [Test]
