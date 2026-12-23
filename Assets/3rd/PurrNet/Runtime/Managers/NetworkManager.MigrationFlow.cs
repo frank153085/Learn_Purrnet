@@ -159,7 +159,7 @@ namespace PurrNet
         {
             _migration.preserveClient = false;
 
-            if (_transportLayer != null && _transportLayer.clientState == ConnectionState.Disconnected)
+            if (_transportBinding.layer != null && _transportBinding.layer.clientState == ConnectionState.Disconnected)
                 _clientBindings.cleanupPending = true;
         }
 
@@ -431,14 +431,14 @@ namespace PurrNet
                      Time.unscaledTimeAsDouble - connectStartedAt < TransferToNewServerConnectTimeoutSeconds))
                     continue;
 
-                _clientStopRequested = true;
+                _clientDisconnect.SetLocalRequest(true);
                 _transport.StopClientInternalOnly();
                 _clientBindings.cleanupPending = false;
 
                 if (!await WaitForHostMigration(run, IsTransportClientDisconnected))
                     return false;
 
-                _clientStopRequested = false;
+                _clientDisconnect.SetLocalRequest(false);
                 // Also after a login that was lost again right away, or that old login would count for this connection.
                 _migration.resetOnLogin = _clientModules.hasModules;
                 connectStartedAt = Time.unscaledTimeAsDouble;
@@ -456,7 +456,7 @@ namespace PurrNet
 
         private bool IsTransportClientDisconnected()
         {
-            return _transportLayer == null || _transportLayer.clientState == ConnectionState.Disconnected;
+            return _transportBinding.layer == null || _transportBinding.layer.clientState == ConnectionState.Disconnected;
         }
     }
 }

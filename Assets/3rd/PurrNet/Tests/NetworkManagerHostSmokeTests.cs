@@ -603,6 +603,62 @@ namespace PurrNet.Tests
             yield break;
         }
 
+        [UnityTest]
+        public IEnumerator SwitchingOfflineDetachesTheExactTransportAndCannotSplitAnActiveHost()
+        {
+            var initial = (LocalTransport)manager.transport;
+            var next = _host.AddComponent<PromotionListenProbe>();
+            AssertManagerBindings(initial, 1);
+            manager.transport = initial;
+            AssertManagerBindings(initial, 1);
+
+            manager.transport = next;
+            AssertManagerBindings(initial, 0);
+            AssertManagerBindings(next, 1);
+            Assert.AreSame(next, manager.rawTransport);
+            Assert.IsFalse(next.isPumpedExternally);
+            manager.StartHost();
+            yield return WaitForHost("replacement host");
+            Assert.IsTrue(next.isPumpedExternally);
+            Assert.Throws<InvalidOperationException>(() => manager.transport = initial);
+            AssertManagerBindings(initial, 0);
+            AssertManagerBindings(next, 1);
+        }
+
+        [UnityTest]
+        public IEnumerator PreservedClientKeepsItsTransportEvenWhenBothEndsAreOffline()
+        {
+            var initial = (LocalTransport)manager.transport;
+            var next = _host.AddComponent<PromotionListenProbe>();
+            yield return PreserveClientAndStopHost();
+            Assert.Throws<InvalidOperationException>(() => manager.transport = next);
+            AssertManagerBindings(initial, 1);
+            AssertManagerBindings(next, 0);
+            manager.ReleaseClientStateForHostMigration();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected,
+                "release before replacing transport");
+            manager.transport = next;
+            AssertManagerBindings(initial, 0);
+            AssertManagerBindings(next, 1);
+        }
+
+        private void AssertManagerBindings(LocalTransport layer, int expected)
+        {
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            foreach (var name in new[] { nameof(layer.onConnected), nameof(layer.onDisconnected),
+                         nameof(layer.onConnectionState), nameof(layer.onDataReceived) })
+            {
+                var handlers = (Delegate)typeof(LocalTransport).GetField(name, flags).GetValue(layer);
+                int count = 0;
+                if (handlers != null)
+                    foreach (var handler in handlers.GetInvocationList())
+                        if (ReferenceEquals(handler.Target, manager)) count++;
+                Assert.AreEqual(expected, count, name);
+            }
+            Assert.AreSame(expected == 1 ? manager : null, layer.externalPump?.Target);
+        }
+
         private static IEnumerator WaitFor(NetworkManager manager, Func<bool> done, string phase)
         {
             double deadline = Time.realtimeSinceStartupAsDouble + 10;

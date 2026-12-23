@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using PurrNet.Authentication;
 using PurrNet.Logging;
 using PurrNet.Packing;
@@ -117,19 +118,10 @@ namespace PurrNet.Modules
         private readonly ITransport _transport;
         private readonly NetworkManager _networkManager;
 
-        private readonly Dictionary<string, PlayerID> _cookieToPlayerId = new Dictionary<string, PlayerID>();
-        private readonly Dictionary<PlayerID, string> _playerIdToCookie = new Dictionary<PlayerID, string>();
-
-        // What a client knows about the other players' cookies. Once promoted it recognises them by these.
-        private readonly Dictionary<string, PlayerID> _cookieHashToPlayerId = new Dictionary<string, PlayerID>();
-        private readonly Dictionary<PlayerID, string> _playerIdToCookieHash = new Dictionary<PlayerID, string>();
-
-        // Players of this session the new host of a transfer had not seen back yet. Kept with their cookie hashes, so
-        // this client still knows them if it has to take over as well before they arrive.
-        private readonly List<PlayerID> _carriedPlayers = new List<PlayerID>();
+        private readonly PlayerReconnectIndex _reconnect = new(initialCapacity: 0);
 
         /// <summary>Players of this session a transfer left behind that the current host has not seen back yet.</summary>
-        internal IReadOnlyList<PlayerID> carriedPlayers => _carriedPlayers;
+        internal IReadOnlyList<PlayerID> carriedPlayers => _reconnect.carriedPlayers;
 
         private string _localCookie;
 
@@ -476,8 +468,7 @@ namespace PurrNet.Modules
             _promotedLocalPlayerId = localPlayerId;
 
             // Its own client logs in to this server next, and keeps its id whether or not the rules share cookies.
-            if (localPlayerId.HasValue && !string.IsNullOrEmpty(_localCookie))
-                RememberCookieHash(localPlayerId.Value, HashCookie(_localCookie));
+            _reconnect.PreparePromotion(localPlayerId, _localCookie);
             promotedLocalCookie = _localCookie;
             _localCookie = null;
 
@@ -491,25 +482,7 @@ namespace PurrNet.Modules
 
         public void TransferToNewServer()
         {
-            for (var i = 0; i < players.Count; i++)
-            {
-                var player = players[i];
-                if (!player.isBot && !player.isServer && player != localPlayerId && !_carriedPlayers.Contains(player))
-                    _carriedPlayers.Add(player);
-            }
-
-            if (localPlayerId.HasValue)
-                _carriedPlayers.Remove(localPlayerId.Value);
-
-            // The new server sends its own, for the players it has. Players still on their way keep theirs.
-            using (var known = DisposableList<PlayerID>.Create(_playerIdToCookieHash.Keys))
-            {
-                for (var i = 0; i < known.Count; i++)
-                {
-                    if (!_carriedPlayers.Contains(known[i]))
-                        ForgetCookieHash(known[i]);
-                }
-            }
+            _reconnect.BeginTransfer(players, localPlayerId);
 
             _localCookie = null;
             lastNid = null;
@@ -586,51 +559,9 @@ namespace PurrNet.Modules
         /// Try to get the cookie of a playerId.
         /// Good for session management. Only the server knows the cookies of other players.
         /// </summary>
-        public bool TryGetCookie(PlayerID playerId, out string cookie)
-        {
-            return _playerIdToCookie.TryGetValue(playerId, out cookie);
-        }
-
-        private static string HashCookie(string cookie)
-        {
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            return Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(cookie)));
-        }
-
-        private void ForgetCookieHash(PlayerID playerId)
-        {
-            if (!_playerIdToCookieHash.TryGetValue(playerId, out var hash))
-                return;
-
-            _playerIdToCookieHash.Remove(playerId);
-            if (_cookieHashToPlayerId.TryGetValue(hash, out var mapped) && mapped == playerId)
-                _cookieHashToPlayerId.Remove(hash);
-        }
-
-        private void RememberCookieHash(PlayerID playerId, string hash)
-        {
-            _playerIdToCookieHash[playerId] = hash;
-            _cookieHashToPlayerId[hash] = playerId;
-        }
-
-        private bool TryGetPlayerOfCookie(string cookie, out PlayerID playerId)
-        {
-            if (cookie == null)
-            {
-                playerId = default;
-                return false;
-            }
-
-            if (_cookieToPlayerId.TryGetValue(cookie, out playerId))
-                return true;
-
-            if (_cookieHashToPlayerId.Count == 0 || !_cookieHashToPlayerId.TryGetValue(HashCookie(cookie), out playerId))
-                return false;
-
-            _cookieToPlayerId[cookie] = playerId;
-            _playerIdToCookie[playerId] = cookie;
-            return true;
-        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetCookie(PlayerID playerId, out string cookie) =>
+            _reconnect.TryGetCookie(playerId, out cookie);
 
         private void OnClientAuthed(Connection conn, AuthenticationResponse data)
         {
@@ -641,18 +572,13 @@ namespace PurrNet.Modules
             }
 
             if (!_isPromotingToServer && _roster.TryGetPlayer(conn, out var registered) &&
-                (!TryGetPlayerOfCookie(data.cookie, out var claimed) || claimed != registered))
+                (!_reconnect.TryResolveCookie(data.cookie, out var claimed) || claimed != registered))
                 return;
 
-            if (!TryGetPlayerOfCookie(data.cookie, out var playerId))
+            if (!_reconnect.TryResolveCookie(data.cookie, out var playerId))
             {
                 playerId = new PlayerID(++_playerIdCounter, false);
-
-                if (data.cookie != null)
-                {
-                    _cookieToPlayerId.Add(data.cookie, playerId);
-                    _playerIdToCookie.Add(playerId, data.cookie);
-                }
+                _reconnect.RegisterCookie(playerId, data.cookie);
             }
 
             if (_roster.Contains(playerId))
@@ -697,9 +623,7 @@ namespace PurrNet.Modules
         {
             if (_roster.Register(data.connection, data.playerId, out var isReconnect))
             {
-                _carriedPlayers.Remove(data.playerId);
-                if (data.cookie != null)
-                    RememberCookieHash(data.playerId, data.cookie);
+                _reconnect.PeerJoined(data.playerId, data.cookie);
 
                 if (data.lastNidId.HasValue)
                     _lastNidId[data.playerId] = data.lastNidId.Value;
@@ -712,8 +636,7 @@ namespace PurrNet.Modules
 
         private void OnPlayerLeftEvent(Connection conn, PlayerLeftEvent data, bool asServer)
         {
-            if (_carriedPlayers.Remove(data.playerId))
-                ForgetCookieHash(data.playerId);
+            _reconnect.PeerLeft(data.playerId);
             UnregisterPlayer(data.playerId);
         }
 
@@ -770,12 +693,7 @@ namespace PurrNet.Modules
 
             if (_networkManager.networkRules && _networkManager.networkRules.ShouldSharePlayerCookiesWithPeers())
             {
-                if (!_playerIdToCookieHash.TryGetValue(playerId, out cookie) &&
-                    _playerIdToCookie.TryGetValue(playerId, out var playerCookie))
-                {
-                    cookie = HashCookie(playerCookie);
-                    RememberCookieHash(playerId, cookie);
-                }
+                cookie = _reconnect.GetSharedHash(playerId);
 
                 if (_lastNidId.TryGetValue(playerId, out var lastNidId))
                     playerLastNid = lastNidId;

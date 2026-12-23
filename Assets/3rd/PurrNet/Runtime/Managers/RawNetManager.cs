@@ -1,6 +1,5 @@
 using System;
 using System.Collections;
-using System.Collections.Generic;
 using PurrNet.Logging;
 using PurrNet.Modules;
 using PurrNet.Transports;
@@ -10,7 +9,7 @@ using UnityEngine;
 namespace PurrNet
 {
     [AddComponentMenu("PurrNet/Raw Net Manager")]
-    public class RawNetManager : MonoBehaviour, IRegisterModules, INetworkManager
+    public partial class RawNetManager : MonoBehaviour, IRegisterModules, INetworkManager
     {
         [Header("Auto Start Settings")]
         [Tooltip("The flags to determine when the server should automatically start.")]
@@ -33,8 +32,10 @@ namespace PurrNet
         [SerializeField]
         private MTUExceededBehaviour _mtuExceededBehaviour = MTUExceededBehaviour.Fragment;
 
-        private ModulesCollection _serverModules;
-        private ModulesCollection _clientModules;
+        [NonSerialized] private RoleBindings _server = RoleBindings.Create();
+        [NonSerialized] private RoleBindings _client = RoleBindings.Create();
+
+        private ref RoleBindings Role(bool asServer) => ref (asServer ? ref _server : ref _client);
 
         /// <summary>
         /// The start flags of the server.
@@ -65,9 +66,6 @@ namespace PurrNet
         /// Whether the client should automatically start.
         /// </summary>
         public bool shouldAutoStartClient => _transport && NetworkManager.ShouldStart(_startClientFlags);
-
-        private bool _isCleaningClient;
-        private bool _isCleaningServer;
 
         private ITransport _transportLayer;
 
@@ -103,43 +101,21 @@ namespace PurrNet
         /// The state of the server connection.
         /// This is based on the transport listener state.
         /// </summary>
-        public ConnectionState serverState
-        {
-            get
-            {
-                var state = _transportLayer == null ? ConnectionState.Disconnected : _transportLayer.listenerState;
-                return state == ConnectionState.Disconnected && _isCleaningServer
-                    ? ConnectionState.Disconnecting
-                    : state;
-            }
-        }
+        public ConnectionState serverState => _server.GetConnectionState(
+            _transportLayer == null ? ConnectionState.Disconnected : _transportLayer.listenerState);
 
         /// <summary>
         /// The state of the client connection.
         /// This is based on the transport client state.
         /// </summary>
-        public ConnectionState clientState
-        {
-            get
-            {
-                var state = _transportLayer == null ? ConnectionState.Disconnected : _transportLayer.clientState;
-                return state == ConnectionState.Disconnected && _isCleaningClient
-                    ? ConnectionState.Disconnecting
-                    : state;
-            }
-        }
+        public ConnectionState clientState => _client.GetConnectionState(
+            _transportLayer == null ? ConnectionState.Disconnected : _transportLayer.clientState);
 
         public bool isOffline => !isServer && !isClient;
         public bool isServer => _transportLayer != null && _transportLayer.listenerState == ConnectionState.Connected;
         public bool isClient => _transportLayer != null && _transportLayer.clientState == ConnectionState.Connected;
         public NetworkRules networkRules => null;
-        public TickManager tickModule => _serverTickManager ?? _clientTickManager;
-
-        private readonly Dictionary<uint, List<IBroadcastCallback>> _serverActions =
-            new Dictionary<uint, List<IBroadcastCallback>>();
-
-        private readonly Dictionary<uint, List<IBroadcastCallback>> _clientActions =
-            new Dictionary<uint, List<IBroadcastCallback>>();
+        public TickManager tickModule => _server.ticks ?? _client.ticks;
 
         /// <summary>
         /// This event is triggered before the tick.
@@ -162,25 +138,17 @@ namespace PurrNet
         /// </summary>
         public event OnTickDelegate onPostTick;
 
-        private TickManager _clientTickManager;
-        private TickManager _serverTickManager;
-
-        private BroadcastModule _clientBroadcastModule;
-        private BroadcastModule _serverBroadcastModule;
-
         /// <summary>
         /// The players broadcaster of the network manager.
         /// Defaults to the server players broadcaster if the server is active.
         /// Otherwise it defaults to the client players broadcaster.
         /// </summary>
-        public BroadcastModule broadcastModule => _serverBroadcastModule ?? _clientBroadcastModule;
-
-        private bool _isServerTicking;
+        public BroadcastModule broadcastModule => _server.broadcast ?? _client.broadcast;
 
         private void Awake()
         {
-            _serverModules = new ModulesCollection(this, true);
-            _clientModules = new ModulesCollection(this, false);
+            _server.modules = new ModulesCollection(this, true);
+            _client.modules = new ModulesCollection(this, false);
             EnsureTransportLayer();
         }
 
@@ -219,22 +187,8 @@ namespace PurrNet
             Subscribe(callback, false);
         }
 
-        public void Subscribe<T>(BroadcastDelegate<T> callback, bool asServer)
-        {
-            var pendingDict = asServer ? _serverActions : _clientActions;
-            var type = Hasher.GetStableHashU32<T>();
-
-            if (!pendingDict.TryGetValue(type, out var subscriptions))
-            {
-                subscriptions = new List<IBroadcastCallback>();
-                pendingDict[type] = subscriptions;
-            }
-
-            subscriptions.Add(new BroadcastCallback<T>(callback));
-
-            if (TryGetModule(out BroadcastModule broadcaster, asServer))
-                broadcaster.Subscribe(callback);
-        }
+        public void Subscribe<T>(BroadcastDelegate<T> callback, bool asServer) =>
+            Role(asServer).Subscribe(callback);
 
         public void Unsubscribe<T>(BroadcastDelegate<T> callback)
         {
@@ -242,27 +196,8 @@ namespace PurrNet
             Unsubscribe(callback, false);
         }
 
-        public void Unsubscribe<T>(BroadcastDelegate<T> callback, bool asServer)
-        {
-            var pendingDict = asServer ? _serverActions : _clientActions;
-            var type = Hasher.GetStableHashU32<T>();
-
-            if (pendingDict.TryGetValue(type, out var actions))
-            {
-                object boxed = callback;
-                for (int i = 0; i < actions.Count; i++)
-                {
-                    if (actions[i].IsSame(boxed))
-                    {
-                        actions.RemoveAt(i);
-                        break;
-                    }
-                }
-            }
-
-            if (TryGetModule(out BroadcastModule broadcaster, asServer))
-                broadcaster.Unsubscribe(callback);
-        }
+        public void Unsubscribe<T>(BroadcastDelegate<T> callback, bool asServer) =>
+            Role(asServer).Unsubscribe(callback);
 
         /// <summary>
         /// Starts the server.
@@ -337,17 +272,11 @@ namespace PurrNet
             _transport.StopClient(this);
         }
 
-        public void InternalRegisterClientModules()
-        {
-            _clientModules.RegisterModules();
-        }
+        public void InternalRegisterClientModules() => _client.Register();
 
-        public void InternalRegisterServerModules()
-        {
-            _isServerTicking = false;
-            _serverModules.RegisterModules();
-        }
+        public void InternalRegisterServerModules() => _server.Register();
 
+        // Raw transport stops retain both bindings. The next registration replaces the modules.
         public void InternalUnregisterClientModules()
         {
         }
@@ -364,7 +293,7 @@ namespace PurrNet
         /// <param name="asServer">Whether to get the server module or the client module.</param>
         public bool TryGetModule<T>(out T module, bool asServer) where T : INetworkModule
         {
-            return asServer ? _serverModules.TryGetModule(out module) : _clientModules.TryGetModule(out module);
+            return Role(asServer).modules.TryGetModule(out module);
         }
 
         public bool HasModule<T>(bool asServer) where T : INetworkModule
@@ -374,8 +303,8 @@ namespace PurrNet
 
         private void Update()
         {
-            _serverModules.TriggerOnUpdate();
-            _clientModules.TriggerOnUpdate();
+            _server.modules.TriggerOnUpdate();
+            _client.modules.TriggerOnUpdate();
 
             if (_sendFlushRequested)
             {
@@ -389,48 +318,7 @@ namespace PurrNet
 
         public void RegisterModules(ModulesCollection modules, bool asServer)
         {
-            var broadcasting = new BroadcastModule(this, asServer);
-            var tickManager = new TickManager(_tickRate, this, broadcasting, asServer);
-
-            if (asServer)
-            {
-                if (_serverTickManager != null)
-                {
-                    _serverTickManager.onPreTick -= OnServerPreTick;
-                    _serverTickManager.onTick -= OnServerTick;
-                    _serverTickManager.onPostTick -= OnServerPostTick;
-                }
-
-                _serverTickManager = tickManager;
-                _isServerTicking = true;
-
-                _serverTickManager.onPreTick += OnServerPreTick;
-                _serverTickManager.onTick += OnServerTick;
-                _serverTickManager.onPostTick += OnServerPostTick;
-            }
-            else
-            {
-                if (_clientTickManager != null)
-                {
-                    _clientTickManager.onPreTick -= OnClientPreTick;
-                    _clientTickManager.onTick -= OnClientTick;
-                    _clientTickManager.onPostTick -= OnClientPostTick;
-                }
-
-                _clientTickManager = tickManager;
-                _clientTickManager.onPreTick += OnClientPreTick;
-                _clientTickManager.onTick += OnClientTick;
-                _clientTickManager.onPostTick += OnClientPostTick;
-            }
-
-            if (asServer)
-                 _serverBroadcastModule = broadcasting;
-            else _clientBroadcastModule = broadcasting;
-
-            modules.AddModule(tickManager);
-            modules.AddModule(broadcasting);
-
-            RenewSubscriptions(asServer);
+            Role(asServer).Bind(this, in modules, asServer);
         }
 
         public bool isPromotingToServer => false;
@@ -438,20 +326,6 @@ namespace PurrNet
         public bool isTranferingToNewServer => false;
 
         public ITransport currentTransport => _transport ? _transport.transport : null;
-
-        private void RenewSubscriptions(bool asServer)
-        {
-            if (!TryGetModule(out BroadcastModule broadcaster, asServer))
-                return;
-
-            var pendingDict = asServer ? _serverActions : _clientActions;
-
-            foreach (var subscriptionList in pendingDict.Values)
-            {
-                for (var i = 0; i < subscriptionList.Count; i++)
-                    subscriptionList[i].Subscribe(broadcaster);
-            }
-        }
 
         private double _lastSendTime;
 
@@ -472,44 +346,36 @@ namespace PurrNet
 
         private void OnTick()
         {
-            bool serverConnected = serverState == ConnectionState.Connected;
-            bool clientConnected = clientState == ConnectionState.Connected;
+            // Cleanup only distinguishes disconnected from disconnecting. Snapshot the
+            // two connected roles before callbacks can change the transport state.
+            bool serverConnected = isServer;
+            bool clientConnected = isClient;
 
             if (serverConnected)
-                _serverModules.TriggerOnPreFixedUpdate();
+                _server.modules.TriggerOnPreFixedUpdate();
 
             if (clientConnected)
-                _clientModules.TriggerOnPreFixedUpdate();
+                _client.modules.TriggerOnPreFixedUpdate();
 
             if (_transportLayer != null)
                 _transportLayer.ReceiveMessages(tickModule.tickDelta);
 
             if (serverConnected)
-                _serverModules.TriggerOnFixedUpdate();
+                _server.modules.TriggerOnFixedUpdate();
 
             if (clientConnected)
-                _clientModules.TriggerOnFixedUpdate();
+                _client.modules.TriggerOnFixedUpdate();
 
             if (serverConnected)
-                _serverModules.TriggerOnPostFixedUpdate();
+                _server.modules.TriggerOnPostFixedUpdate();
 
             if (clientConnected)
-                _clientModules.TriggerOnPostFixedUpdate();
+                _client.modules.TriggerOnPostFixedUpdate();
 
             SendMessagesNow();
 
-            if (_isCleaningClient && _clientModules.Cleanup())
-            {
-                _clientModules.UnregisterModules();
-                _isCleaningClient = false;
-            }
-
-            if (_isCleaningServer && _serverModules.Cleanup())
-            {
-                _isServerTicking = false;
-                _serverModules.UnregisterModules();
-                _isCleaningServer = false;
-            }
+            _client.FinishCleanup();
+            _server.FinishCleanup();
         }
 
         private void OnDrawGizmos()
@@ -518,10 +384,10 @@ namespace PurrNet
             bool clientConnected = clientState == ConnectionState.Connected;
 
             if (serverConnected)
-                _serverModules.TriggerOnDrawGizmos();
+                _server.modules.TriggerOnDrawGizmos();
 
             if (clientConnected)
-                _clientModules.TriggerOnDrawGizmos();
+                _client.modules.TriggerOnDrawGizmos();
         }
 
         private void OnServerPreTick() => onPreTick?.Invoke(true);
@@ -538,7 +404,7 @@ namespace PurrNet
 
         private void OnClientTick()
         {
-            if (!_isServerTicking)
+            if (!_server.isTicking)
                 OnTick();
             onTick?.Invoke(false);
         }

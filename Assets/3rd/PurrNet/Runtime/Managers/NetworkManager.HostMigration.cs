@@ -51,31 +51,41 @@ namespace PurrNet
         /// </summary>
         public event Action<ClientDisconnectInfo> onClientDisconnected;
 
-        // Set by every local request to stop the client; consumed by the next client disconnect.
-        private bool _clientStopRequested;
+        [NonSerialized] private ClientDisconnectState _clientDisconnect;
 
-        // Set when the server says it kicked or refused this client; consumed by the next client disconnect.
-        private bool _clientKicked;
-
-        internal void MarkClientKicked()
+        // A refusal can trigger a local stop. Both facts belong to the same disconnect.
+        [DontPack]
+        private struct ClientDisconnectState
         {
-            _clientKicked = true;
+            private bool _localRequest;
+            private bool _kicked;
+
+            public void SetLocalRequest(bool requested) => _localRequest = requested;
+            public void MarkKicked() => _kicked = true;
+            public void Reset() => this = default;
+
+            public ClientDisconnectInfo Consume(Connection connection, DisconnectReason reason)
+            {
+                var info = new ClientDisconnectInfo(connection, reason, _localRequest, _kicked);
+                // Migration and disconnect listeners can immediately start another session.
+                Reset();
+                return info;
+            }
         }
+
+        internal void MarkClientKicked() => _clientDisconnect.MarkKicked();
 
         private void RaiseClientDisconnected(Connection conn, DisconnectReason reason)
         {
-            bool local = _clientStopRequested;
-            bool kicked = _clientKicked;
-            _clientStopRequested = false;
-            _clientKicked = false;
+            var info = _clientDisconnect.Consume(conn, reason);
 
             // The new server does not want this client, so the transfer must not connect it again.
-            if (kicked && isTranferingToNewServer)
+            if (info.wasKicked && isTranferingToNewServer)
                 LeaveHostMigration();
 
             try
             {
-                onClientDisconnected?.Invoke(new ClientDisconnectInfo(conn, reason, local, kicked));
+                onClientDisconnected?.Invoke(info);
             }
             catch (Exception e)
             {

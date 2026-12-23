@@ -280,7 +280,7 @@ namespace PurrNet
                     try { relay.SimulationState(ConnectionState.Disconnected); }
                     finally
                     {
-                        _manager._clientStopRequested = reason == DisconnectReason.ClientRequest;
+                        _manager._clientDisconnect.SetLocalRequest(reason == DisconnectReason.ClientRequest);
                         _manager.RaiseClientDisconnected(default, reason);
                     }
                 }

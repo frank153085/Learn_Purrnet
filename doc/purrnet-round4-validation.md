@@ -134,3 +134,33 @@ Windows Mono Player 每轮对 16 个键写入 128 次，5 组交替测量。单�
 UDP 单项 P95 首测 +6.78%、复测 −4.96%。Web 单项中位 +2.87%、P95 +3.35%。Pipe 首测 +5.13% / +25%，原候选复测为 +2.5% / +7.5%。对收包入口请求内联后两项均为 −2.5%，采用内联版。原始记录在本机 `R4Evidence` 下的 `udpAB`、`udpAgain`、`webAB`、`pipeAB`、`pipeRepeated`、`pipeInline`、`transportInline` 和 `r4TransportTrace`。测试记录为 `r4TransportBaseFinal.xml` 和 `r4TransportFinal.xml`。
 
 **仍然较大的宿主。** PurrTransport 仍有 31 个字段。12 个是资源配置，另有双端通道、中继房间、NAT、WebRTC 及 Pipe 等已有独立组件。UDP 模式和中继端点由两端选路与 NAT 共用，在线名单由中继、直连和离线流程共同更新。再按发送端拆开会产生两份可写状态。暂保留统一路由与通知入口，后续若调整配置需单独复验 PurrDiction 场景和 Inspector。
+
+## 阶段 4 管理器与玩家
+
+采用 3 个类的原型。起点为阶段 3 的 `797067b`。先单独验证完整管理器，再加精简管理器，最后接入玩家凭据索引。独立品控复核两种 Tick 规则、迁移限制、断线原因、订阅和凭据冲突。
+
+| 宿主 | 成员行数 | 序列化 / 其余字段 | 归属和时机 |
+| --- | ---: | --- | --- |
+| [NetworkManager](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.TransportBinding.cs) | 1,814 → 1,770 | 15 / 20 → 15 / 18 | TransportBinding 保存赋值时取得的 ITransport 和订阅状态，集中对称管理四个事件及 externalPump。运行中和保留客户端时的换层防护仍在宿主。再用 [ClientDisconnectState](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.HostMigration.cs) 同时保留本地停止与被踢事实，先取出并清空，再退出迁移和通知用户。 |
+| [RawNetManager](../Assets/3rd/PurrNet/Runtime/Managers/RawNetManager.RoleBindings.cs) | 398 → 270 | 5 / 15 → 5 / 6 | 服务端和客户端各一份 RoleBindings，含六项模块、订阅、Tick 和清理状态。按引用选择一端，换绑时先解除旧 Tick 的三项回调，再挂接并按原顺序重放订阅。Host 只在服务端 Tick 驱动网络。 |
+| [PlayersManager](../Assets/3rd/PurrNet/Runtime/CoreModules/Players/PlayerReconnectIndex.cs) | 629 → 555 | 0 / 20 → 0 / 16 | PlayerReconnectIndex 独占四张凭据映射及转服待回归名单。保留首次凭据匹配回填、冲突时保护后登记者、连续转服去重。在线连接仍由原名单管理。 |
+
+**行为核对。** 三次分步各 343/343。根据品控意见补上客户端先启动的分支，并把单次移交扩展为连续两次。补测后的阶段 3 对照和最终版均 344/344，无跳过。详见本机 `r4ManagersBaseFinal.xml`、`r4ManagersInline.xml`。
+
+- [完整管理器](../Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs)逐一核对四个事件中属于该管理器的委托数、外部更新回调、重复赋值、离线替换和迁移保留。复跑监听失败再晋升、停止与被踢同时发生、统计订阅和预测发送。隔离的 PurrDiction 发送探针与原版仍为相同的 26 字节，未覆盖跨进程预测接收和校正。
+- [精简管理器](../Assets/3rd/PurrNet/Tests/RawNetManagerLifecycleTests.cs)核对客户端先启动、服务端接管、重复订阅仅退一次、Host 收发、同帧多次刷新及重启换绑。原版停机回调为空，清理标志未开启，旧 Tick 和广播模块持续到下次注册。本轮保留此行为。测试直接投递到 BroadcastModule，原版未自动把传输收包接给它。
+- [玩家重连](../Assets/3rd/PurrNet/Tests/PlayersManagerReconnectTests.cs)使用本地认证和合成凭据，覆盖在线替换、迟到断线、晋升、连续移交与相同凭据摘要的覆盖顺序。未执行远端多客户端认证。
+- 8,149 条签名一致。Unity Windows Mono 构建成功。另用同一播放器的 Roslyn 引用检查 WebGL、WebGL 客户端、模拟网络、关闭动画、客户端五种条件符号，均编译通过。未执行浏览器或 IL2CPP。阶段 4 重新对齐初始版与候选版的对象 ID，20 组正式 405,359 包、213,004,298 字节，含预热共 240,977,184 字节，双方逐字节一致。不同轮次重新分配 ID，字节总数只在同一次配对内比较。
+
+**性能复测。** 短采样下 Raw Tick 中位数一度 +5.36%，玩家查询 P95 一度 +12.5%。将 Tick 入口改为直接快照两端是否已连接，仍在回调前读完两端。玩家查询入口和索引方法请求内联。复测 9 组后再测 7 组，短样本的 Tick 中位数分别 +3.64% 和 +5.45%，离线绑定 P95 分别 +2.47% 和 +12.20%。为区分计时波动与累计成本，以同一套长采样重新构建 `098fe5f` 和最终候选，交替测 7 组，预热 300 轮后各采样 3,000 轮。下表单位为每轮微秒。
+
+| 负载 | 中位耗时 | P95 |
+| --- | ---: | ---: |
+| 1,024 对精简管理器 Host Tick | 44.2 → 44.3 | 46.7 → 47.4 |
+| 32 次离线重新绑定 | 29.6 → 29.9 | 195.1 → 196.8 |
+| 4,096 次双端状态与更新回调查询 | 38.7 → 37.9 | 43.4 → 41.1 |
+| 4,096 次玩家凭据命中与未命中 | 81.5 → 80.7 | 89.1 → 85.2 |
+
+长采样未复现超线。传输层与初始版同测 7 组，三项中位变化 −3.39% 至 +3.45%，P95 变化 −2.5% 至 +4.55%。关闭 GC 后重复两次测量，每次 1,024 轮。Tick、状态、凭据、三项传输热路径两版堆增量均为 0，阳性对照可见 1,052,672 字节。离线换层涉及委托分配，累计堆增量 37,650,432 → 37,646,336 字节，换层后的对照受垃圾回收影响。详见本机 `R4Evidence` 下的 `mgrBind`、`mgrRaw`、`mgrPlayers`、`mgrFull`、`mgrInline`、`mgrInlineCheck`、`mgrLong`、`transOrig`、`s4GC` 及 `r4ManagersTrace`。
+
+**再次检查大类。** NetworkManager 仍有 33 个字段。其中 15 个关联场景或资源。双端模块集合、模块绑定和共享消息泵分别负责生命周期、常用模块及事件、实际收发。迁移过程中客户端模块可以保留，服务端模块会重建，两端仍须共享发送时钟。保留这三处边界，避免复制模块集合或为每个角色另建发送时钟。

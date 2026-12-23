@@ -17,14 +17,14 @@ namespace PurrNet
 
             public void ReceiveNow(NetworkManager manager)
             {
-                if (manager._transportLayer == null || _receiving)
+                if (manager._transportBinding.layer == null || _receiving)
                     return;
 
                 _receiving = true;
                 SetReceiveDeferral(manager, true);
                 try
                 {
-                    manager._transportLayer.UnityUpdate(Time.deltaTime);
+                    manager._transportBinding.layer.UnityUpdate(Time.deltaTime);
                 }
                 finally
                 {
@@ -47,7 +47,7 @@ namespace PurrNet
                 {
                     manager._serverBindings.broadcast?.DrainDeferred();
                     manager._clientBindings.broadcast?.DrainDeferred();
-                    manager._transportLayer?.ReceiveMessages(delta);
+                    manager._transportBinding.layer?.ReceiveMessages(delta);
                 }
                 finally
                 {
@@ -93,14 +93,14 @@ namespace PurrNet
 
             private bool TryFlushConnections(NetworkManager manager)
             {
-                if (manager._transportLayer == null)
+                if (manager._transportBinding.layer == null)
                     return false;
 
                 // A flush may append another connection to this frame's work.
                 for (int i = 0; i < _connections.Count; i++)
                 {
                     var (conn, asServer) = _connections[i];
-                    if (!manager._transportLayer.FlushConnection(conn, asServer))
+                    if (!manager._transportBinding.layer.FlushConnection(conn, asServer))
                         return false;
                 }
 
@@ -111,14 +111,14 @@ namespace PurrNet
 
             public void Send(NetworkManager manager, float fallbackDelta = 0f)
             {
-                if (manager._transportLayer == null)
+                if (manager._transportBinding.layer == null)
                     return;
 
                 var now = Time.unscaledTimeAsDouble;
                 var delta = _lastSendTime > 0 ? (float)(now - _lastSendTime) : fallbackDelta;
                 _lastSendTime = now;
                 using (_onSendMessagesMarker.Auto())
-                    manager._transportLayer.SendMessages(delta);
+                    manager._transportBinding.layer.SendMessages(delta);
             }
         }
     }

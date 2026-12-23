@@ -288,7 +288,7 @@ namespace PurrNet
         /// </summary>
         public event Action<Connection, DenialKind, ByteData?> onAuthenticationDenied;
 
-        private ITransport _transportLayer;
+        [NonSerialized] private TransportBinding _transportBinding;
 
         public ITransport rawTransport
         {
@@ -364,52 +364,15 @@ namespace PurrNet
                             "one. Point this transport at the new host (address, port or room) instead."));
                     }
 
-                    TeardownTransportLayer();
+                    _transportBinding.Detach(this);
                 }
 
                 _transport = value;
-
-                if (_transport)
-                {
-                    BuildTransportLayer();
-                    _subscribed = true;
-                }
-                else
-                {
-                    _subscribed = false;
-                }
+                _transportBinding.Attach(this);
             }
         }
 
-        private void BuildTransportLayer()
-        {
-            _transportLayer = _transport.transport;
-            if (_transportLayer == null)
-                throw new InvalidOperationException(PurrLogger.FormatMessage("Transport is not set (null)."));
-
-            _transportLayer.onConnected += OnNewConnection;
-            _transportLayer.onDisconnected += OnLostConnection;
-            _transportLayer.onConnectionState += OnConnectionState;
-            _transportLayer.onDataReceived += OnDataReceived;
-            _transport.externalPump = IsTickingTransport;
-        }
-
         private bool IsTickingTransport() => _serverBindings.ticks != null || _clientBindings.ticks != null;
-
-        private void TeardownTransportLayer()
-        {
-            if (_transportLayer == null)
-                return;
-
-            _transportLayer.onConnected -= OnNewConnection;
-            _transportLayer.onDisconnected -= OnLostConnection;
-            _transportLayer.onConnectionState -= OnConnectionState;
-            _transportLayer.onDataReceived -= OnDataReceived;
-            _transportLayer = null;
-
-            if (_transport)
-                _transport.externalPump = null;
-        }
 
         private bool IsProbeEvent(bool asServer) =>
             asServer ? _migration.probingListen : _transport && _transport.isPinging;
@@ -429,14 +392,14 @@ namespace PurrNet
         /// This is based on the transport listener state.
         /// </summary>
         public ConnectionState serverState =>
-            _serverBindings.GetConnectionState(_transportLayer?.listenerState ?? ConnectionState.Disconnected);
+            _serverBindings.GetConnectionState(_transportBinding.layer?.listenerState ?? ConnectionState.Disconnected);
 
         /// <summary>
         /// The state of the client connection.
         /// This is based on the transport client state.
         /// </summary>
         public ConnectionState clientState =>
-            _clientBindings.GetConnectionState(_transportLayer?.clientState ?? ConnectionState.Disconnected);
+            _clientBindings.GetConnectionState(_transportBinding.layer?.clientState ?? ConnectionState.Disconnected);
 
         /// <summary>
         /// Whether the network manager is a server.
@@ -492,8 +455,6 @@ namespace PurrNet
 
         private ModulesCollection _serverModules;
         private ModulesCollection _clientModules;
-
-        private bool _subscribed;
 
         /// <summary>
         /// Sets the main instance of the network manager.
@@ -836,7 +797,7 @@ namespace PurrNet
                     SetPrefabProvider(_networkPrefabs);
             }
 
-            if (!_subscribed)
+            if (!_transportBinding.subscribed)
                 transport = _transport;
 
             _serverModules = new ModulesCollection(this, true);
@@ -1562,7 +1523,7 @@ namespace PurrNet
                 _addressableNetworkPrefabs.ReleaseAll();
 #endif
 
-            TeardownTransportLayer();
+            _transportBinding.Detach(this);
         }
 
         /// <summary>
@@ -1755,8 +1716,7 @@ namespace PurrNet
                 yield return null;
             
             _messagePump.ResetSendClock();
-            _clientStopRequested = false;
-            _clientKicked = false;
+            _clientDisconnect.Reset();
             _transport.StartClient(this);
         }
 
@@ -1919,7 +1879,7 @@ namespace PurrNet
                 _consensus?.Stop();
                 return;
             }
-            _clientStopRequested = true;
+            _clientDisconnect.SetLocalRequest(true);
 
             if (_clientCoroutine != null)
             {
@@ -1959,8 +1919,8 @@ namespace PurrNet
 
         public void CloseConnection(Connection conn)
         {
-            if (isServer && _transportLayer != null)
-                _transportLayer.CloseConnection(conn);
+            if (isServer && _transportBinding.layer != null)
+                _transportBinding.layer.CloseConnection(conn);
         }
 
         public int GetMTU(PlayerID playerId, Channel channel, bool asServer)

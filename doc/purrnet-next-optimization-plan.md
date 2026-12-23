@@ -18,7 +18,7 @@
 
 ## 第四轮分阶段实施计划
 
-**阶段 0 至 3 已完成，阶段 4 进行中。** 已验证 9/22，采用 8，验证后保留原实现 1，待验证 13。见[第四轮验收记录](./purrnet-round4-validation.md)。下表是交付顺序。每个类的具体拆分点和对照场景见后文六组原型提案。
+**阶段 0 至 4 已完成，阶段 5 进行中。** 已验证 12/22，采用 11，验证后保留原实现 1，待验证 10。见[第四轮验收记录](./purrnet-round4-validation.md)。下表是交付顺序。每个类的具体拆分点和对照场景见后文六组原型提案。
 
 先用资源索引和统计计时验证组合能否减少跨类写入，再稳定底层编码、传输和管理器。这样排查对象回池或控制权交接时，可以分别核对消息、连接和身份状态。各阶段按表中顺序验证，回退只涉及出错的改动和依赖它的后续改动。
 
@@ -124,8 +124,8 @@
 | 类 | 成员行数 / 实例字段 | 原型拟承担的职责 | 关键对照 |
 | --- | ---: | --- | --- |
 | [NetworkManager](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L345) | 1,814 / 35 | 集中管理传输层的四个事件绑定、解绑和外部更新回调。 | 核对初始化前赋值、离线换层、旧订阅解除、保留客户端和晋升限制。 |
-| [RawNetManager](../Assets/3rd/PurrNet/Runtime/Managers/RawNetManager.cs#L390) | 398 / 20 | 按端组合 Tick、广播绑定和清理标志，保持原有订阅语义。 | 核对重复订阅、单次退订、双端 Tick、Host 网络推进次数与清理顺序。 |
-| [PlayersManager](../Assets/3rd/PurrNet/Runtime/CoreModules/Players/PlayersManager.cs#L120) | 629 / 20 | 将重连凭据的四张双向映射交给同一索引管理，在线名单独立维护。 | 比较重连恢复、转服、旧连接迟到和玩家 ID 复用。 |
+| [RawNetManager](../Assets/3rd/PurrNet/Runtime/Managers/RawNetManager.cs#L319) | 398 / 20 | 按端组合 Tick、广播绑定和清理标志，保持原有订阅语义。 | 核对重复订阅、单次退订、双端 Tick、Host 网络推进次数与清理顺序。 |
+| [PlayersManager](../Assets/3rd/PurrNet/Runtime/CoreModules/Players/PlayersManager.cs#L121) | 629 / 20 | 将重连凭据的四张双向映射交给同一索引管理，在线名单独立维护。 | 比较重连恢复、转服、旧连接迟到和玩家 ID 复用。 |
 | [PurrTransport](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1768) | 1,688 / 32 | 组合 Pipe 模式、认证 ID 与帧解析，复用已有的会话与中继组件。 | 检查短帧、认证完成通知、主动关闭和被动断开。真实 WebRTC 协商单列结果。 |
 | [UDPTransport](../Assets/3rd/PurrNet/Runtime/Transports/UDPTransport.cs#L354) | 555 / 20 | 统一管理服务端连接列表、Peer 双向索引和编号。 | 比较连接和断线回调内查询、迟到事件、重新监听与两种更新方式。 |
 | [WebTransport](../Assets/3rd/PurrNet/Runtime/Transports/WebTransport.cs#L214) | 457 / 22 | 组合客户端收包计时、超时和主动关闭状态，两端共用心跳时钟。 | 检查心跳仅续期、主动关闭与超时同时发生、回调内重连和断线原因消费。 |
@@ -178,7 +178,7 @@
 | 实例 | 如何判断 |
 | --- | --- |
 | 可尝试重设的字段 | [NetworkAssets.autoGenerate](../Assets/3rd/PurrNet/Runtime/Components/NetworkAssets/NetworkAssets.cs#L18) 由[资源编辑器](../Assets/3rd/PurrNet/Editor/NetworkAssets/NetworkAssetEditor.cs#L88)通过 `ref` 修改，[资源扫描器](../Assets/3rd/PurrNet/Editor/AssetScanning/UnifiedAssetPostprocessor.cs#L94)也会读取。普通同名属性无法承接原有的引用传参。若分组能让生成配置统一管理，原型需同步适配编辑器，验证开关保存、重载和自动扫描结果。 |
-| 必须保留的调用 | [PurrDiction 发送预测帧](../Assets/3rd/PurrDiction/Runtime/Core/PredictionManager.ServerSending.cs#L56)后先调用 [FlushBatchedRPCs()](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L1521)，再调用 [RequestSendFlushThisFrame()](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L1401)。保留调用方式，并验证批次刷新顺序和实际发送帧，防止多一帧延迟。 |
+| 必须保留的调用 | [PurrDiction 发送预测帧](../Assets/3rd/PurrDiction/Runtime/Core/PredictionManager.ServerSending.cs#L56)后先调用 [FlushBatchedRPCs()](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L1482)，再调用 [RequestSendFlushThisFrame()](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L1362)。保留调用方式，并验证批次刷新顺序和实际发送帧，防止多一帧延迟。 |
 
 ## 范围外
 
