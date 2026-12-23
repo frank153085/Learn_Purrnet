@@ -87,25 +87,15 @@ namespace PurrNet.Transports
 
             public WebRtcSessions(PurrTransport owner) => _owner = owner;
 
-            private sealed class Session
-            {
-                public int clientId;
-                public string token;
-                public IPurrWebRtcPeer peer;
-                public bool asServer;
-                public bool decided;
-                public bool direct;
-                public bool failed;
-                public float deadline;
-            }
+            private enum Decision : byte { Pending, Relay, Direct }
 
             public bool hasHost => _host != null;
-            public bool clientPending => _host is { decided: false };
+            public bool clientPending => _host is { decision: Decision.Pending };
             public bool IsRejected(int clientId) => _rejected.Contains(clientId);
-            public bool clientDirect => _host is { decided: true, direct: true };
+            public bool clientDirect => _host is { decision: Decision.Direct };
 
             public bool IsDirect(int clientId) =>
-                _clients.TryGetValue(clientId, out var session) && session.decided && session.direct;
+                _clients.TryGetValue(clientId, out var session) && session.decision == Decision.Direct;
 
             private Session FindSession(int clientId, bool asServer)
             {
@@ -130,11 +120,11 @@ namespace PurrNet.Transports
             public bool TrySend(Connection target, ByteData data, Channel method, bool asServer)
             {
                 var session = FindSession(target.connectionId, asServer);
-                if (session is not { decided: true, direct: true })
+                if (session is not { decision: Decision.Direct })
                     return false;
 
                 if (!session.peer.isConnected)
-                    Fail(session);
+                    session.Fail();
                 else
                 {
                     session.peer.Send(data.segment, (byte)UDPTransport.ToDeliveryMethod(method));
@@ -165,25 +155,7 @@ namespace PurrNet.Transports
                     return;
                 }
 
-                var session = FindSession(message.clientId, asServer);
-                if (session == null || session.token != message.token || session.clientId != message.clientId || session.decided)
-                    return;
-
-                if (message.type == "signal" && !session.failed && message.signal != null &&
-                    Encoding.UTF8.GetByteCount(message.signal) <= 32 * 1024)
-                {
-                    try { session.peer.ReceiveSignal(message.signal); }
-                    catch (Exception) { Fail(session); }
-                }
-                else if (message.type == "commit")
-                {
-                    session.decided = true;
-                    session.direct = message.direct;
-                    if (!message.direct)
-                        Remove(session);
-                    else if (session.failed || session.peer?.isConnected != true)
-                        Fail(session);
-                }
+                FindSession(message.clientId, asServer)?.HandleSignal(message);
             }
 
             private void Begin(WebRtcSignal message, bool asServer)
@@ -197,11 +169,7 @@ namespace PurrNet.Transports
                     return;
                 }
 
-                var session = new Session
-                {
-                    clientId = message.clientId, token = message.token, asServer = asServer,
-                    deadline = Time.realtimeSinceStartup + 15f
-                };
+                var session = new Session(this, message, asServer);
                 if (asServer)
                     _clients.Add(session.clientId, session);
                 else
@@ -210,48 +178,12 @@ namespace PurrNet.Transports
                     _clientInbox.Clear();
                 }
 
-                try
-                {
-                    session.peer = PurrWebClient.supportsPeerConnections
-                        ? PurrWebClient.Create(ushort.MaxValue, 5000, _owner._tcpConfig)
-                        : PurrWebRtcPeerProvider.nativeFactory?.Invoke();
-                    if (session.peer == null)
-                    {
-                        Fail(session);
-                        return;
-                    }
-                    session.peer.onSignal += signal =>
-                    {
-                        if (IsCurrent(session) && !session.decided && !session.failed)
-                            SendControl(session, "signal", signal);
-                    };
-                    session.peer.onConnect += () =>
-                    {
-                        if (IsCurrent(session) && !session.decided && !session.failed)
-                            SendControl(session, "ready");
-                    };
-                    session.peer.onDisconnect += () => Fail(session);
-                    session.peer.onError += _ => Fail(session);
-                    session.peer.onData += data => Receive(session, data);
-                    var iceServers = string.IsNullOrWhiteSpace(_owner._webRtcStunServer) ? "[]"
-                        : "[" + JsonUtility.ToJson(new WebRtcIceServer { urls = _owner._webRtcStunServer }) + "]";
-                    session.peer.ConnectPeer(!asServer, iceServers);
-                }
-                catch (Exception)
-                {
-                    Fail(session);
-                }
+                session.Open();
             }
 
             private bool IsCurrent(Session session) => session.asServer
                 ? _clients.TryGetValue(session.clientId, out var current) && ReferenceEquals(current, session)
                 : ReferenceEquals(_host, session);
-
-            private void SendControl(Session session, string type, string signal = null) =>
-                SendControl(new WebRtcSignal
-                {
-                    token = session.token, clientId = session.clientId, signal = signal
-                }, session.asServer, type);
 
             private void SendControl(WebRtcSignal message, bool asServer, string type)
             {
@@ -268,31 +200,17 @@ namespace PurrNet.Transports
                     (asServer ? _owner._hostChannel.web : _owner._clientChannel.web)?.Send(new ArraySegment<byte>(frame), 2);
             }
 
-            private void Fail(Session session)
+            private void DisconnectDirect(Session session)
             {
-                if (!IsCurrent(session))
-                    return;
-                if (session.decided)
+                if (session.asServer)
                 {
-                    if (session.direct)
-                    {
-                        if (session.asServer)
-                        {
-                            var conn = new Connection(session.clientId);
-                            if (_owner._connections.Remove(conn))
-                                _owner.onDisconnected?.Invoke(conn, DisconnectReason.Timeout, true);
-                            _owner.CloseConnection(new Connection(session.clientId));
-                        }
-                        else
-                            _owner.Disconnect();
-                    }
-                    return;
+                    var conn = new Connection(session.clientId);
+                    if (_owner._connections.Remove(conn))
+                        _owner.onDisconnected?.Invoke(conn, DisconnectReason.Timeout, true);
+                    _owner.CloseConnection(conn);
                 }
-                if (session.failed)
-                    return;
-                session.failed = true;
-                session.peer?.Disconnect();
-                SendControl(session, "failed");
+                else
+                    _owner.Disconnect();
             }
 
             private void Remove(Session session)
@@ -364,14 +282,14 @@ namespace PurrNet.Transports
                     return;
                 var conn = new Connection(session.asServer ? session.clientId : 0);
                 bool connected = session.asServer ? _owner._connections.Contains(conn) : _owner.clientState == ConnectionState.Connected;
-                if (!session.decided || !connected)
+                if (session.decision == Decision.Pending || !connected)
                 {
                     var inbox = session.asServer ? _peerInbox : _clientInbox;
                     if (inbox.TryQueue(conn.connectionId, data, session.peer.receivedDeliveryMethod) == WebRtcHostInbox.QueueResult.Overflow)
-                        Fail(session);
+                        session.Fail();
                     return;
                 }
-                if (session.direct)
+                if (session.decision == Decision.Direct)
                     _owner.RaiseDataReceived(conn, new ByteData(data), session.asServer);
             }
 
@@ -403,13 +321,128 @@ namespace PurrNet.Transports
                     if (!IsCurrent(session))
                         continue;
                     session.peer?.ProcessMessageQueue();
-                    if (!IsCurrent(session) || session.decided || Time.realtimeSinceStartup < session.deadline)
+                    if (!IsCurrent(session) || session.decision != Decision.Pending || Time.realtimeSinceStartup < session.deadline)
                         continue;
                     // A missing relay decision cannot safely become a unilateral route change.
                     if (session.asServer)
                         _owner.CloseConnection(new Connection(session.clientId));
                     else
                         _owner.Disconnect();
+                }
+            }
+
+            // A peer can call back synchronously while opening or closing. Bind callbacks
+            // to this session so late events can be checked against the current registration.
+            private sealed class Session
+            {
+                private readonly WebRtcSessions _sessions;
+                private readonly string _token;
+                public readonly int clientId;
+                public readonly bool asServer;
+                public readonly float deadline;
+                public IPurrWebRtcPeer peer { get; private set; }
+                public Decision decision { get; private set; }
+                public bool failed { get; private set; }
+
+                public Session(WebRtcSessions sessions, WebRtcSignal introduction, bool asServer)
+                {
+                    _sessions = sessions;
+                    clientId = introduction.clientId;
+                    _token = introduction.token;
+                    this.asServer = asServer;
+                    deadline = Time.realtimeSinceStartup + 15f;
+                }
+
+                public void Open()
+                {
+                    var owner = _sessions._owner;
+                    try
+                    {
+                        peer = PurrWebClient.supportsPeerConnections
+                            ? PurrWebClient.Create(ushort.MaxValue, 5000, owner._tcpConfig)
+                            : PurrWebRtcPeerProvider.nativeFactory?.Invoke();
+                        if (peer == null)
+                        {
+                            Fail();
+                            return;
+                        }
+
+                        peer.onSignal += OnSignal;
+                        peer.onConnect += OnConnect;
+                        peer.onDisconnect += Fail;
+                        peer.onError += OnError;
+                        peer.onData += OnData;
+                        var iceServers = string.IsNullOrWhiteSpace(owner._webRtcStunServer) ? "[]"
+                            : "[" + JsonUtility.ToJson(new WebRtcIceServer { urls = owner._webRtcStunServer }) + "]";
+                        peer.ConnectPeer(!asServer, iceServers);
+                    }
+                    catch (Exception)
+                    {
+                        Fail();
+                    }
+                }
+
+                private bool canSignal => _sessions.IsCurrent(this) && decision == Decision.Pending && !failed;
+
+                private void OnSignal(string signal)
+                {
+                    if (canSignal)
+                        SendControl("signal", signal);
+                }
+
+                private void OnConnect()
+                {
+                    if (canSignal)
+                        SendControl("ready");
+                }
+
+                private void OnError(Exception error) => Fail();
+                private void OnData(ArraySegment<byte> data) => _sessions.Receive(this, data);
+
+                private void SendControl(string type, string signal = null) =>
+                    _sessions.SendControl(new WebRtcSignal
+                    {
+                        token = _token, clientId = clientId, signal = signal
+                    }, asServer, type);
+
+                public void HandleSignal(WebRtcSignal message)
+                {
+                    if (_token != message.token || clientId != message.clientId || decision != Decision.Pending)
+                        return;
+
+                    if (message.type == "signal" && !failed && message.signal != null &&
+                        Encoding.UTF8.GetByteCount(message.signal) <= 32 * 1024)
+                    {
+                        try { peer.ReceiveSignal(message.signal); }
+                        catch (Exception) { Fail(); }
+                    }
+                    else if (message.type == "commit")
+                    {
+                        decision = message.direct ? Decision.Direct : Decision.Relay;
+                        if (!message.direct)
+                            _sessions.Remove(this);
+                        else if (failed || peer?.isConnected != true)
+                            Fail();
+                    }
+                }
+
+                public void Fail()
+                {
+                    if (!_sessions.IsCurrent(this))
+                        return;
+                    if (decision == Decision.Direct)
+                    {
+                        _sessions.DisconnectDirect(this);
+                        return;
+                    }
+                    if (decision == Decision.Relay || failed)
+                        return;
+
+                    // A local failure still waits for the relay's decision. Set the
+                    // flag before Disconnect because it can synchronously call Fail.
+                    failed = true;
+                    peer?.Disconnect();
+                    SendControl("failed");
                 }
             }
         }
