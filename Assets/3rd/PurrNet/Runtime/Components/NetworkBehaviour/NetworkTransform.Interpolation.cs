@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace PurrNet
@@ -98,6 +99,7 @@ namespace PurrNet
                     Apply(_scale, new ScaleWithParent(parent, data.scale), teleport);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             private static void Apply<T>(Interpolated<T> channel, T sample, bool teleport)
             {
                 if (teleport)
@@ -124,8 +126,11 @@ namespace PurrNet
                     _scale.Teleport(new ScaleWithParent(parent, scale.Value));
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public Vector3WithParent AdvancePosition(float delta) => _position.Advance(delta);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public QuaternionWithParent AdvanceRotation(float delta) => _rotation.Advance(delta);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public ScaleWithParent AdvanceScale(float delta) => _scale.Advance(delta);
         }
     }
