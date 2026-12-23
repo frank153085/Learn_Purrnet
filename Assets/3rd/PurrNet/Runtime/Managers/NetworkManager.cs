@@ -129,22 +129,7 @@ namespace PurrNet
         public int tickRate
         {
             get => _tickRate;
-            set
-            {
-                if (value < 1)
-                {
-                    PurrLogger.LogError("Failed to update tick rate since it must be greater than zero.");
-                    return;
-                }
-
-                if (IsTickingTransport())
-                {
-                    PurrLogger.LogError("Failed to update tick rate since a tick manager is already running.");
-                    return;
-                }
-
-                _tickRate = value;
-            }
+            set => SetTickSetting(ref _tickRate, value, "tick rate");
         }
 
         /// <summary>
@@ -154,22 +139,24 @@ namespace PurrNet
         public int maxTicksPerFrame
         {
             get => _maxTicksPerFrame;
-            set
+            set => SetTickSetting(ref _maxTicksPerFrame, value, "max ticks per frame");
+        }
+
+        private void SetTickSetting(ref int setting, int value, string label)
+        {
+            if (value < 1)
             {
-                if (value < 1)
-                {
-                    PurrLogger.LogError("Failed to update max ticks per frame since it must be greater than zero.");
-                    return;
-                }
-
-                if (IsTickingTransport())
-                {
-                    PurrLogger.LogError("Failed to update max ticks per frame since a tick manager is already running.");
-                    return;
-                }
-
-                _maxTicksPerFrame = value;
+                PurrLogger.LogError($"Failed to update {label} since it must be greater than zero.");
+                return;
             }
+
+            if (IsTickingTransport())
+            {
+                PurrLogger.LogError($"Failed to update {label} since a tick manager is already running.");
+                return;
+            }
+
+            setting = value;
         }
 
         /// <summary>

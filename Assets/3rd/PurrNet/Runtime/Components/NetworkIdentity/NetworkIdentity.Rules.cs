@@ -130,12 +130,12 @@ namespace PurrNet
         public bool HasDespawnAuthority(PlayerID player, bool asServer)
         {
             var rules = networkRules;
-            return rules && networkRules.HasDespawnAuthority(this, player, asServer);
+            return rules && rules.HasDespawnAuthority(this, player, asServer);
         }
 
         public bool HasSpawnAuthority(NetworkManager manager, bool asServer)
         {
-            var rules = _networkRules ? _networkRules : manager.networkRules;
+            var rules = GetNetworkRules(manager);
             return rules && rules.HasSpawnAuthority(manager, asServer);
         }
 
@@ -145,6 +145,7 @@ namespace PurrNet
             return rules && rules.ShouldDespawnOnOwnerDisconnect();
         }
 
+        // Spawn checks can run before this identity is bound to the supplied manager.
         private NetworkRules GetNetworkRules(NetworkManager manager)
         {
             return _networkRules ? _networkRules : manager.networkRules;
