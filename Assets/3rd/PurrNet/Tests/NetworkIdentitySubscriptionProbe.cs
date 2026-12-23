@@ -13,6 +13,7 @@ namespace PurrNet.Tests
         internal readonly List<PlayerID> loaded = new();
         internal readonly List<PlayerID> unloaded = new();
         internal Action duringTick;
+        internal Action duringServerDespawn;
         internal bool failFirstModule;
 
         private sealed class ProbeModule : NetworkModule, ITick
@@ -36,6 +37,12 @@ namespace PurrNet.Tests
         {
             ticks.Add("identity");
             duringTick?.Invoke();
+        }
+
+        protected override void OnDespawned(bool asServer)
+        {
+            if (asServer)
+                duringServerDespawn?.Invoke();
         }
 
         public void OnPlayerConnected(PlayerID playerId, bool isReconnect, bool asServer) =>

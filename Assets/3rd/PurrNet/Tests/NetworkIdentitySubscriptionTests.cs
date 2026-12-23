@@ -50,6 +50,7 @@ namespace PurrNet.Tests
             var go = new GameObject("Subscription probe");
             go.SetActive(false);
             _probe = go.AddComponent<NetworkIdentitySubscriptionProbe>();
+            _probe.RecalculateDirectChildren();
         }
 
         [UnityTearDown]
@@ -141,6 +142,147 @@ namespace PurrNet.Tests
             uint tick = _manager.tickModule.localTick;
             yield return WaitFor(() => _manager.tickModule.localTick != tick, "tick after despawn");
             Assert.IsEmpty(_probe.ticks);
+        }
+
+        [UnityTest]
+        public IEnumerator PoolingBeforeVisibilityFlushDoesNotDuplicateTicksOnReuse()
+        {
+            var absent = new PlayerID(999, false);
+            for (int i = 0; i < 3; i++)
+            {
+                Spawn(i == 0);
+                Assert.IsTrue(_probe.WhitelistPlayer(absent));
+                Assert.IsTrue(_probe.BlacklistPlayer(absent));
+                _probe.ResetIdentity();
+            }
+
+            // Reuse before the next tick. An old registration would now call the new modules too.
+            Spawn(false);
+            var server = _manager.GetModule<TickManager>(true);
+            int ticks = 0;
+            void CountTick() => ticks++;
+            server.onTick += CountTick;
+            try
+            {
+                yield return WaitFor(() => ticks > 0, "first tick after reuse");
+                Assert.AreEqual(ticks * TickOrder.Length, _probe.ticks.Count);
+                for (int i = 0; i < _probe.ticks.Count; i++)
+                    Assert.AreEqual(TickOrder[i % TickOrder.Length], _probe.ticks[i]);
+            }
+            finally
+            {
+                server.onTick -= CountTick;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ServerDespawnCancelsAnUnflushedVisibilityTick()
+        {
+            Spawn(false);
+            Assert.IsTrue(_probe.BlacklistPlayer(new PlayerID(999, false)));
+            bool changed = false;
+            _probe.duringServerDespawn = () => changed = _probe.WhitelistPlayer(new PlayerID(998, false));
+            _probe.TriggerDespawnEvent(true);
+            _probe.duringServerDespawn = null;
+            Assert.IsTrue(changed);
+            var server = _manager.GetModule<TickManager>(true);
+            uint tick = server.localTick;
+            yield return WaitFor(() => server.localTick != tick, "tick after server despawn");
+            Assert.IsEmpty(_probe.ticks);
+        }
+
+        [UnityTest]
+        public IEnumerator DestroyWithClearedSpawnFlagDetachesPlayerCallbacks()
+        {
+            Spawn(false);
+            _probe.gameObject.SetActive(true);
+            _probe.SetIsSpawned(false, true);
+            var joins = _probe.joins;
+            Object.Destroy(_probe.gameObject);
+            yield return null;
+            Assert.IsTrue(_probe == null);
+
+            var players = _manager.GetModule<PlayersManager>(true);
+            var bot = players.CreateBot();
+            players.KickPlayer(bot);
+            Assert.IsEmpty(joins);
+        }
+
+        [UnityTest]
+        public IEnumerator VisibilityCallbackCanReuseIdentityWithoutTickingTheNewSpawn()
+        {
+            Spawn(false);
+            var player = _manager.localPlayer;
+            Assert.IsTrue(_probe.TryAddObserver(player));
+            Assert.IsTrue(_probe.BlacklistPlayer(player));
+
+            int removals = 0;
+            void ReuseOnFirstRemoval(PlayerID removed)
+            {
+                if (++removals != 1)
+                    return;
+
+                _probe.ResetIdentity();
+                Spawn(false);
+                _probe.TryAddObserver(removed);
+                _probe.BlacklistPlayer(removed);
+            }
+
+            _probe.onObserverRemoved += ReuseOnFirstRemoval;
+            try
+            {
+                _probe.ServerTick();
+                Assert.AreEqual(1, removals);
+                Assert.IsEmpty(_probe.ticks);
+                Assert.IsTrue(_probe.IsObserver(player));
+                _probe.ServerTick();
+                Assert.AreEqual(2, removals);
+                CollectionAssert.AreEqual(TickOrder, _probe.ticks);
+            }
+            finally
+            {
+                _probe.onObserverRemoved -= ReuseOnFirstRemoval;
+            }
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator VisibilityCallbackQueuesAnotherPlayerForTheNextTick()
+        {
+            var players = _manager.GetModule<PlayersManager>(true);
+            var scenes = _manager.GetModule<ScenePlayersModule>(true);
+            var bot = players.CreateBot();
+            if (!scenes.IsPlayerLoadedInScene(bot, _scene))
+                scenes.AddPlayerToScene(bot, _scene);
+
+            Spawn(true);
+            Assert.IsTrue(_probe.TryAddObserver(bot));
+            Assert.IsTrue(_probe.TryAddObserver(_manager.localPlayer));
+            Assert.IsTrue(_probe.BlacklistPlayer(bot));
+            void RemoveLocalPlayer(PlayerID removed)
+            {
+                if (removed == bot)
+                    _probe.BlacklistPlayer(_manager.localPlayer);
+            }
+
+            _probe.onObserverRemoved += RemoveLocalPlayer;
+            try
+            {
+                _probe.ClientTick();
+                Assert.IsFalse(_probe.IsObserver(bot));
+                Assert.IsTrue(_probe.IsObserver(_manager.localPlayer));
+                CollectionAssert.AreEqual(TickOrder, _probe.ticks);
+                _probe.ticks.Clear();
+                _probe.ClientTick();
+                Assert.IsFalse(_probe.IsObserver(_manager.localPlayer));
+                CollectionAssert.AreEqual(TickOrder, _probe.ticks);
+            }
+            finally
+            {
+                _probe.onObserverRemoved -= RemoveLocalPlayer;
+                players.KickPlayer(bot);
+            }
+            yield break;
         }
 
         [UnityTest]

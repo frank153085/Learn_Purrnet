@@ -854,7 +854,7 @@ namespace PurrNet
             _externalModulesView.Clear();
             _spawnedCount = 0;
             _onSpawnedQueue?.Clear();
-            _subscriptions.ResetForPool();
+            _subscriptions.Reset(this);
             isInPool = true;
             _wasEarlySpawned = false;
             isManualSpawn = false;
@@ -1117,7 +1117,7 @@ namespace PurrNet
                 _serverHierarchy?.CleanupDestroyedIdentity(this);
                 _clientHierarchy?.CleanupDestroyedIdentity(this);
 
-                _subscriptions.OnDestroy();
+                _subscriptions.Reset(this);
             }
             finally
             {
@@ -1388,7 +1388,11 @@ namespace PurrNet
             }
 
             if (asServer)
+            {
                 _isSpawnedServer = false;
+                // OnDespawned callbacks can still change visibility while the server flag is set.
+                _subscriptions.CancelVisibility(this);
+            }
             else _isSpawnedClient = false;
 
             RecacheHasConnectedOwner();

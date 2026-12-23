@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using PurrNet.Collections;
 using PurrNet.Modules;
+using PurrNet.Pooling;
 using PurrNet.Utils;
 using UnityEngine;
 
@@ -32,19 +32,18 @@ namespace PurrNet
 
             public void ReleaseTick(NetworkIdentity identity)
             {
-                if (--tickRequests > 0)
+                if (tickRequests == 0 || --tickRequests > 0)
                     return;
 
-                if (ticks != null)
-                    ticks.RemoveIdentityTick(tickHandle, identity);
-                tickHandle = PurrAction<NetworkIdentity>.InvalidHandle;
+                ReleaseAllTicks(identity);
             }
 
-            public void ResetForPool()
+            public void ReleaseAllTicks(NetworkIdentity identity)
             {
-                ticks = null;
-                players = null;
-                scenePlayers = null;
+                // Keep ticks available to an in-flight dispatch until the identity is reset.
+                if (ticks != null && tickHandle != PurrAction<NetworkIdentity>.InvalidHandle)
+                    ticks.RemoveIdentityTick(tickHandle, identity);
+                tickHandle = PurrAction<NetworkIdentity>.InvalidHandle;
                 tickRequests = 0;
             }
         }
@@ -52,8 +51,8 @@ namespace PurrNet
         private Role _server, _client;
         private ITick _ticker;
         private List<ITick> _modules;
-        private bool _visibilityDirty;
-        private PurrHashSet<PlayerID> _dirtyPlayers;
+        private bool _flushingVisibility;
+        private HashSet<PlayerID> _dirtyPlayers;
 
         public IServerSceneEvents sceneEvents { get; private set; }
 
@@ -61,8 +60,7 @@ namespace PurrNet
         {
             _server = new Role { tickHandle = PurrAction<NetworkIdentity>.InvalidHandle },
             _client = new Role { tickHandle = PurrAction<NetworkIdentity>.InvalidHandle },
-            _modules = new List<ITick>(),
-            _dirtyPlayers = new PurrHashSet<PlayerID>()
+            _modules = new List<ITick>()
         };
 
         public void BindModules(List<NetworkModule> modules)
@@ -108,8 +106,9 @@ namespace PurrNet
         public void OnDespawn(NetworkIdentity identity, bool asServer)
         {
             ref var role = ref asServer ? ref _server : ref _client;
-            if (_ticker != null || _modules.Count > 0)
-                role.ReleaseTick(identity);
+            if (asServer)
+                CancelVisibility(identity);
+            role.ReleaseAllTicks(identity);
 
             // Promotion can move the client modules to the server. Always unsubscribe
             // from the original sources, even if the manager now resolves other ones.
@@ -133,10 +132,11 @@ namespace PurrNet
         public void MarkVisibilityDirty(NetworkIdentity identity, PlayerID player)
         {
             // Multiple whitelist/blacklist changes share a single extra server tick.
-            if (!_visibilityDirty)
+            if (_dirtyPlayers == null)
             {
-                _server.AcquireTick(identity, true);
-                _visibilityDirty = true;
+                if (!_flushingVisibility)
+                    _server.AcquireTick(identity, true);
+                _dirtyPlayers = HashSetPool<PlayerID>.Instantiate();
             }
             _dirtyPlayers.Add(player);
         }
@@ -144,8 +144,8 @@ namespace PurrNet
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ClientTick(NetworkIdentity identity)
         {
-            if (_visibilityDirty)
-                FlushVisibility(identity);
+            if (_flushingVisibility || (_dirtyPlayers != null && !FlushVisibility(identity)))
+                return;
             Dispatch(ref _client.ticks);
         }
 
@@ -154,8 +154,8 @@ namespace PurrNet
         {
             if (_client.tickRequests > 0)
                 return;
-            if (_visibilityDirty)
-                FlushVisibility(identity);
+            if (_flushingVisibility || (_dirtyPlayers != null && !FlushVisibility(identity)))
+                return;
             Dispatch(ref _server.ticks);
         }
 
@@ -186,27 +186,68 @@ namespace PurrNet
             }
         }
 
-        private void FlushVisibility(NetworkIdentity identity)
+        private bool FlushVisibility(NetworkIdentity identity)
         {
-            foreach (var player in _dirtyPlayers)
-                identity.EvaluateVisibility(player);
+            // Callbacks can queue another batch, or even despawn and reuse this identity.
+            // Keep the current batch local so neither path can mutate its enumerator.
+            var batch = _dirtyPlayers;
+            _dirtyPlayers = null;
+            _flushingVisibility = true;
+            try
+            {
+                foreach (var player in batch)
+                {
+                    identity.EvaluateVisibility(player);
+                    if (!_flushingVisibility)
+                        return false; // Cancelled. Do not dispatch a tick to a new incarnation.
+                }
+            }
+            catch
+            {
+                // Preserve the pending work for retry only if this is still the same spawn.
+                if (_flushingVisibility)
+                {
+                    _flushingVisibility = false;
+                    (_dirtyPlayers ??= HashSetPool<PlayerID>.Instantiate()).UnionWith(batch);
+                }
+                throw;
+            }
+            finally
+            {
+                HashSetPool<PlayerID>.Destroy(batch);
+            }
 
-            _dirtyPlayers.Clear();
-            _visibilityDirty = false;
+            _flushingVisibility = false;
+            if (_dirtyPlayers == null)
+                _server.ReleaseTick(identity);
+            return true;
+        }
+
+        public void CancelVisibility(NetworkIdentity identity)
+        {
+            if (_dirtyPlayers == null && !_flushingVisibility)
+                return;
+
+            if (_dirtyPlayers != null)
+            {
+                HashSetPool<PlayerID>.Destroy(_dirtyPlayers);
+                _dirtyPlayers = null;
+            }
+            _flushingVisibility = false;
             _server.ReleaseTick(identity);
         }
 
-        public void OnDestroy() => _ticker = null;
-
-        public void ResetForPool()
+        public void Reset(NetworkIdentity identity)
         {
+            // Spawn flags can already be clear. Detach from the original sources
+            // before dropping the last references to them.
+            OnDespawn(identity, false);
+            OnDespawn(identity, true);
+            _server.ticks = null;
+            _client.ticks = null;
             _modules.Clear();
             sceneEvents = null;
-            _server.ResetForPool();
-            _client.ResetForPool();
             _ticker = null;
-            _visibilityDirty = false;
-            _dirtyPlayers.Clear();
         }
     }
 }
