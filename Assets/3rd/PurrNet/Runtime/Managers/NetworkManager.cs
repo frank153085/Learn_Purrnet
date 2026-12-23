@@ -1026,7 +1026,7 @@ namespace PurrNet
         /// </summary>
         public ScenePlayersModule scenePlayersModule => _serverBindings.scenePlayers ?? _clientBindings.scenePlayers;
 
-        public DeltaModule deltaModule => _serverDeltaModule ?? _clientDeltaModule;
+        public DeltaModule deltaModule => _serverBindings.delta ?? _clientBindings.delta;
 
         /// <summary>
         /// The network LOD factory of the network manager.
@@ -1063,11 +1063,6 @@ namespace PurrNet
 
         private readonly ModuleBindings _serverBindings = new(asServer: true);
         private readonly ModuleBindings _clientBindings = new(asServer: false);
-
-        internal DeltaModule _clientDeltaModule;
-        internal DeltaModule _serverDeltaModule;
-
-        private AuthModule _serverAuthModule;
 
         /// <summary>
         /// This event is triggered before the tick.
@@ -1220,150 +1215,16 @@ namespace PurrNet
                     return;
             }
 
-            var connBroadcaster = new BroadcastModule(this, asServer);
-            var tickManager = new TickManager(_tickRate, this, connBroadcaster, asServer, _maxTicksPerFrame);
-
             var bindings = asServer ? _serverBindings : _clientBindings;
-            bindings.BindTicks(this, tickManager);
-            if (asServer)
-                _isServerTicking = true;
-
-            bindings.broadcast = connBroadcaster;
-
-            var networkCookies = new CookiesModule(_cookieScope, asServer);
-            if (!asServer)
-                CarryPromotedPlayersCookie(networkCookies);
-            var authModule = new AuthModule(this, connBroadcaster, networkCookies);
-            var playersManager = new PlayersManager(this, authModule, connBroadcaster);
-            authModule.SetPlayerModule(playersManager);
-
-            if (asServer)
-                BindServerAuth(authModule);
-
-            bindings.BindPlayers(this, playersManager);
-
-            var playersBroadcast = new PlayersBroadcaster(connBroadcaster, playersManager);
-            bindings.playersBroadcast = playersBroadcast;
-
-            var scenesModule = new ScenesModule(this, playersManager);
-            bindings.scenes = scenesModule;
-
-            var scenePlayers = new ScenePlayersModule(this, scenesModule, playersManager);
-            bindings.BindScenePlayers(this, scenePlayers);
-
-            var newDeltaModule = new DeltaModule(playersManager, playersBroadcast);
-            if (asServer) _serverDeltaModule = newDeltaModule;
-            else _clientDeltaModule = newDeltaModule;
-
-            scenesModule.SetScenePlayers(scenePlayers);
-            playersManager.SetBroadcaster(playersBroadcast);
-
-            modules.AddModule(playersManager);
-            modules.AddModule(playersBroadcast);
-            modules.AddModule(tickManager);
-            modules.AddModule(connBroadcaster);
-            modules.AddModule(authModule);
-            modules.AddModule(networkCookies);
-            modules.AddModule(newDeltaModule);
-
-            modules.AddModule(scenesModule);
-            modules.AddModule(scenePlayers);
-
-            var hierarchyV2 = new HierarchyFactory(this, scenesModule, scenePlayers, playersManager);
-#if ADDRESSABLES_PURRNET_SUPPORT
-            addressableUsage.Track(hierarchyV2, asServer);
-#endif
-            var ownershipModule =
-                new GlobalOwnershipModule(this, hierarchyV2, playersManager, scenePlayers, scenesModule);
-            var rpcModule = new RPCModule(this, playersManager, hierarchyV2, ownershipModule, scenesModule);
-            var networkTransform =
-                new NetworkTransformFactory(scenesModule, scenePlayers, playersBroadcast, this, hierarchyV2);
-            var colliderRollback = new ColliderRollbackFactory(this, tickManager, scenesModule);
-            var networkLOD = new NetworkLODFactory(this, scenesModule, scenePlayers);
-
-            bindings.lod = networkLOD;
-            bindings.rpc = rpcModule;
-
-            if (asServer)
-                for (int i = 0; i < _clientSpawnValidators.Count; i++)
-                    hierarchyV2.onClientSpawnValidate += _clientSpawnValidators[i];
-
-            modules.AddModule(networkTransform);
-            modules.AddModule(hierarchyV2);
-            modules.AddModule(ownershipModule);
-            modules.AddModule(rpcModule);
-            modules.AddModule(new RpcRequestResponseModule(this, playersManager, asServer));
-            modules.AddModule(colliderRollback);
-            modules.AddModule(networkLOD);
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-            bool hasAddressablePrefabs = prefabProvider is IAddressablePrefabProvider ||
-                                         (_addressableNetworkPrefabs && _addressableNetworkPrefabs.count > 0);
-
-            if (hasAddressablePrefabs && networkRules && networkRules.AddressablesSyncLoadState)
-            {
-                modules.AddModule(new AddressablesSyncModule(this, playersManager));
-            }
-#endif
-
+            bindings.Register(this, in modules);
             _subscriptions.Replay(this, asServer);
         }
 
         private void RegisterPromotedServerModules(ModulesCollection modules)
         {
             modules.MigrateFrom(_clientModules);
-            RebindPromotedServerModules();
+            _serverBindings.AdoptPromoted(this, in _serverModules, _clientBindings);
             _subscriptions.Promote(this);
-        }
-
-        private void RebindPromotedServerModules()
-        {
-            // Promotion moves the same instances between collections. Detach the
-            // client role first. A migrated module can also carry an old listener
-            // even when it is no longer in either role's cache.
-            _clientBindings.BindTicks(this, null);
-            _serverModules.TryGetModule(out TickManager ticks);
-            _serverBindings.BindTicks(this, ticks);
-            _isServerTicking = ticks != null;
-
-            _clientBindings.BindPlayers(this, null);
-            _serverModules.TryGetModule(out PlayersManager players);
-            UnsubscribePlayerModuleEvents(players);
-            _serverBindings.BindPlayers(this, players);
-
-            _clientBindings.BindScenePlayers(this, null);
-            _serverModules.TryGetModule(out ScenePlayersModule scenePlayers);
-            UnsubscribeScenePlayersModuleEvents(scenePlayers);
-            _serverBindings.BindScenePlayers(this, scenePlayers);
-
-            _serverModules.TryGetModule(out AuthModule auth);
-            BindServerAuth(auth);
-
-            _serverModules.TryGetModule(out _serverBindings.broadcast);
-            _serverModules.TryGetModule(out _serverBindings.playersBroadcast);
-            _serverModules.TryGetModule(out _serverBindings.scenes);
-            _serverModules.TryGetModule(out _serverDeltaModule);
-            _serverModules.TryGetModule(out _serverBindings.rpc);
-            _serverModules.TryGetModule(out _serverBindings.lod);
-
-            if (_clientSpawnValidators.Count > 0 &&
-                _serverModules.TryGetModule(out HierarchyFactory hierarchyFactory))
-            {
-                for (int i = 0; i < _clientSpawnValidators.Count; i++)
-                {
-                    var validate = _clientSpawnValidators[i];
-                    hierarchyFactory.onClientSpawnValidate -= validate;
-                    hierarchyFactory.onClientSpawnValidate += validate;
-                }
-            }
-
-            _clientBindings.broadcast = null;
-            _clientBindings.playersBroadcast = null;
-            _clientBindings.scenes = null;
-            _clientDeltaModule = null;
-            _clientBindings.rpc = null;
-            _clientBindings.lod = null;
-            _clientBindings.cleanupPending = false;
         }
 
         private void OnServerPreTick() => onPreTick?.Invoke(true);

@@ -8,13 +8,15 @@ namespace PurrNet
     {
         // ModulesCollection owns the modules. These bindings cache frequently used
         // modules and forward their events to the manager for one role.
-        private sealed class ModuleBindings
+        private sealed partial class ModuleBindings
         {
             private readonly bool _asServer;
 
             public TickManager ticks { get; private set; }
             public PlayersManager players { get; private set; }
             public ScenePlayersModule scenePlayers { get; private set; }
+            private AuthModule _serverAuth;
+            public DeltaModule delta;
             public BroadcastModule broadcast;
             public PlayersBroadcaster playersBroadcast;
             public ScenesModule scenes;
@@ -26,7 +28,7 @@ namespace PurrNet
                 _asServer = asServer;
             }
 
-            public void BindTicks(NetworkManager manager, TickManager next)
+            private void BindTicks(NetworkManager manager, TickManager next)
             {
                 Action preTick = _asServer ? manager.OnServerPreTick : manager.OnClientPreTick;
                 Action tick = _asServer ? manager.OnServerTick : manager.OnClientTick;
@@ -48,9 +50,9 @@ namespace PurrNet
                 ticks.onPostTick += postTick;
             }
 
-            public void BindPlayers(NetworkManager manager, PlayersManager next)
+            private void BindPlayers(NetworkManager manager, PlayersManager next)
             {
-                manager.UnsubscribePlayerModuleEvents(players);
+                UnsubscribePlayerModuleEvents(manager, players);
                 players = next;
                 if (players == null)
                     return;
@@ -60,9 +62,9 @@ namespace PurrNet
                 players.onLocalPlayerReceivedID += manager.OnLocalPlayerReceivedID;
             }
 
-            public void BindScenePlayers(NetworkManager manager, ScenePlayersModule next)
+            private void BindScenePlayers(NetworkManager manager, ScenePlayersModule next)
             {
-                manager.UnsubscribeScenePlayersModuleEvents(scenePlayers);
+                UnsubscribeScenePlayersModuleEvents(manager, scenePlayers);
                 scenePlayers = next;
                 if (scenePlayers == null)
                     return;
@@ -99,10 +101,6 @@ namespace PurrNet
 
                 modules.UnregisterModules();
                 ClearAfterDisconnect(manager);
-                if (_asServer)
-                    manager._serverDeltaModule = null;
-                else
-                    manager._clientDeltaModule = null;
 
                 // Shutdown listeners still see Disconnecting until all cleanup has finished.
                 manager._subscriptions.NotifyShutdown(manager, _asServer);
@@ -119,38 +117,51 @@ namespace PurrNet
                 scenes = null;
                 rpc = null;
                 lod = null;
+                delta = null;
             }
-        }
 
-        private void UnsubscribePlayerModuleEvents(PlayersManager players)
-        {
-            if (players == null)
-                return;
+            private static void UnsubscribePlayerModuleEvents(NetworkManager manager, PlayersManager players)
+            {
+                if (players == null)
+                    return;
 
-            players.onPlayerJoined -= OnPlayerJoined;
-            players.onPlayerLeft -= OnPlayerLeft;
-            players.onLocalPlayerReceivedID -= OnLocalPlayerReceivedID;
-        }
+                players.onPlayerJoined -= manager.OnPlayerJoined;
+                players.onPlayerLeft -= manager.OnPlayerLeft;
+                players.onLocalPlayerReceivedID -= manager.OnLocalPlayerReceivedID;
+            }
 
-        private void UnsubscribeScenePlayersModuleEvents(ScenePlayersModule scenePlayers)
-        {
-            if (scenePlayers == null)
-                return;
+            private static void UnsubscribeScenePlayersModuleEvents(NetworkManager manager, ScenePlayersModule scenePlayers)
+            {
+                if (scenePlayers == null)
+                    return;
 
-            scenePlayers.onPlayerJoinedScene -= OnPlayerJoinedScene;
-            scenePlayers.onPlayerLoadedScene -= OnPlayerLoadedScene;
-            scenePlayers.onPlayerUnloadedScene -= OnPlayerUnloadedScene;
-            scenePlayers.onPlayerLeftScene -= OnPlayerLeftScene;
-        }
+                scenePlayers.onPlayerJoinedScene -= manager.OnPlayerJoinedScene;
+                scenePlayers.onPlayerLoadedScene -= manager.OnPlayerLoadedScene;
+                scenePlayers.onPlayerUnloadedScene -= manager.OnPlayerUnloadedScene;
+                scenePlayers.onPlayerLeftScene -= manager.OnPlayerLeftScene;
+            }
 
-        private void BindServerAuth(AuthModule next)
-        {
-            if (_serverAuthModule != null)
-                _serverAuthModule.onAuthenticationDenied -= OnAuthenticationDenied;
+            private void BindServerAuth(NetworkManager manager, AuthModule next)
+            {
+                if (_serverAuth != null)
+                    _serverAuth.onAuthenticationDenied -= manager.OnAuthenticationDenied;
 
-            _serverAuthModule = next;
-            if (_serverAuthModule != null)
-                _serverAuthModule.onAuthenticationDenied += OnAuthenticationDenied;
+                _serverAuth = next;
+                if (_serverAuth != null)
+                    _serverAuth.onAuthenticationDenied += manager.OnAuthenticationDenied;
+            }
+
+            private void ClearAfterPromotion()
+            {
+                // Tick, player and scene player handlers have already moved to the server.
+                broadcast = null;
+                playersBroadcast = null;
+                scenes = null;
+                delta = null;
+                rpc = null;
+                lod = null;
+                cleanupPending = false;
+            }
         }
     }
 }
