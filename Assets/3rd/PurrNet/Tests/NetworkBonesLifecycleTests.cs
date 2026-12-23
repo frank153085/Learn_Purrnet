@@ -61,8 +61,7 @@ namespace PurrNet.Tests
             _subject.TriggerSpawnEvent(true);
         }
 
-        [TearDown]
-        public void DestroySubject()
+        private void DestroySubject()
         {
             if (!_subject)
                 return;
@@ -70,6 +69,7 @@ namespace PurrNet.Tests
             var root = _subject.gameObject;
             root.SetActive(false);
             _subject.ResetIdentity();
+            // A pooled identity can intercept deferred Destroy and survive into the next scene scan.
             Object.DestroyImmediate(root);
             _subject = null;
         }

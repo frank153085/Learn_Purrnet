@@ -72,33 +72,6 @@ namespace PurrNet
             _animator = GetComponent<Animator>();
         }
 
-        private void IfSameTypeReplace(NetAnimatorRPC action)
-        {
-            if (_dirty.Count > 0 && _dirty[^1].type == action.type)
-            {
-                _dirty[^1] = action;
-            }
-            else
-            {
-                _dirty.Add(action);
-            }
-        }
-
-        private void IfSameReplace(NetAnimatorRPC action, Func<NetAnimatorRPC, NetAnimatorRPC, bool> predicate)
-        {
-            if (_dirty.Count > 0 && _dirty[^1].type == action.type)
-            {
-                var other = _dirty[^1];
-                if (predicate(action, other))
-                    _dirty[^1] = action;
-                else _dirty.Add(action);
-            }
-            else
-            {
-                _dirty.Add(action);
-            }
-        }
-
         public AnimatorControllerParameter[] parameters => _animator.parameters;
 
         public RuntimeAnimatorController runtimeAnimatorController
@@ -115,7 +88,7 @@ namespace PurrNet
                 var setController = new SetRuntimeAnimatorController { controller = value };
                 setController.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setController));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setController));
             }
         }
 
@@ -133,7 +106,7 @@ namespace PurrNet
                 var setAvatar = new SetAvatar { avatar = value };
                 setAvatar.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setAvatar));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setAvatar));
             }
         }
 
@@ -228,7 +201,7 @@ namespace PurrNet
                 var setLayersAffectMassCenter = new SetLayersAffectMassCenter { value = value };
                 setLayersAffectMassCenter.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setLayersAffectMassCenter));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setLayersAffectMassCenter));
             }
         }
 
@@ -243,7 +216,7 @@ namespace PurrNet
                 var setLogWarnings = new SetLogWarnings { value = value };
                 setLogWarnings.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setLogWarnings));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setLogWarnings));
             }
         }
 
@@ -258,7 +231,7 @@ namespace PurrNet
                 var setRootPosition = new SetRootPosition { value = value };
                 setRootPosition.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setRootPosition));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setRootPosition));
             }
         }
 
@@ -273,7 +246,7 @@ namespace PurrNet
                 var setRootRotation = new SetRootRotation { value = value };
                 setRootRotation.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setRootRotation));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setRootRotation));
             }
         }
 
@@ -288,7 +261,7 @@ namespace PurrNet
                 var setApplyRootMotion = new SetApplyRootMotion { value = value };
                 setApplyRootMotion.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setApplyRootMotion));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setApplyRootMotion));
             }
         }
 
@@ -303,7 +276,7 @@ namespace PurrNet
                 var setWriteDefaultValuesOnDisable = new SetWriteDefaultValuesOnDisable { value = value };
                 setWriteDefaultValuesOnDisable.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setWriteDefaultValuesOnDisable));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setWriteDefaultValuesOnDisable));
             }
         }
 
@@ -318,7 +291,7 @@ namespace PurrNet
                 var setKeepAnimatorStateOnDisable = new SetKeepAnimatorStateOnDisable { value = value };
                 setKeepAnimatorStateOnDisable.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setKeepAnimatorStateOnDisable));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setKeepAnimatorStateOnDisable));
             }
         }
 
@@ -333,7 +306,7 @@ namespace PurrNet
                 var setFeetPivotActive = new SetFeetPivotActive { value = value };
                 setFeetPivotActive.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setFeetPivotActive));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFeetPivotActive));
             }
         }
 
@@ -348,7 +321,7 @@ namespace PurrNet
                 var setStabilizeFeet = new SetStabilizeFeet { value = value };
                 setStabilizeFeet.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setStabilizeFeet));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setStabilizeFeet));
             }
         }
 
@@ -363,7 +336,7 @@ namespace PurrNet
                 var setUpdateMode = new SetUpdateMode { value = value };
                 setUpdateMode.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setUpdateMode));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setUpdateMode));
             }
         }
 
@@ -378,7 +351,7 @@ namespace PurrNet
                 var setPlaybackTime = new SetPlaybackTime { value = value };
                 setPlaybackTime.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setPlaybackTime));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setPlaybackTime));
             }
         }
 
@@ -393,7 +366,7 @@ namespace PurrNet
                 var setBodyPosition = new SetBodyPosition { value = value };
                 setBodyPosition.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setBodyPosition));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setBodyPosition));
             }
         }
 
@@ -408,7 +381,7 @@ namespace PurrNet
                 var setBodyRotation = new SetBodyRotation { value = value };
                 setBodyRotation.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setBodyRotation));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setBodyRotation));
             }
         }
 
@@ -423,7 +396,7 @@ namespace PurrNet
                 var setCullingMode = new SetCullingMode { value = value };
                 setCullingMode.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setCullingMode));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setCullingMode));
             }
         }
 
@@ -438,7 +411,7 @@ namespace PurrNet
                 var setFireEvents = new SetFireEvents { value = value };
                 setFireEvents.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setFireEvents));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFireEvents));
             }
         }
 
@@ -455,7 +428,7 @@ namespace PurrNet
                 var setAnimatePhysics = new SetAnimatePhysics { value = value };
                 setAnimatePhysics.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setAnimatePhysics));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setAnimatePhysics));
             }
         }
 
@@ -470,7 +443,7 @@ namespace PurrNet
                 var setSpeed = new SetSpeed { speed = value };
                 setSpeed.Apply(_animator);
 
-                IfSameTypeReplace(new NetAnimatorRPC(setSpeed));
+                _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setSpeed));
             }
         }
 
@@ -579,8 +552,7 @@ namespace PurrNet
                 return;
 
             var resetTrigger = _parameters.ResetTrigger(_animator, nameHash);
-            IfSameReplace(new NetAnimatorRPC(resetTrigger),
-                (a, b) => a._resetTrigger.nameHash == b._resetTrigger.nameHash);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(resetTrigger));
         }
 
         public void SetTrigger(int nameHash)
@@ -598,8 +570,7 @@ namespace PurrNet
                 return;
 
             var trigger = _parameters.SetTrigger(_animator, nameHash);
-            IfSameReplace(new NetAnimatorRPC(trigger),
-                (a, b) => a._trigger.nameHash == b._trigger.nameHash);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(trigger));
         }
 
         public void SetFloat(int nameHash, float value)
@@ -617,8 +588,7 @@ namespace PurrNet
                 return;
 
             var setFloat = _parameters.SetFloat(_animator, nameHash, value);
-            IfSameReplace(new NetAnimatorRPC(setFloat),
-                (a, b) => a._float.nameHash == b._float.nameHash);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFloat));
         }
 
         /// <summary>
@@ -642,8 +612,7 @@ namespace PurrNet
                 return;
 
             var setFloat = _parameters.SetFloat(_animator, nameHash, value, dampTime, deltaTime);
-            IfSameReplace(new NetAnimatorRPC(setFloat),
-                (a, b) => a._float.nameHash == b._float.nameHash);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFloat));
         }
 
         public void SetBool(int nameHash, bool value)
@@ -661,8 +630,7 @@ namespace PurrNet
                 return;
 
             var setBool = _parameters.SetBool(_animator, nameHash, value);
-            IfSameReplace(new NetAnimatorRPC(setBool),
-                (a, b) => a._bool.nameHash == b._bool.nameHash);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setBool));
         }
 
         public void SetInteger(int nameHash, int value)
@@ -680,8 +648,7 @@ namespace PurrNet
                 return;
 
             var setInteger = _parameters.SetInteger(_animator, nameHash, value);
-            IfSameReplace(new NetAnimatorRPC(setInteger),
-                (a, b) => a._integer.nameHash == b._integer.nameHash);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setInteger));
         }
 
         public void Play(string stateName, int layer)
@@ -713,7 +680,7 @@ namespace PurrNet
                 { stateHash = stateNameHash, layer = layer, normalizedTime = normalizedTime };
             play.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(play));
+            _queue.Append(new NetAnimatorRPC(play));
         }
 
         public void Play(int stateNameHash, int layer)
@@ -724,7 +691,7 @@ namespace PurrNet
             var play = new Play_STATEHASH_LAYER { stateHash = stateNameHash, layer = layer };
             play.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(play));
+            _queue.Append(new NetAnimatorRPC(play));
         }
 
         public void Play(int stateNameHash)
@@ -735,7 +702,7 @@ namespace PurrNet
             var play = new PLAY_STATEHASH { stateHash = stateNameHash };
             play.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(play));
+            _queue.Append(new NetAnimatorRPC(play));
         }
 
         public void Rebind()
@@ -746,7 +713,7 @@ namespace PurrNet
             var rebind = new Rebind();
             rebind.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(rebind));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(rebind));
         }
 
         /// <summary>
@@ -762,7 +729,7 @@ namespace PurrNet
             var update = new UpdateWithDelta { delta = deltaTime };
             update.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(update));
+            _queue.Append(new NetAnimatorRPC(update));
         }
 
         public void CrossFade(
@@ -823,7 +790,7 @@ namespace PurrNet
 
             crossFade.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(crossFade));
+            _queue.Append(new NetAnimatorRPC(crossFade));
         }
 
         public void CrossFade(
@@ -845,7 +812,7 @@ namespace PurrNet
 
             crossFade.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(crossFade));
+            _queue.Append(new NetAnimatorRPC(crossFade));
         }
 
         public void CrossFade(int stateHashName, float normalizedTransitionDuration, int layer)
@@ -862,7 +829,7 @@ namespace PurrNet
 
             crossFade.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(crossFade));
+            _queue.Append(new NetAnimatorRPC(crossFade));
         }
 
         public void CrossFade(int stateHashName, float normalizedTransitionDuration)
@@ -878,7 +845,7 @@ namespace PurrNet
 
             crossFade.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(crossFade));
+            _queue.Append(new NetAnimatorRPC(crossFade));
         }
 
         public void MatchTarget(
@@ -906,7 +873,7 @@ namespace PurrNet
 
             matchTarget.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(matchTarget));
+            _queue.Append(new NetAnimatorRPC(matchTarget));
         }
 
         public void SetTarget(AvatarTarget targetIndex, float targetNormalizedTime)
@@ -918,7 +885,7 @@ namespace PurrNet
                 { targetIndex = targetIndex, targetNormalizedTime = targetNormalizedTime };
             setTarget.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(setTarget));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setTarget));
         }
 
         public void StartPlayback()
@@ -929,7 +896,7 @@ namespace PurrNet
             var startPlayback = new StartPlayback();
             startPlayback.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(startPlayback));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(startPlayback));
         }
 
         public void StopPlayback()
@@ -940,7 +907,7 @@ namespace PurrNet
             var stopPlayback = new StopPlayback();
             stopPlayback.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(stopPlayback));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(stopPlayback));
         }
 
         public void InterruptMatchTarget(bool completeMatch = true)
@@ -951,7 +918,7 @@ namespace PurrNet
             var interruptMatchTarget = new InterruptMatchTarget { completeMatch = completeMatch };
             interruptMatchTarget.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(interruptMatchTarget));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(interruptMatchTarget));
         }
 
         public void SetLayerWeight(int layerIndex, float weight)
@@ -960,8 +927,7 @@ namespace PurrNet
                 return;
 
             var setLayerWeight = _parameters.SetLayerWeight(_animator, layerIndex, weight);
-            IfSameReplace(new NetAnimatorRPC(setLayerWeight),
-                (a, b) => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setLayerWeight));
         }
 
         public void WriteDefaultValues()
@@ -972,7 +938,7 @@ namespace PurrNet
             var writeDefaultValues = new WriteDefaultValues();
             writeDefaultValues.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(writeDefaultValues));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(writeDefaultValues));
         }
 
 
@@ -984,7 +950,7 @@ namespace PurrNet
             var applyBuiltinRootMotion = new ApplyBuiltinRootMotion();
             applyBuiltinRootMotion.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(applyBuiltinRootMotion));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(applyBuiltinRootMotion));
         }
 
         public void PlayInFixedTime(string stateName, int layer = -1, float fixedTime = float.NegativeInfinity)
@@ -1001,7 +967,7 @@ namespace PurrNet
                 { stateHash = stateNameHash, layer = layer, fixedTime = fixedTime };
             playInFixedTime.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(playInFixedTime));
+            _queue.Append(new NetAnimatorRPC(playInFixedTime));
         }
 
         public void SetBoneLocalRotation(HumanBodyBones humanBoneId, Quaternion rotation)
@@ -1012,8 +978,7 @@ namespace PurrNet
             var setBoneLocalRotation = new SetBoneLocalRotation { bone = humanBoneId, rotation = rotation };
             setBoneLocalRotation.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setBoneLocalRotation),
-                (a, b) => a._setBoneLocalRotation.bone == b._setBoneLocalRotation.bone);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setBoneLocalRotation));
         }
 
         public void SetIKPosition(AvatarIKGoal goal, Vector3 position)
@@ -1024,8 +989,7 @@ namespace PurrNet
             var setIKPosition = new SetIKPosition { goal = goal, position = position };
             setIKPosition.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setIKPosition),
-                (a, b) => a._setIKPosition.goal == b._setIKPosition.goal);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setIKPosition));
         }
 
         public void SetIKRotation(AvatarIKGoal goal, Quaternion rotation)
@@ -1036,8 +1000,7 @@ namespace PurrNet
             var setIKRotation = new SetIKRotation { goal = goal, rotation = rotation };
             setIKRotation.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setIKRotation),
-                (a, b) => a._setIKRotation.goal == b._setIKRotation.goal);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setIKRotation));
         }
 
         public void SetLookAtPosition(Vector3 lookAtPosition)
@@ -1048,7 +1011,7 @@ namespace PurrNet
             var setLookAtPosition = new SetLookAtPosition { position = lookAtPosition };
             setLookAtPosition.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(setLookAtPosition));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setLookAtPosition));
         }
 
         public void SetLookAtWeight(
@@ -1072,7 +1035,7 @@ namespace PurrNet
 
             setLookAtWeight.Apply(_animator);
 
-            IfSameTypeReplace(new NetAnimatorRPC(setLookAtWeight));
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setLookAtWeight));
         }
 
         public void CrossFadeInFixedTime(
@@ -1107,7 +1070,7 @@ namespace PurrNet
 
             crossFadeInFixedTime.Apply(_animator);
 
-            _dirty.Add(new NetAnimatorRPC(crossFadeInFixedTime));
+            _queue.Append(new NetAnimatorRPC(crossFadeInFixedTime));
         }
 
         public void SetIKHintPosition(AvatarIKHint hint, Vector3 position)
@@ -1118,8 +1081,7 @@ namespace PurrNet
             var setIKHintPosition = new SetIKHintPosition { hint = hint, position = position };
             setIKHintPosition.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setIKHintPosition),
-                (a, b) => a._setIKHintPosition.hint == b._setIKHintPosition.hint);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setIKHintPosition));
         }
 
         public void SetIKPositionWeight(AvatarIKGoal goal, float value)
@@ -1130,8 +1092,7 @@ namespace PurrNet
             var setIKPositionWeight = new SetIKPositionWeight { goal = goal, value = value };
             setIKPositionWeight.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setIKPositionWeight),
-                (a, b) => a._setIKPositionWeight.goal == b._setIKPositionWeight.goal);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setIKPositionWeight));
         }
 
         public void SetIKRotationWeight(AvatarIKGoal goal, float value)
@@ -1142,8 +1103,7 @@ namespace PurrNet
             var setIKRotationWeight = new SetIKRotationWeight { goal = goal, value = value };
             setIKRotationWeight.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setIKRotationWeight),
-                (a, b) => a._setIKRotationWeight.goal == b._setIKRotationWeight.goal);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setIKRotationWeight));
         }
 
         public void SetIKHintPositionWeight(AvatarIKHint hint, float value)
@@ -1154,8 +1114,7 @@ namespace PurrNet
             var setIKHintPositionWeight = new SetIKHintPositionWeight { hint = hint, value = value };
             setIKHintPositionWeight.Apply(_animator);
 
-            IfSameReplace(new NetAnimatorRPC(setIKHintPositionWeight),
-                (a, b) => a._setIKHintPositionWeight.hint == b._setIKHintPositionWeight.hint);
+            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setIKHintPositionWeight));
         }
 #endif
     }

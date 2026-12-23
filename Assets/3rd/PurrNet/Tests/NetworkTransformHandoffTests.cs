@@ -70,9 +70,11 @@ namespace PurrNet.Tests
             {
                 if (_subject)
                 {
+                    var root = _subject.gameObject;
+                    root.SetActive(false);
                     _subject.TriggerDespawnEvent(true);
                     _subject.ResetIdentity();
-                    Object.Destroy(_subject.gameObject);
+                    Object.DestroyImmediate(root);
                 }
 
                 if (_manager && _manager.isServer)

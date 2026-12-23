@@ -17,22 +17,12 @@ namespace PurrNet.Modules
 
 #if UNITY_PHYSICS_3D
         PhysicsScene _physicsScene;
-        private readonly List<Collider> _colliders3D = new();
-        private readonly List<SimpleHistory<Collider3DState>> _histories3D = new();
-        private readonly List<TrackedBounds3D> _bounds3D = new();
-        readonly Dictionary<Collider, SimpleHistory<Collider3DState>> _collider3DStates = new();
-        // Capture looks bounds up by collider: a list search made capturing every collider quadratic.
-        readonly Dictionary<Collider, TrackedBounds3D> _collider3DBounds = new();
+        private readonly ColliderIndex<Collider, Collider3DState, TrackedBounds3D> _index3D;
 #endif
 
 #if UNITY_PHYSICS_2D
         PhysicsScene2D _physicsScene2D;
-        private readonly List<Collider2D> _colliders2D = new();
-        private readonly List<SimpleHistory<Collider2DState>> _histories2D = new();
-        private readonly List<TrackedBounds2D> _bounds2D = new();
-        readonly Dictionary<Collider2D, SimpleHistory<Collider2DState>> _collider2DStates = new();
-        // Capture looks bounds up by collider: a list search made capturing every collider quadratic.
-        readonly Dictionary<Collider2D, TrackedBounds2D> _collider2DBounds = new();
+        private readonly ColliderIndex<Collider2D, Collider2DState, TrackedBounds2D> _index2D;
 #endif
 
         public RollbackModule(TickManager tick, Scene scene)
@@ -40,9 +30,11 @@ namespace PurrNet.Modules
             _tickManager = tick;
 #if UNITY_PHYSICS_3D
             _physicsScene = scene.GetPhysicsScene();
+            _index3D = new ColliderIndex<Collider, Collider3DState, TrackedBounds3D>(_trackedColliders);
 #endif
 #if UNITY_PHYSICS_2D
             _physicsScene2D = scene.GetPhysicsScene2D();
+            _index2D = new ColliderIndex<Collider2D, Collider2DState, TrackedBounds2D>(_trackedColliders);
 #endif
         }
 
@@ -61,7 +53,7 @@ namespace PurrNet.Modules
         [UsedImplicitly]
         public bool TryGetColliderState(double preciseTick, Collider2D collider, out Collider2DState state)
         {
-            if (_collider2DStates.TryGetValue(collider, out var history))
+            if (_index2D.historyByCollider.TryGetValue(collider, out var history))
                 return Sample(history, preciseTick, out state);
 
             state = default;
@@ -147,7 +139,7 @@ namespace PurrNet.Modules
         [UsedImplicitly]
         public bool TryGetColliderState(double preciseTick, Collider collider, out Collider3DState state)
         {
-            if (_collider3DStates.TryGetValue(collider, out var history))
+            if (_index3D.historyByCollider.TryGetValue(collider, out var history))
                 return Sample(history, preciseTick, out state);
 
             state = default;
@@ -245,46 +237,36 @@ namespace PurrNet.Modules
             _lastWrittenTick = tick;
 
 #if UNITY_PHYSICS_3D
-            for (var i = 0; i < _colliders3D.Count; i++)
+            for (var i = 0; i < _index3D.colliders.Count; i++)
             {
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                 {
-                    _collider3DStates.Remove(col);
-                    _collider3DBounds.Remove(col);
-                    _trackedColliders.Remove(col);
-                    _colliders3D.RemoveAt(i);
-                    _histories3D.RemoveAt(i);
-                    _bounds3D.RemoveAt(i--);
+                    _index3D.RemoveDestroyed(i--);
                     continue;
                 }
 
                 var state = new Collider3DState(col);
-                _histories3D[i].Write(tick, state);
-                _bounds3D[i].Record(tick, col, state);
+                _index3D.histories[i].Write(tick, state);
+                _index3D.bounds[i].Record(tick, col, state);
             }
 #endif
 
 #if UNITY_PHYSICS_2D
-            for (var i = 0; i < _colliders2D.Count; i++)
+            for (var i = 0; i < _index2D.colliders.Count; i++)
             {
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
 
                 if (!col)
                 {
-                    _collider2DStates.Remove(col);
-                    _collider2DBounds.Remove(col);
-                    _trackedColliders.Remove(col);
-                    _colliders2D.RemoveAt(i);
-                    _histories2D.RemoveAt(i);
-                    _bounds2D.RemoveAt(i--);
+                    _index2D.RemoveDestroyed(i--);
                     continue;
                 }
 
                 var state = new Collider2DState(col);
-                _histories2D[i].Write(tick, state);
-                _bounds2D[i].Record(tick, col, state);
+                _index2D.histories[i].Write(tick, state);
+                _index2D.bounds[i].Record(tick, col, state);
             }
 #endif
         }
@@ -299,8 +281,8 @@ namespace PurrNet.Modules
         public bool Capture(ulong tick, Collider collider)
         {
             if (!collider ||
-                !_collider3DStates.TryGetValue(collider, out var history) ||
-                !_collider3DBounds.TryGetValue(collider, out var bounds))
+                !_index3D.historyByCollider.TryGetValue(collider, out var history) ||
+                !_index3D.boundsByCollider.TryGetValue(collider, out var bounds))
                 return false;
 
             var state = new Collider3DState(collider);
@@ -320,8 +302,8 @@ namespace PurrNet.Modules
         public bool Capture(ulong tick, Collider2D collider)
         {
             if (!collider ||
-                !_collider2DStates.TryGetValue(collider, out var history) ||
-                !_collider2DBounds.TryGetValue(collider, out var bounds))
+                !_index2D.historyByCollider.TryGetValue(collider, out var history) ||
+                !_index2D.boundsByCollider.TryGetValue(collider, out var bounds))
                 return false;
 
             var state = new Collider2DState(collider);
@@ -355,81 +337,31 @@ namespace PurrNet.Modules
 #if UNITY_PHYSICS_3D
         public void Register(Collider collider, float storeHistoryInSeconds)
         {
-            if (!collider)
-                return;
-
-            if (!_trackedColliders.Add(collider))
+            if (!_index3D.TryReserve(collider))
                 return;
 
             int maxEntries = Mathf.CeilToInt(_tickManager.tickRate * storeHistoryInSeconds);
             var history = new SimpleHistory<Collider3DState>(maxEntries);
             var bounds = new TrackedBounds3D(maxEntries);
-            _collider3DStates.Add(collider, history);
-            _collider3DBounds.Add(collider, bounds);
-            _colliders3D.Add(collider);
-            _histories3D.Add(history);
-            _bounds3D.Add(bounds);
+            _index3D.AddReserved(collider, history, bounds);
         }
 
-        public void Unregister(Collider collider)
-        {
-            if (!collider)
-                return;
-
-            if (!_trackedColliders.Remove(collider))
-                return;
-
-            _collider3DStates.Remove(collider);
-            _collider3DBounds.Remove(collider);
-
-            int index = _colliders3D.IndexOf(collider);
-            if (index >= 0)
-            {
-                _colliders3D.RemoveAt(index);
-                _histories3D.RemoveAt(index);
-                _bounds3D.RemoveAt(index);
-            }
-        }
+        public void Unregister(Collider collider) => _index3D.Unregister(collider);
 #endif
 
 #if UNITY_PHYSICS_2D
         public void Register(Collider2D collider, float storeHistoryInSeconds)
         {
-            if (!collider)
-                return;
-
-            if (!_trackedColliders.Add(collider))
+            if (!_index2D.TryReserve(collider))
                 return;
 
             int maxEntries = Mathf.CeilToInt(_tickManager.tickRate * storeHistoryInSeconds);
             var history = new SimpleHistory<Collider2DState>(maxEntries);
             var bounds = new TrackedBounds2D(maxEntries);
-            _collider2DStates.Add(collider, history);
-            _collider2DBounds.Add(collider, bounds);
-            _colliders2D.Add(collider);
-            _histories2D.Add(history);
-            _bounds2D.Add(bounds);
+            _index2D.AddReserved(collider, history, bounds);
         }
 
-        public void Unregister(Collider2D collider)
-        {
-            if (!collider)
-                return;
-
-            if (!_trackedColliders.Remove(collider))
-                return;
-
-            _collider2DStates.Remove(collider);
-            _collider2DBounds.Remove(collider);
-
-            int index = _colliders2D.IndexOf(collider);
-            if (index >= 0)
-            {
-                _colliders2D.RemoveAt(index);
-                _histories2D.RemoveAt(index);
-                _bounds2D.RemoveAt(index);
-            }
-        }
+        public void Unregister(Collider2D collider) => _index2D.Unregister(collider);
 #endif
 
         public void Unregister(ColliderRollback component)
@@ -458,5 +390,72 @@ namespace PurrNet.Modules
             }
 #endif
         }
+
+#if UNITY_PHYSICS_3D || UNITY_PHYSICS_2D
+        // Keep the hot loops on separate lists. An early broadphase rejection only needs
+        // the collider and bounds, while manual capture needs lookup by collider.
+        [DontPack]
+        private readonly struct ColliderIndex<TCollider, TState, TBounds>
+            where TCollider : Component
+            where TState : struct
+            where TBounds : class
+        {
+            private readonly HashSet<Component> _tracked;
+            public readonly List<TCollider> colliders;
+            public readonly List<SimpleHistory<TState>> histories;
+            public readonly List<TBounds> bounds;
+            public readonly Dictionary<TCollider, SimpleHistory<TState>> historyByCollider;
+            public readonly Dictionary<TCollider, TBounds> boundsByCollider;
+
+            public ColliderIndex(HashSet<Component> tracked)
+            {
+                _tracked = tracked;
+                colliders = new();
+                histories = new();
+                bounds = new();
+                historyByCollider = new();
+                boundsByCollider = new();
+            }
+
+            public bool TryReserve(TCollider collider) => collider && _tracked.Add(collider);
+
+            public void AddReserved(TCollider collider, SimpleHistory<TState> history, TBounds trackedBounds)
+            {
+                historyByCollider.Add(collider, history);
+                boundsByCollider.Add(collider, trackedBounds);
+                colliders.Add(collider);
+                histories.Add(history);
+                bounds.Add(trackedBounds);
+            }
+
+            public void Unregister(TCollider collider)
+            {
+                if (!collider || !_tracked.Remove(collider))
+                    return;
+
+                historyByCollider.Remove(collider);
+                boundsByCollider.Remove(collider);
+                int index = colliders.IndexOf(collider);
+                if (index >= 0)
+                    RemoveAt(index);
+            }
+
+            public void RemoveDestroyed(int index)
+            {
+                var collider = colliders[index];
+                historyByCollider.Remove(collider);
+                boundsByCollider.Remove(collider);
+                _tracked.Remove(collider);
+                RemoveAt(index);
+            }
+
+            private void RemoveAt(int index)
+            {
+                colliders.RemoveAt(index);
+                histories.RemoveAt(index);
+                bounds.RemoveAt(index);
+            }
+        }
+#endif
     }
 }

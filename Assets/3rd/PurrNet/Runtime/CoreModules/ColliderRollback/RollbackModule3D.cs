@@ -27,7 +27,7 @@ namespace PurrNet.Modules
                 return 0;
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.SphereCast(ray.origin, radius, ray.direction, raycastHits, maxDistance, layerMask, queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, raycastHits);
@@ -81,7 +81,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.BoxCast(ray.origin, halfExtents, ray.direction, raycastHits, orientation, maxDistance, layerMask, queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, raycastHits);
@@ -132,7 +132,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.CapsuleCast(point1, point2, radius, direction, raycastHits, maxDistance, layerMask, queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, raycastHits);
@@ -185,7 +185,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.OverlapSphere(origin, radius, hits, layerMask, queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, hits);
@@ -224,7 +224,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.OverlapBox(origin, halfExtents, hits, orientation, layerMask, queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, hits);
@@ -262,7 +262,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.OverlapCapsule(point1, point2, radius, hits, layerMask, queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, hits);
@@ -304,7 +304,7 @@ namespace PurrNet.Modules
             SyncPhysicsTransforms3D();
             int hitCount = _physicsScene.Raycast(ray.origin, ray.direction, raycastHits, maxDistance, layerMask,
                 queryTriggers);
-            int colliderCount = _colliders3D.Count;
+            int colliderCount = _index3D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, raycastHits);
@@ -380,15 +380,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayOverlap(preciseTick, origin, radius))
+                if (!_index3D.bounds[i].MayOverlap(preciseTick, origin, radius))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -418,15 +418,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayOverlap(preciseTick, origin, inflation))
+                if (!_index3D.bounds[i].MayOverlap(preciseTick, origin, inflation))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -458,15 +458,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayOverlap(preciseTick, mid, inflation))
+                if (!_index3D.bounds[i].MayOverlap(preciseTick, mid, inflation))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -494,15 +494,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayHitRay(preciseTick, ray, maxDistance, radius))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, radius))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -532,15 +532,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -572,15 +572,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayHitRay(preciseTick, checkRay, maxDistance, inflation))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, checkRay, maxDistance, inflation))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -609,15 +609,15 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders3D[i];
+                var col = _index3D.colliders[i];
 
                 if (!col)
                     continue;
 
-                if (!_bounds3D[i].MayHitRay(preciseTick, ray, maxDistance, 0f))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, 0f))
                     continue;
 
-                if (!TryGetState(preciseTick, col, _histories3D[i], queryTriggers, layerMask, out var state))
+                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
                     continue;
 
                 var trs = col.transform;

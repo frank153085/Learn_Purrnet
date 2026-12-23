@@ -8,17 +8,8 @@ namespace PurrNet
 {
     public sealed partial class NetworkAnimator : ITick
     {
-        private DisposableList<NetAnimatorRPC> _dirtyList;
+        [NonSerialized] private ActionQueue _queue;
 
-        private ref DisposableList<NetAnimatorRPC> _dirty
-        {
-            get
-            {
-                if (_dirtyList.isDisposed)
-                    _dirtyList = DisposableList<NetAnimatorRPC>.Create();
-                return ref _dirtyList;
-            }
-        }
         readonly List<NetAnimatorRPC> _ikActions = new List<NetAnimatorRPC>();
 
         readonly List<PlayerID> _reconcilePlayers = new List<PlayerID>();
@@ -31,7 +22,7 @@ namespace PurrNet
         protected override void OnDestroy()
         {
             base.OnDestroy();
-            _dirtyList.Dispose();
+            _queue.Dispose();
         }
 
         protected override void OnObserverAdded(PlayerID player, bool isSpawner)
@@ -57,8 +48,8 @@ namespace PurrNet
 
             if (!IsController(_ownerAuth))
             {
-                if (_dirty.Count > 0)
-                    _dirty.Clear();
+                if (_queue.hasActions)
+                    _queue.Clear();
                 return;
             }
 
@@ -151,69 +142,7 @@ namespace PurrNet
             }
         }
 
-        private void OptimizeBatch()
-        {
-            if (_dirty.Count <= 0)
-                return;
-
-            for (var i = _dirty.Count - 1; i >= 0; i--)
-            {
-                var action = _dirty[i];
-                switch (action.type)
-                {
-                    case NetAnimatorAction.SetBool:
-                    {
-                        i -= RemovePast(i, action, (a, b)
-                            => a._bool.nameHash == b._bool.nameHash);
-                        break;
-                    }
-                    case NetAnimatorAction.SetFloat:
-                    {
-                        i -= RemovePast(i, action, (a, b)
-                            => a._float.nameHash == b._float.nameHash);
-                        break;
-                    }
-                    case NetAnimatorAction.SetInteger:
-                    {
-                        i -= RemovePast(i, action, (a, b)
-                            => a._integer.nameHash == b._integer.nameHash);
-                        break;
-                    }
-                    case NetAnimatorAction.SetTrigger:
-                    {
-                        i -= RemovePast(i, action, (a, b)
-                            => a._trigger.nameHash == b._trigger.nameHash);
-                        break;
-                    }
-                    case NetAnimatorAction.SetLayerWeight:
-                    {
-                        i -= RemovePast(i, action, (a, b)
-                            => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value);
-                        break;
-                    }
-                    case NetAnimatorAction.SetSpeed:
-                    {
-                        i -= RemovePast(i, action, (_, _) => true);
-                        break;
-                    }
-                }
-            }
-        }
-
-        private int RemovePast(int i, NetAnimatorRPC action, Func<NetAnimatorRPC, NetAnimatorRPC, bool> match)
-        {
-            int removed = 0;
-            for (var j = i - 1; j >= 0; j--)
-            {
-                if (_dirty[j].type == action.type && match(_dirty[j], action))
-                {
-                    _dirty.RemoveAt(j);
-                    removed++;
-                }
-            }
-
-            return removed;
-        }
+        private void OptimizeBatch() => _queue.OptimizeBatch();
 
         /// <summary>
         /// Send pending actions.
@@ -230,15 +159,12 @@ namespace PurrNet
 
         private void SendDirtyActions()
         {
-            if (_dirty.Count <= 0)
+            if (!_queue.hasActions)
                 return;
 
             OptimizeBatch();
 
-            var batch = new NetAnimatorActionBatch
-            {
-                actions = _dirty
-            };
+            var batch = _queue.BorrowBatch();
 
             if (isServer)
             {
@@ -249,7 +175,7 @@ namespace PurrNet
                 ForwardThroughServer(batch);
             }
 
-            _dirty.Clear();
+            _queue.Clear();
         }
 
         private void OnAnimatorIK(int layerIndex)
@@ -344,6 +270,101 @@ namespace PurrNet
                     action.Apply(_animator);
                 else _ikActions.Add(action);
             }
+        }
+
+        [DontPack]
+        private struct ActionQueue
+        {
+            private DisposableList<NetAnimatorRPC> _actions;
+
+            private void EnsureAllocated()
+            {
+                if (_actions.isDisposed)
+                    _actions = DisposableList<NetAnimatorRPC>.Create();
+            }
+
+            public bool hasActions
+            {
+                get
+                {
+                    EnsureAllocated();
+                    return _actions.Count > 0;
+                }
+            }
+
+            public void Append(in NetAnimatorRPC action)
+            {
+                EnsureAllocated();
+                _actions.Add(action);
+            }
+
+            public void ReplaceLastOrAppend(in NetAnimatorRPC action)
+            {
+                EnsureAllocated();
+                int last = _actions.Count - 1;
+                if (last >= 0 && SameKey(_actions[last], action))
+                    _actions[last] = action;
+                else
+                    _actions.Add(action);
+            }
+
+            private static bool SameKey(in NetAnimatorRPC a, in NetAnimatorRPC b)
+            {
+                if (a.type != b.type)
+                    return false;
+
+                return a.type switch
+                {
+                    NetAnimatorAction.SetBool => a._bool.nameHash == b._bool.nameHash,
+                    NetAnimatorAction.SetFloat => a._float.nameHash == b._float.nameHash,
+                    NetAnimatorAction.SetInteger => a._integer.nameHash == b._integer.nameHash,
+                    NetAnimatorAction.SetTrigger => a._trigger.nameHash == b._trigger.nameHash,
+                    NetAnimatorAction.ResetTrigger => a._resetTrigger.nameHash == b._resetTrigger.nameHash,
+                    NetAnimatorAction.SetLayerWeight => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value,
+                    NetAnimatorAction.SetBoneLocalRotation => a._setBoneLocalRotation.bone == b._setBoneLocalRotation.bone,
+                    NetAnimatorAction.SetIKPosition => a._setIKPosition.goal == b._setIKPosition.goal,
+                    NetAnimatorAction.SetIKRotation => a._setIKRotation.goal == b._setIKRotation.goal,
+                    NetAnimatorAction.SetIKHintPosition => a._setIKHintPosition.hint == b._setIKHintPosition.hint,
+                    NetAnimatorAction.SetIKPositionWeight => a._setIKPositionWeight.goal == b._setIKPositionWeight.goal,
+                    NetAnimatorAction.SetIKRotationWeight => a._setIKRotationWeight.goal == b._setIKRotationWeight.goal,
+                    NetAnimatorAction.SetIKHintPositionWeight => a._setIKHintPositionWeight.hint == b._setIKHintPositionWeight.hint,
+                    _ => true
+                };
+            }
+
+            public void OptimizeBatch()
+            {
+                EnsureAllocated();
+                for (int i = _actions.Count - 1; i >= 0; i--)
+                {
+                    var action = _actions[i];
+                    // Only these actions supersede earlier writes across intervening actions.
+                    // ResetTrigger and IK updates can replace an adjacent matching action only.
+                    if (action.type is not (NetAnimatorAction.SetBool or NetAnimatorAction.SetFloat or
+                        NetAnimatorAction.SetInteger or NetAnimatorAction.SetTrigger or
+                        NetAnimatorAction.SetLayerWeight or NetAnimatorAction.SetSpeed))
+                        continue;
+
+                    for (int j = i - 1; j >= 0; j--)
+                    {
+                        if (!SameKey(_actions[j], action))
+                            continue;
+
+                        _actions.RemoveAt(j);
+                        i--;
+                    }
+                }
+            }
+
+            public NetAnimatorActionBatch BorrowBatch() => new() { actions = _actions };
+
+            public void Clear()
+            {
+                EnsureAllocated();
+                _actions.Clear();
+            }
+
+            public void Dispose() => _actions.Dispose();
         }
     }
 }

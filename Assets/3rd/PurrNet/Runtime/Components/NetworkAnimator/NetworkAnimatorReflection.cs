@@ -296,8 +296,7 @@ namespace PurrNet
 
                             _boolValues[param.nameHash] = setBool.value;
 
-                            owner.IfSameReplace(new NetAnimatorRPC(setBool),
-                                (a, b) => a._bool.nameHash == b._bool.nameHash);
+                            owner._queue.ReplaceLastOrAppend(new NetAnimatorRPC(setBool));
                             break;
                         }
                         case AnimatorControllerParameterType.Float:
@@ -317,8 +316,7 @@ namespace PurrNet
 
                             _floatValues[param.nameHash] = setFloat.value;
 
-                            owner.IfSameReplace(new NetAnimatorRPC(setFloat),
-                                (a, b) => a._float.nameHash == b._float.nameHash);
+                            owner._queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFloat));
                             break;
                         }
                         case AnimatorControllerParameterType.Int:
@@ -337,8 +335,7 @@ namespace PurrNet
 
                             _intValues[param.nameHash] = setInteger.value;
 
-                            owner.IfSameReplace(new NetAnimatorRPC(setInteger),
-                                (a, b) => a._integer.nameHash == b._integer.nameHash);
+                            owner._queue.ReplaceLastOrAppend(new NetAnimatorRPC(setInteger));
                             break;
                         }
                     }
@@ -360,8 +357,7 @@ namespace PurrNet
 
                     _layerWeights[i] = current;
 
-                    owner.IfSameReplace(new NetAnimatorRPC(new SetLayerWeight { layerIndex = i, weight = current }),
-                        (a, b) => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value);
+                    owner._queue.ReplaceLastOrAppend(new NetAnimatorRPC(new SetLayerWeight { layerIndex = i, weight = current }));
                 }
             }
 

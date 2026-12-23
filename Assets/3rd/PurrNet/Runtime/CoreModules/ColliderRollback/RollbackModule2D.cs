@@ -33,7 +33,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.Raycast(ray.origin, ray.direction, maxDistance, contactFilter, raycastHits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             // remove any colliders that we are handling manually
             hitCount = FilterColliders(hitCount, raycastHits);
@@ -75,7 +75,7 @@ namespace PurrNet.Modules
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.CircleCast(ray.origin, radius, ray.direction, maxDistance, contactFilter,
                 raycastHits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             hitCount = FilterColliders(hitCount, raycastHits);
             hitCount = DoManualCircleCasts(ray, radius, raycastHits, maxDistance, colliderCount, hitCount, preciseTick,
@@ -114,7 +114,7 @@ namespace PurrNet.Modules
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.BoxCast(ray.origin, size, angle, ray.direction, maxDistance, contactFilter,
                 raycastHits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             hitCount = FilterColliders(hitCount, raycastHits);
             hitCount = DoManualBoxCasts(ray, size, angle, raycastHits, maxDistance, colliderCount, hitCount,
@@ -154,7 +154,7 @@ namespace PurrNet.Modules
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.CapsuleCast(ray.origin, size, capsuleDirection, angle, ray.direction,
                 maxDistance, contactFilter, raycastHits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             hitCount = FilterColliders(hitCount, raycastHits);
             hitCount = DoManualCapsuleCasts(ray, size, capsuleDirection, angle, raycastHits, maxDistance, colliderCount,
@@ -193,7 +193,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.OverlapCircle(origin, radius, contactFilter, hits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             hitCount = FilterColliders(hitCount, hits);
             hitCount = DoManualCircleOverlaps(origin, radius, hits, colliderCount, hitCount, preciseTick,
@@ -225,7 +225,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.OverlapBox(origin, size, angle, contactFilter, hits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             hitCount = FilterColliders(hitCount, hits);
             hitCount = DoManualBoxOverlaps(origin, size, angle, hits, colliderCount, hitCount, preciseTick,
@@ -258,7 +258,7 @@ namespace PurrNet.Modules
 
             SyncPhysicsTransforms2D();
             int hitCount = _physicsScene2D.OverlapCapsule(origin, size, capsuleDirection, angle, contactFilter, hits);
-            int colliderCount = _colliders2D.Count;
+            int colliderCount = _index2D.colliders.Count;
 
             hitCount = FilterColliders(hitCount, hits);
             hitCount = DoManualCapsuleOverlaps(origin, size, capsuleDirection, angle, hits, colliderCount, hitCount,
@@ -288,17 +288,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayHitRay(preciseTick, ray, maxDistance, 0f))
+                if (!_index2D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, 0f))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
@@ -322,17 +322,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayHitRay(preciseTick, ray, maxDistance, radius))
+                if (!_index2D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, radius))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
@@ -358,17 +358,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
+                if (!_index2D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
@@ -396,17 +396,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
+                if (!_index2D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
@@ -432,17 +432,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayOverlap(preciseTick, origin, radius))
+                if (!_index2D.bounds[i].MayOverlap(preciseTick, origin, radius))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
@@ -465,17 +465,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayOverlap(preciseTick, origin, inflation))
+                if (!_index2D.bounds[i].MayOverlap(preciseTick, origin, inflation))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
@@ -500,17 +500,17 @@ namespace PurrNet.Modules
                 if (hitCount >= hits.Length)
                     break;
 
-                var col = _colliders2D[i];
+                var col = _index2D.colliders[i];
                 if (!col)
                     continue;
 
-                if (!_bounds2D[i].MayOverlap(preciseTick, origin, inflation))
+                if (!_index2D.bounds[i].MayOverlap(preciseTick, origin, inflation))
                     continue;
 
                 if (!PassesFilters(col, contactFilter))
                     continue;
 
-                if (!Sample(_histories2D[i], preciseTick, out var state) || !state.enabled)
+                if (!Sample(_index2D.histories[i], preciseTick, out var state) || !state.enabled)
                     continue;
 
                 var trs = col.transform;
