@@ -21,7 +21,7 @@ namespace PurrNet.Modules
     }
 
     [PackerDependencies]
-    public class DeltaModule : INetworkModule, IPostFixedUpdate, IPromoteToServerModule
+    public partial class DeltaModule : INetworkModule, IPostFixedUpdate, IPromoteToServerModule
     {
         static readonly ProfilerMarker _writeMarker = new ProfilerMarker("DeltaModule.Write");
         static readonly ProfilerMarker _writeReliableMarker = new ProfilerMarker("DeltaModule.WriteReliable");
@@ -292,11 +292,8 @@ namespace PurrNet.Modules
             }
         }
 
-        private readonly Dictionary<PlayerID, int> _playerSlots = new();
-        private readonly Stack<int> _freePlayerSlots = new();
-        private int _playerSlotCount;
-        private PlayerID _cachedSlotPlayer;
-        private int _cachedSlot = -1;
+        private PlayerSlots _playerSlots = PlayerSlots.Create();
+        private SenderKeyIndex _senderKeys = SenderKeyIndex.Create();
         private float _frameTime;
 
         private float frameTime
@@ -309,40 +306,8 @@ namespace PurrNet.Modules
             }
         }
 
-        internal int GetPlayerSlot(PlayerID player)
-        {
-            if (_cachedSlot >= 0 && _cachedSlotPlayer == player)
-                return _cachedSlot;
-
-            if (!_playerSlots.TryGetValue(player, out var slot))
-            {
-                slot = _freePlayerSlots.Count > 0 ? _freePlayerSlots.Pop() : _playerSlotCount++;
-                _playerSlots[player] = slot;
-            }
-
-            _cachedSlotPlayer = player;
-            _cachedSlot = slot;
-            return slot;
-        }
-
-        private void ReleasePlayerSlot(PlayerID player)
-        {
-            if (!_playerSlots.Remove(player, out var slot))
-                return;
-
-            foreach (var state in _senderKeyStates.Values)
-                state.RemovePlayer(slot);
-
-            _freePlayerSlots.Push(slot);
-            _cachedSlot = -1;
-        }
-
-        private readonly Dictionary<KeyHash, SenderKeyState> _senderKeyStates = new();
-        private readonly Dictionary<ulong, SenderKeyState> _senderKeyStatesByWireHash = new();
-        private KeyHash _cachedSenderKey;
-        private SenderKeyState _cachedSenderState;
-
-        private static ulong WireKey(uint typeHash, uint keyHash) => ((ulong)typeHash << 32) | keyHash;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal int GetPlayerSlot(PlayerID player) => _playerSlots.GetOrAdd(player);
 
         public DeltaModule(PlayersManager players, PlayersBroadcaster broadcaster)
         {
@@ -406,21 +371,13 @@ namespace PurrNet.Modules
             _cachedReadPlayer = default;
             _cachedReadDict = null;
 
-            foreach (var state in _senderKeyStates.Values)
-                state.Dispose();
-            _senderKeyStates.Clear();
-            _senderKeyStatesByWireHash.Clear();
-            _cachedSenderKey = default;
-            _cachedSenderState = null;
+            _senderKeys.Clear();
             _playerSlots.Clear();
-            _freePlayerSlots.Clear();
-            _playerSlotCount = 0;
-            _cachedSlot = -1;
         }
 
         private void OnPlayerLeft(PlayerID player, bool asServer)
         {
-            ReleasePlayerSlot(player);
+            _playerSlots.Release(player, in _senderKeys);
 
             if (_receivingTrackers.Remove(player, out var receiveDict))
             {
@@ -661,35 +618,16 @@ namespace PurrNet.Modules
             return changed;
         }
 
-        private SenderKeyState<T> GetSenderKeyState<T>(uint precomputedHash)
-        {
-            var key = new KeyHash(typeof(T), precomputedHash);
-
-            if (_cachedSenderState != null && _cachedSenderKey.Equals(key))
-                return (SenderKeyState<T>)_cachedSenderState;
-
-            if (!_senderKeyStates.TryGetValue(key, out var state))
-            {
-                state = new SenderKeyState<T>();
-                _senderKeyStates[key] = state;
-                _senderKeyStatesByWireHash[WireKey(Hasher.GetStableHashU32<T>(), precomputedHash)] = state;
-            }
-
-            _cachedSenderKey = key;
-            _cachedSenderState = state;
-            return (SenderKeyState<T>)state;
-        }
-
         internal SenderKeyState PrepareFanoutKey<T>(uint precomputedHash, in T value)
         {
-            var state = GetSenderKeyState<T>(precomputedHash);
+            var state = _senderKeys.GetOrCreate<T>(precomputedHash);
             state.ReconcileHead(value, frameTime);
             return state;
         }
 
         private bool WriteSharedBaseline<T>(BitPacker packer, PlayerID player, uint precomputedHash, T newValue, ref PackedUInt cachedKey)
         {
-            var state = GetSenderKeyState<T>(precomputedHash);
+            var state = _senderKeys.GetOrCreate<T>(precomputedHash);
             state.ReconcileHead(newValue, frameTime);
 
             uint baselineId = state.GetAckedBaseline(GetPlayerSlot(player));
@@ -1063,8 +1001,7 @@ namespace PurrNet.Modules
 
         internal uint AcknowledgeForTests<T>(PlayerID player, uint keyHash, PackedUInt valueId, float maxAge)
         {
-            var key = new KeyHash(typeof(T), keyHash);
-            if (!_senderKeyStates.TryGetValue(key, out var state))
+            if (!_senderKeys.TryGet<T>(keyHash, out var state))
                 return 0;
 
             state.ValidateAck(GetPlayerSlot(player), valueId.value);
@@ -1079,8 +1016,7 @@ namespace PurrNet.Modules
 
         internal void ConfirmDeliveryForTests<T>(PlayerID player, uint keyHash, PackedUInt valueId)
         {
-            var key = new KeyHash(typeof(T), keyHash);
-            if (_senderKeyStates.TryGetValue(key, out var state))
+            if (_senderKeys.TryGet<T>(keyHash, out var state))
                 state.ValidateAck(GetPlayerSlot(player), valueId.value);
             else
                 GetOrCreateTracker<T>(player, keyHash, true).ValidateId(valueId);
@@ -1088,8 +1024,7 @@ namespace PurrNet.Modules
 
         internal void ReportMissingBaselineForTests<T>(PlayerID player, uint keyHash, uint missingId)
         {
-            var key = new KeyHash(typeof(T), keyHash);
-            if (_senderKeyStates.TryGetValue(key, out var state))
+            if (_senderKeys.TryGet<T>(keyHash, out var state))
                 state.ResetAck(GetPlayerSlot(player), missingId);
             else
                 GetOrCreateTracker<T>(player, keyHash, true).ResetBaseline(missingId);
@@ -1117,8 +1052,7 @@ namespace PurrNet.Modules
             if (!asServer)
                 player = default;
 
-            if (_senderKeyStatesByWireHash.TryGetValue(WireKey(data.keyType.value, data.keyHash.value),
-                    out var senderState))
+            if (_senderKeys.TryGetByWireHash(data.keyType.value, data.keyHash.value, out var senderState))
             {
                 senderState.ValidateAck(GetPlayerSlot(player), data.valueId.value);
                 return senderState.Cleanup(frameTime - MAX_HISTORY_TIME_ALIVE);
@@ -1147,7 +1081,7 @@ namespace PurrNet.Modules
 
         private void ResetBaseline(PlayerID player, uint keyType, uint keyHash, uint missingId)
         {
-            if (_senderKeyStatesByWireHash.TryGetValue(WireKey(keyType, keyHash), out var senderState))
+            if (_senderKeys.TryGetByWireHash(keyType, keyHash, out var senderState))
             {
                 senderState.ResetAck(GetPlayerSlot(player), missingId);
                 return;

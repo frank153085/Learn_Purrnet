@@ -23,12 +23,11 @@ namespace PurrNet.Modules
             public void Invalidate() => _group = null;
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public SharedRPCBatch Find(IReadOnlyList<PlayerID> targets, Channel channel, List<SharedRPCBatch> groups)
+            public SharedRPCBatch Find(RPCBatch owner, IReadOnlyList<PlayerID> targets, Channel channel)
             {
                 var group = _group;
                 if (group == null || channel != _channel || targets.Count != _count ||
-                    _index < 0 || _index >= groups.Count || groups[_index] != group ||
-                    group.modCount != _revision || group.members.Count != _count)
+                    !owner._groups.Matches(_index, group, _revision, _count))
                     return null;
 
                 return Matches(targets) ? group : null;

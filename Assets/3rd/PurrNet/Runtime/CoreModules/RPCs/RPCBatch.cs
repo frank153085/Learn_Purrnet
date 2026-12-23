@@ -55,6 +55,15 @@ namespace PurrNet.Modules
         public ulong splitOp;
         // Bumped on every membership change, so a cached "these targets are this group" expires.
         public int modCount;
+
+        public void ResetContent()
+        {
+            data.ResetPositionAndMode(false);
+            batchCount = 0;
+            lastHeader = default;
+            lastDataLen = default;
+            stateVersion = 0;
+        }
     }
 
     internal struct CachedRPCEntry
@@ -137,19 +146,15 @@ namespace PurrNet.Modules
 #if UNITY_INCLUDE_TESTS
         private readonly IRPCBatchBackend _backend;
 #endif
-        private PendingBatchedData[] _batches = new PendingBatchedData[128];
+        private const int InitialBatchCapacity = 128;
+        private PendingBatchedData[] _batches = new PendingBatchedData[InitialBatchCapacity];
         private readonly BatchIndexMap _batchIndexMap;
         private int _batchCount = 0;
         private ulong _nextStateVersion;
         private CachedRPCEntry _entryCacheA;
         private CachedRPCEntry _entryCacheB;
-        private readonly List<SharedRPCBatch> _groups = new();
-        private readonly Stack<SharedRPCBatch> _freeGroups = new();
+        private SharedGroups _groups = new(InitialBatchCapacity);
         private readonly List<int> _queueTargets = new();
-        private readonly List<int> _newGroup = new();
-        private readonly List<int> _groupScratch = new();
-        private ulong[] _batchOp = new ulong[128];
-        private ulong _queueOp;
         private readonly List<PlayerID> _sendScratch = new();
 
         private RecipientCache _recipients = RecipientCache.Create();
@@ -178,7 +183,7 @@ namespace PurrNet.Modules
         {
             _playersManager = playersManager;
             _onRPCReceived = callback;
-            _batchIndexMap = new BatchIndexMap(128);
+            _batchIndexMap = new BatchIndexMap(InitialBatchCapacity);
             _subscribed = subscribeToReceives;
             _sendAsImmediate = sendAsImmediate;
             if (subscribeToReceives)
@@ -190,7 +195,7 @@ namespace PurrNet.Modules
         {
             _backend = backend;
             _onRPCReceived = callback;
-            _batchIndexMap = new BatchIndexMap(128);
+            _batchIndexMap = new BatchIndexMap(InitialBatchCapacity);
             _subscribed = true;
             _sendAsImmediate = sendAsImmediate;
             _backend.Subscribe(OnBatchReceived);
@@ -207,13 +212,7 @@ namespace PurrNet.Modules
                         return true;
                 }
 
-                for (int i = 0; i < _groups.Count; i++)
-                {
-                    if (_groups[i] != null && _groups[i].batchCount > 0)
-                        return true;
-                }
-
-                return false;
+                return _groups.hasPending;
             }
         }
 
@@ -233,8 +232,7 @@ namespace PurrNet.Modules
 #endif
 
             Clear();
-            while (_freeGroups.Count > 0)
-                _freeGroups.Pop().data?.Dispose();
+            _groups.DisposeBuffers();
             _entryCacheA.data?.Dispose();
             _entryCacheB.data?.Dispose();
             _batchIndexMap.Dispose();
@@ -244,17 +242,7 @@ namespace PurrNet.Modules
         {
             using (_flushMarker.Auto())
             {
-                for (int g = 0; g < _groups.Count; g++)
-                {
-                    var group = _groups[g];
-                    if (group == null)
-                        continue;
-
-                    SendGroup(group);
-                    ReleaseGroup(g);
-                }
-
-                _groups.Clear();
+                _groups.Flush(this);
 
                 for (int i = 0; i < _batchCount; i++)
                 {
@@ -278,15 +266,7 @@ namespace PurrNet.Modules
             {
                 // Flush and release only groups on this channel; surviving groups on other
                 // channels keep their shared buffers and have their member indices remapped below.
-                for (int g = 0; g < _groups.Count; g++)
-                {
-                    var group = _groups[g];
-                    if (group == null || group.channel != channel)
-                        continue;
-
-                    SendGroup(group);
-                    ReleaseGroup(g);
-                }
+                _groups.FlushChannel(this, channel);
 
                 int writeIdx = 0;
                 bool anyMoved = false;
@@ -309,20 +289,7 @@ namespace PurrNet.Modules
                             _batches[writeIdx] = _batches[i];
                             _batchIndexMap.Set(batch.key.playerId.id.value, batch.key.channel, writeIdx);
                             if (batch.groupPlusOne != 0)
-                            {
-                                var group = _groups[batch.groupPlusOne - 1];
-                                if (group != null)
-                                {
-                                    for (int m = 0; m < group.members.Count; m++)
-                                    {
-                                        if (group.members[m] == i)
-                                        {
-                                            group.members[m] = writeIdx;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                                _groups.RemapMember(batch.groupPlusOne, i, writeIdx);
                             anyMoved = true;
                         }
                         writeIdx++;
@@ -509,7 +476,7 @@ namespace PurrNet.Modules
         private bool TryQueueSameTargets(IReadOnlyList<PlayerID> targets, in UnionRPCHeader header,
             in BitData content, Channel channel)
         {
-            var group = _recipients.Find(targets, channel, _groups);
+            var group = _recipients.Find(this, targets, channel);
             if (group == null)
                 return false;
 
@@ -521,7 +488,7 @@ namespace PurrNet.Modules
                 return false;
 
             SendGroup(group);
-            ResetGroupContent(group);
+            group.ResetContent();
             if (_sendAsImmediate)
                 onImmediateAutoFlush?.Invoke();
             return TryWriteGroupEntry(group, header, content);
@@ -558,93 +525,6 @@ namespace PurrNet.Modules
             return true;
         }
 
-        private void ResetGroupContent(SharedRPCBatch group)
-        {
-            group.data.ResetPositionAndMode(false);
-            group.batchCount = 0;
-            group.lastHeader = default;
-            group.lastDataLen = default;
-            group.stateVersion = 0;
-        }
-
-        // Detaches every member (their own batches stay empty) and recycles the group.
-        private void ReleaseGroup(int groupIndex)
-        {
-            var group = _groups[groupIndex];
-            for (int m = 0; m < group.members.Count; m++)
-                _batches[group.members[m]].groupPlusOne = 0;
-
-            group.members.Clear();
-            group.modCount++;
-            ResetGroupContent(group);
-            _groups[groupIndex] = null;
-            _freeGroups.Push(group);
-        }
-
-        // Gives one member its own copy of the group content, then leaves the group.
-        private void DetachFromGroup(int batchIdx)
-        {
-            ref var batch = ref _batches[batchIdx];
-            int groupIndex = batch.groupPlusOne - 1;
-            var group = _groups[groupIndex];
-
-            batch.groupPlusOne = 0;
-            batch.batchedData ??= BitPackerPool.Get();
-            batch.batchedData.ResetPositionAndMode(false);
-            if (group.data.positionInBits > 0)
-                batch.batchedData.WriteBitsWithoutConsumingItUnchecked(group.data, group.data.positionInBits);
-            batch.batchCount = group.batchCount;
-            batch.lastHeader = group.lastHeader;
-            batch.lastDataLen = group.lastDataLen;
-            batch.stateVersion = group.stateVersion;
-
-            group.members.Remove(batchIdx);
-            group.modCount++;
-            if (group.members.Count == 1)
-                DetachFromGroup(group.members[0]);
-            else if (group.members.Count == 0)
-            {
-                ResetGroupContent(group);
-                _groups[groupIndex] = null;
-                _freeGroups.Push(group);
-            }
-        }
-
-        private void DissolveAllGroups()
-        {
-            for (int g = 0; g < _groups.Count; g++)
-            {
-                var group = _groups[g];
-                while (group != null && group.members.Count > 0 && _groups[g] == group)
-                    DetachFromGroup(group.members[group.members.Count - 1]);
-            }
-
-            _groups.Clear();
-        }
-
-        private SharedRPCBatch CreateGroup(List<int> members, Channel channel, int mtu)
-        {
-            var group = _freeGroups.Count > 0 ? _freeGroups.Pop() : new SharedRPCBatch();
-            group.data ??= BitPackerPool.Get();
-            ResetGroupContent(group);
-            group.channel = channel;
-            group.cachedMTU = mtu;
-            group.hitOp = 0;
-            group.appendOp = 0;
-            group.splitOp = 0;
-
-            int index = _groups.Count;
-            _groups.Add(group);
-            group.modCount++;
-            for (int i = 0; i < members.Count; i++)
-            {
-                group.members.Add(members[i]);
-                _batches[members[i]].groupPlusOne = index + 1;
-            }
-
-            return group;
-        }
-
         // Appends one entry to a group; false when it cannot be shared (an entry that alone
         // exceeds the MTU), and the caller queues it per member instead.
         private bool TryAppendToGroup(SharedRPCBatch group, in UnionRPCHeader header, in BitData content,
@@ -659,7 +539,7 @@ namespace PurrNet.Modules
                 if (bytesAfterEntry + 10 >= group.cachedMTU)
                 {
                     SendGroup(group);
-                    ResetGroupContent(group);
+                    group.ResetContent();
                     GetCachedEntry(default, default, 0, header, content, contentLen, out entryData,
                         out entryBitLength);
 
@@ -679,119 +559,6 @@ namespace PurrNet.Modules
             return true;
         }
 
-        // Fan-out queue: whole groups get the entry once, empty batches that receive it together
-        // form a new group, everything else (partially targeted groups split first) is per batch.
-        private void QueueShared(List<int> targets, in UnionRPCHeader header, in BitData content, Size contentLen,
-            Channel channel, ulong stateVersion, MTUBehaviour mtuOverride)
-        {
-            ulong op = ++_queueOp;
-
-            for (int i = 0; i < targets.Count; i++)
-            {
-                _batchOp[targets[i]] = op;
-                int g = _batches[targets[i]].groupPlusOne - 1;
-                if (g < 0)
-                    continue;
-
-                var group = _groups[g];
-                if (group.hitOp != op)
-                {
-                    group.hitOp = op;
-                    group.hits = 0;
-                }
-
-                group.hits++;
-            }
-
-            _newGroup.Clear();
-            int newGroupMtu = 0;
-
-            for (int i = 0; i < targets.Count; i++)
-            {
-                int idx = targets[i];
-                int g = _batches[idx].groupPlusOne - 1;
-
-                if (g >= 0)
-                {
-                    var group = _groups[g];
-
-                    // Mostly targeted (an observers RPC that skips its owner, say): the members it
-                    // skips take their own copy and the group keeps the shared buffer.
-                    if (group.hits < group.members.Count && group.hits * 2 >= group.members.Count &&
-                        group.splitOp != op)
-                    {
-                        group.splitOp = op;
-                        _groupScratch.Clear();
-                        for (int m = 0; m < group.members.Count; m++)
-                        {
-                            if (_batchOp[group.members[m]] != op)
-                                _groupScratch.Add(group.members[m]);
-                        }
-
-                        for (int m = 0; m < _groupScratch.Count; m++)
-                        {
-                            if (_batches[_groupScratch[m]].groupPlusOne == g + 1)
-                                DetachFromGroup(_groupScratch[m]);
-                        }
-
-                        // A split of two leaves a single member, which dissolves the group.
-                        if (_batches[idx].groupPlusOne != g + 1)
-                        {
-                            QueueCached(_batches[idx].key.playerId, header, content, contentLen, channel,
-                                stateVersion, mtuOverride);
-                            continue;
-                        }
-                    }
-
-                    if (group.hits == group.members.Count)
-                    {
-                        if (group.appendOp == op)
-                            continue;
-
-                        group.appendOp = op;
-                        if (TryAppendToGroup(group, header, content, contentLen, stateVersion))
-                            continue;
-
-                        // The previous packet has been flushed. Let this loop visit each
-                        // recipient once, including those still ahead of the current index.
-                        ReleaseGroup(g);
-                    }
-                    else
-                        DetachFromGroup(idx);
-                }
-
-                ref var batch = ref _batches[idx];
-                // Reliable streams can share the smallest packet budget even while peers
-                // discover different path MTUs. A single oversized entry still falls
-                // back to each member's own MTU. Keep unreliable packet boundaries intact.
-                if (batch.batchCount == 0 && (_newGroup.Count == 0 || batch.cachedMTU == newGroupMtu ||
-                                              !IsUnreliable(channel)))
-                {
-                    newGroupMtu = _newGroup.Count == 0 ? batch.cachedMTU : Math.Min(newGroupMtu, batch.cachedMTU);
-                    _newGroup.Add(idx);
-                    continue;
-                }
-
-                QueueCached(batch.key.playerId, header, content, contentLen, channel, stateVersion, mtuOverride);
-            }
-
-            if (_newGroup.Count >= 2)
-            {
-                var group = CreateGroup(_newGroup, channel, newGroupMtu);
-                group.appendOp = op;
-                if (TryAppendToGroup(group, header, content, contentLen, stateVersion))
-                    return;
-
-                ReleaseGroup(_batches[_newGroup[0]].groupPlusOne - 1);
-            }
-
-            for (int i = 0; i < _newGroup.Count; i++)
-            {
-                ref var batch = ref _batches[_newGroup[i]];
-                QueueCached(batch.key.playerId, header, content, contentLen, channel, stateVersion, mtuOverride);
-            }
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private int GetBatchIndex(PlayerID playerId, Channel channel)
         {
@@ -806,7 +573,7 @@ namespace PurrNet.Modules
             if (_batchCount >= _batches.Length)
             {
                 Array.Resize(ref _batches, _batches.Length * 2);
-                Array.Resize(ref _batchOp, _batches.Length);
+                _groups.Resize(_batches.Length);
             }
 
             int c = _batchCount;
@@ -917,7 +684,7 @@ namespace PurrNet.Modules
         {
             var batchIdx = GetBatchIndex(target, channel);
             if (_batches[batchIdx].groupPlusOne != 0)
-                DetachFromGroup(batchIdx);
+                _groups.Detach(_batches, batchIdx);
             ref var batch = ref _batches[batchIdx];
             batch.batchedData ??= BitPackerPool.Get();
 
@@ -1049,7 +816,7 @@ namespace PurrNet.Modules
             _queueTargets.Clear();
             for (var i = targets.Count - 1; i >= 0; i--)
                 _queueTargets.Add(GetBatchIndex(targets[i], channel));
-            QueueShared(_queueTargets, header, content, contentLen, channel, stateVersion, mtuOverride);
+            _groups.Queue(this, _queueTargets, header, content, contentLen, channel, stateVersion, mtuOverride);
 
             _queueMultiMarker.End();
         }
@@ -1123,7 +890,7 @@ namespace PurrNet.Modules
                 if (hasFilter && filter.ShouldSkip(target)) continue;
                 _queueTargets.Add(GetBatchIndex(target, channel));
             }
-            QueueShared(_queueTargets, header, content, contentLen, channel, stateVersion, mtuOverride);
+            _groups.Queue(this, _queueTargets, header, content, contentLen, channel, stateVersion, mtuOverride);
             if (!hasFilter)
                 _recipients.Remember(this, targets, channel);
 
@@ -1135,7 +902,7 @@ namespace PurrNet.Modules
         {
             var batchIdx = GetBatchIndex(target, channel);
             if (_batches[batchIdx].groupPlusOne != 0)
-                DetachFromGroup(batchIdx);
+                _groups.Detach(_batches, batchIdx);
             ref var batch = ref _batches[batchIdx];
             batch.batchedData ??= BitPackerPool.Get();
 
@@ -1216,13 +983,7 @@ namespace PurrNet.Modules
 
         public void Clear()
         {
-            for (int g = 0; g < _groups.Count; g++)
-            {
-                if (_groups[g] != null)
-                    ReleaseGroup(g);
-            }
-
-            _groups.Clear();
+            _groups.Clear(_batches);
 
             for (int i = 0; i < _batchCount; i++)
             {

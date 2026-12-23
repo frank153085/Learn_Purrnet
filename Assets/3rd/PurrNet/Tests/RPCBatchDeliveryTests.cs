@@ -17,6 +17,7 @@ namespace PurrNet.Tests
             private PlayerBroadcastDelegate<RPCBatchPacket> _receive;
             public bool loopback;
             public readonly Dictionary<PlayerID, int> counts = new();
+            public readonly List<bool> sends = new();
             public MTUExceededBehaviour mtuExceededBehaviour => default;
             public int GetMTU(PlayerID player, Channel channel, bool asServer) => 1024;
             public void Subscribe(PlayerBroadcastDelegate<RPCBatchPacket> callback) => _receive += callback;
@@ -25,11 +26,15 @@ namespace PurrNet.Tests
             public void Send(PlayerID player, RPCBatchPacket packet, Channel channel,
                 MTUExceededBehaviour? mtuOverride = null)
             {
+                sends.Add(false);
                 counts.TryGetValue(player, out int count);
                 counts[player] = count + (int)packet.count.value;
                 if (loopback)
                     _receive(player, packet, false);
             }
+
+            public void Send(PlayerID player, ImmediateRPCBatchPacket packet, Channel channel,
+                MTUExceededBehaviour? mtuOverride = null) => sends.Add(true);
         }
 
         private static readonly PlayerID A = new(1, false);
@@ -46,6 +51,97 @@ namespace PurrNet.Tests
 
         [OneTimeSetUp]
         public void RegisterPackers() => NetworkManager.CallAllRegisters();
+
+        private static RPCModule WithBatches(RPCBatch regular, RPCBatch immediate = null)
+        {
+            var module = new RPCModule(null, null, null, null, null);
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var dispatch = new RPCDispatch();
+            dispatch.Bind(regular, immediate);
+            typeof(RPCModule).GetField("_dispatch", flags).SetValue(module, dispatch);
+            return module;
+        }
+
+        [Test]
+        public void SplittingTheLastTwoMembersPreservesBothStreamsAcrossChannelFlushAndReuse()
+        {
+            var backend = new Backend();
+            using var batch = new RPCBatch(backend, null);
+            using var packer = BitPackerPool.Get();
+            packer.WriteBits(11, 4);
+            var data = new BitData(packer);
+            // Two recipients take the direct path. Start with three, then detach C and A.
+            var recipients = new List<PlayerID> { A, B, C };
+            for (int round = 1; round <= 3; round++)
+            {
+                batch.Queue(recipients, Header, data, Channel.ReliableOrdered);
+                batch.Queue(recipients, Header, data, Channel.Unreliable);
+                batch.Queue(C, Header, data, Channel.ReliableOrdered);
+                batch.Queue(A, Header, data, Channel.ReliableOrdered);
+                batch.FlushChannel(Channel.ReliableOrdered);
+                Assert.AreEqual(3 * round - 1, backend.counts[A]);
+                Assert.AreEqual(2 * round - 1, backend.counts[B]);
+                Assert.AreEqual(3 * round - 1, backend.counts[C]);
+                Assert.IsTrue(batch.hasPending);
+                batch.Flush();
+                Assert.AreEqual(3 * round, backend.counts[A]);
+                Assert.AreEqual(2 * round, backend.counts[B]);
+                Assert.AreEqual(3 * round, backend.counts[C]);
+                Assert.IsFalse(batch.hasPending);
+            }
+        }
+
+        [Test]
+        public void OrdinaryFlushPrecedesImmediateAndForcesOnlyOneTransportSend()
+        {
+            var backend = new Backend();
+            using var regular = new RPCBatch(backend, null);
+            using var immediate = new RPCBatch(backend, null, true);
+            var module = WithBatches(regular, immediate);
+            using var payload = BitPackerPool.Get();
+            payload.WriteBits(3, 2);
+            var packet = new RPCPacket
+            {
+                header = new NetworkIdentityRPCHeader { networkId = new NetworkID(13), rpcId = 7, senderId = A },
+                data = new BitData(payload)
+            };
+            module.BatchToServer(packet, Channel.Unreliable, immediate: true);
+            module.BatchToServer(packet, Channel.ReliableOrdered, immediate: true);
+            Assert.IsTrue(module.hasPendingBatchedRPCs);
+            module.FlushBatchedRPCs();
+            CollectionAssert.AreEqual(new[] { false, true }, backend.sends);
+            Assert.IsFalse(module.hasPendingBatchedRPCs);
+            Assert.IsTrue(module.FlushImmediateRPCs());
+            Assert.IsFalse(module.FlushImmediateRPCs());
+
+            module.BatchToServer(packet, Channel.Unreliable, immediate: true);
+            Assert.IsTrue(module.FlushImmediateRPCs());
+            Assert.IsFalse(module.FlushImmediateRPCs());
+            CollectionAssert.AreEqual(new[] { false, true, true }, backend.sends);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ServerChangeClearsQueuedWorkAndTheImmediateSendFlag(bool promote)
+        {
+            var backend = new Backend();
+            using var regular = new RPCBatch(backend, null);
+            using var immediate = new RPCBatch(backend, null, true);
+            var module = WithBatches(regular, immediate);
+            using var packer = BitPackerPool.Get();
+            packer.WriteBits(1, 1);
+            var data = new BitData(packer);
+            regular.Queue(A, Header, data, Channel.ReliableOrdered);
+            immediate.Queue(B, Header, data, Channel.Unreliable);
+            module.MarkImmediateContentPending();
+            if (promote)
+                module.PromoteToServerModule();
+            else
+                module.TransferToNewServer();
+            Assert.IsFalse(module.hasPendingBatchedRPCs);
+            Assert.IsFalse(module.FlushImmediateRPCs());
+            Assert.IsEmpty(backend.sends);
+        }
 
         [Test]
         public void InPlaceChangesAndChannelFlushInvalidateThePreviousGroup()
@@ -86,9 +182,7 @@ namespace PurrNet.Tests
                     data.packer.ReadBits((byte)data.bitLength.value)));
             });
 
-            var module = new RPCModule(null, null, null, null, null);
-            typeof(RPCModule).GetField("_unionBatch", BindingFlags.Instance | BindingFlags.NonPublic)
-                .SetValue(module, batch);
+            var module = WithBatches(batch);
             var replay = (Action<PlayerID, NetworkIdentity>)Delegate.CreateDelegate(
                 typeof(Action<PlayerID, NetworkIdentity>), module, "SendAnyInstanceRPCs");
             var remove = (Action<NetworkIdentity>)Delegate.CreateDelegate(

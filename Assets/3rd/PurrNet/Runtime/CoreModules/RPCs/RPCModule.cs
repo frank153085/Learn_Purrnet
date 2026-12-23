@@ -31,9 +31,7 @@ namespace PurrNet.Modules
         readonly NetworkManager _manager;
 
         private readonly RPCReplayBuffer _replay = RPCReplayBuffer.Create();
-        private RPCBatch _unionBatch;
-        private RPCBatch _immediateBatch;
-        private bool _immediateContentFlushed;
+        private RPCDispatch _dispatch;
 
         public RPCModule(NetworkManager manager, PlayersManager playersManager, HierarchyFactory hierarchyModule,
             GlobalOwnershipModule ownerships, ScenesModule scenes)
@@ -82,9 +80,7 @@ namespace PurrNet.Modules
 
         public void PromoteToServerModule()
         {
-            _unionBatch.Clear();
-            _immediateBatch.Clear();
-            _immediateContentFlushed = false;
+            _dispatch.Clear();
             RouteHostClientBatchesLocally();
         }
 
@@ -92,9 +88,7 @@ namespace PurrNet.Modules
 
         public void TransferToNewServer()
         {
-            _unionBatch.Clear();
-            _immediateBatch.Clear();
-            _immediateContentFlushed = false;
+            _dispatch.Clear();
         }
 
         public void Enable(bool asServer)
@@ -109,10 +103,11 @@ namespace PurrNet.Modules
             _hierarchyModule.onSentSpawnPacket += OnObserverAdded;
             _hierarchyModule.onIdentityRemoved += OnIdentityRemoved;
 
-            _unionBatch = new RPCBatch(_playersManager, ReceivedUnionBatchedRPC);
-            _immediateBatch = new RPCBatch(_playersManager, ReceivedUnionBatchedRPC, subscribeToReceives: false,
-                sendAsImmediate: true);
-            _immediateBatch.onImmediateAutoFlush = MarkImmediateContentPending;
+            var regular = new RPCBatch(_playersManager, ReceivedUnionBatchedRPC);
+            var immediate = new RPCBatch(_playersManager, ReceivedUnionBatchedRPC,
+                subscribeToReceives: false, sendAsImmediate: true);
+            immediate.onImmediateAutoFlush = MarkImmediateContentPending;
+            _dispatch.Bind(regular, immediate);
 
             if (asServer)
                 RouteHostClientBatchesLocally();
@@ -121,13 +116,8 @@ namespace PurrNet.Modules
             _playersManager.Subscribe<ImmediateRPCBatchPacket>(OnImmediateBatchReceived);
         }
 
-        private void RouteHostClientBatchesLocally()
-        {
-            _unionBatch.isLocalClient = IsHostClient;
-            _unionBatch.deliverLocally = DeliverToHostClient;
-            _immediateBatch.isLocalClient = IsHostClient;
-            _immediateBatch.deliverLocally = DeliverToHostClient;
-        }
+        private void RouteHostClientBatchesLocally() =>
+            _dispatch.RouteLocally(IsHostClient, DeliverToHostClient);
 
         private bool IsHostClient(PlayerID player) => _manager.isHost && _manager.localPlayer == player;
 
@@ -141,24 +131,11 @@ namespace PurrNet.Modules
 
             if (immediate)
                 hostClient.OnImmediateBatchReceived(PlayerID.Server, new ImmediateRPCBatchPacket { count = count, data = payload }, false);
-            else hostClient._unionBatch.ProcessReceivedBatch(PlayerID.Server, count, payload, false);
+            else hostClient._dispatch.regular.ProcessReceivedBatch(PlayerID.Server, count, payload, false);
         }
 
-        private bool _receivingImmediateLane;
-
-        private void OnImmediateBatchReceived(PlayerID player, ImmediateRPCBatchPacket packet, bool asServer)
-        {
-            _receivingImmediateLane = true;
-
-            try
-            {
-                _immediateBatch.ProcessReceivedBatch(player, packet.count, packet.data, asServer);
-            }
-            finally
-            {
-                _receivingImmediateLane = false;
-            }
-        }
+        private void OnImmediateBatchReceived(PlayerID player, ImmediateRPCBatchPacket packet, bool asServer) =>
+            _dispatch.ReceiveImmediate(player, packet, asServer);
 
         public void Disable(bool asServer)
         {
@@ -174,9 +151,7 @@ namespace PurrNet.Modules
             _hierarchyModule.onSentSpawnPacket -= OnObserverAdded;
             _hierarchyModule.onIdentityRemoved -= OnIdentityRemoved;
 
-            _unionBatch.Dispose();
-            _immediateBatch.Dispose();
-            _immediateContentFlushed = false;
+            _dispatch.Dispose();
         }
 
         private void OnObserverAdded(PlayerID player, SceneID scene, NetworkID id)
@@ -575,14 +550,14 @@ namespace PurrNet.Modules
                 {
                     case RPCType.ObserversRPC:
                     {
-                        _unionBatch.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
+                        _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
                         break;
                     }
 
                     case RPCType.TargetRPC:
                     {
                         if (data.sig.targetPlayer == player)
-                            _unionBatch.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
+                            _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
                         break;
                     }
                     case RPCType.ServerRPC:
@@ -611,14 +586,14 @@ namespace PurrNet.Modules
                 {
                     case RPCType.ObserversRPC:
                     {
-                        _unionBatch.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
+                        _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
                         break;
                     }
 
                     case RPCType.TargetRPC:
                     {
                         if (data.sig.targetPlayer == player)
-                            _unionBatch.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
+                            _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
                         break;
                     }
                     case RPCType.ServerRPC:
@@ -640,14 +615,14 @@ namespace PurrNet.Modules
                 {
                     case RPCType.ObserversRPC:
                     {
-                        _unionBatch.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
+                        _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
                         break;
                     }
 
                     case RPCType.TargetRPC:
                     {
                         if (data.sig.targetPlayer == player)
-                            _unionBatch.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
+                            _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
                         break;
                     }
                     case RPCType.ServerRPC:
@@ -788,7 +763,7 @@ namespace PurrNet.Modules
                 manager = _manager,
                 sender = asServer ? player : data.header.senderId,
                 asServer = asServer,
-                receivedImmediate = _receivingImmediateLane
+                receivedImmediate = _dispatch.receivingImmediate
             };
 
             if (rpcHandlerPtr != null)
@@ -826,7 +801,7 @@ namespace PurrNet.Modules
                 manager = _manager,
                 sender = asServer ? player : packet.header.senderId,
                 asServer = asServer,
-                receivedImmediate = _receivingImmediateLane
+                receivedImmediate = _dispatch.receivingImmediate
             };
 
             if (_hierarchyModule.TryGetIdentity(packet.header.sceneId, packet.header.networkId, out var identity) && identity)
@@ -955,7 +930,7 @@ namespace PurrNet.Modules
                 manager = _manager,
                 sender = asServer ? player : packet.header.senderId,
                 asServer = asServer,
-                receivedImmediate = _receivingImmediateLane
+                receivedImmediate = _dispatch.receivingImmediate
             };
 
             if (_hierarchyModule.TryGetIdentity(packet.header.sceneId, packet.header.networkId, out var identity) && identity)
@@ -1091,137 +1066,103 @@ namespace PurrNet.Modules
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private RPCBatch SelectBatch(Channel signatureChannel, bool immediate)
-        {
-            return immediate && signatureChannel == Channel.Unreliable ? _immediateBatch : _unionBatch;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToServer(RPCPacket normalRpc, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(normalRpc.header), normalRpc.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(normalRpc.header), normalRpc.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToServer(ChildRPCPacket childRpc, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(childRpc.header), childRpc.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(childRpc.header), childRpc.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToServer(StaticRPCPacket staticRpc, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(staticRpc.header), staticRpc.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(staticRpc.header), staticRpc.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTargets(DisposableList<PlayerID> players, RPCPacket packet, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTarget(PlayerID player, RPCPacket packet, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTarget(PlayerID player, ChildRPCPacket packet, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTargets(DisposableList<PlayerID> players, ChildRPCPacket packet, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTargets(DisposableList<PlayerID> players, StaticRPCPacket packet, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTarget(PlayerID player, StaticRPCPacket packet, Channel signatureChannel,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTargets(IReadOnlyList<PlayerID> players, StaticRPCPacket packet, Channel signatureChannel, ObserverFilter filter = default,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTargets(IReadOnlyList<PlayerID> players, RPCPacket packet, Channel signatureChannel, ObserverFilter filter = default,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void BatchToTargets(IReadOnlyList<PlayerID> players, ChildRPCPacket packet, Channel signatureChannel, ObserverFilter filter = default,
             MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
         {
-            SelectBatch(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchNetworkMessages()
-        {
-            _unionBatch.Flush();
-
-            if (_immediateBatch.hasPending)
-            {
-                _immediateContentFlushed = true;
-                _immediateBatch.Flush();
-            }
-        }
+        public void BatchNetworkMessages() => _dispatch.Flush();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void FlushBatchedRPCs()
-        {
-            BatchNetworkMessages();
-        }
+        public void FlushBatchedRPCs() => _dispatch.Flush();
 
-        internal bool hasPendingBatchedRPCs =>
-            (_unionBatch != null && _unionBatch.hasPending) || (_immediateBatch != null && _immediateBatch.hasPending);
+        internal bool hasPendingBatchedRPCs => _dispatch.hasPending;
 
         /// <summary>
         /// Signals that immediate content was handed to the transport outside the
         /// immediate batch, so the next <see cref="FlushImmediateRPCs"/> still forces a send.
         /// </summary>
-        internal void MarkImmediateContentPending()
-        {
-            _immediateContentFlushed = true;
-        }
+        internal void MarkImmediateContentPending() => _dispatch.MarkImmediateContentPending();
 
-        public bool FlushImmediateRPCs()
-        {
-            bool flushed = _immediateContentFlushed;
-            _immediateContentFlushed = false;
-
-            if (_immediateBatch != null && _immediateBatch.hasPending)
-            {
-                _immediateBatch.Flush();
-                flushed = true;
-            }
-
-            return flushed;
-        }
+        public bool FlushImmediateRPCs() => _dispatch.FlushImmediate();
     }
 }
