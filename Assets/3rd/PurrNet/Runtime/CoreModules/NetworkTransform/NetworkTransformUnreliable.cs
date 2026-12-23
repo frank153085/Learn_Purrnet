@@ -383,8 +383,42 @@ namespace PurrNet.Modules
 
         // Follower state (see NetworkTransformModule): while leader is set, this stream's
         // per-transform arrays are stale and the leader's are authoritative.
-        public NTUnreliableSendStream leader;
-        public readonly List<NTUnreliableSendStream> followers = new();
+        private readonly List<NTUnreliableSendStream> _followers = new();
+        public NTUnreliableSendStream leader { get; private set; }
+        public Followers followers => new(_followers);
+
+        // Keep both sides of a relationship together. The view retains List's struct enumerator.
+        [DontPack]
+        public readonly struct Followers
+        {
+            private readonly List<NTUnreliableSendStream> _items;
+
+            internal Followers(List<NTUnreliableSendStream> items) => _items = items;
+
+            public int Count => _items.Count;
+            public NTUnreliableSendStream this[int index] => _items[index];
+            public List<NTUnreliableSendStream>.Enumerator GetEnumerator() => _items.GetEnumerator();
+        }
+
+        public void Follow(NTUnreliableSendStream next)
+        {
+            leader = next;
+            next._followers.Add(this);
+        }
+
+        public void StopFollowing()
+        {
+            leader._followers.Remove(this);
+            leader = null;
+        }
+
+        public void HandOffFollowers(NTUnreliableSendStream heir)
+        {
+            for (int i = _followers.Count - 1; i >= 0; i--)
+                _followers[i].Follow(heir);
+            _followers.Clear();
+        }
+
         public ushort followRetryTick;
         public ushort lastSendTick;
         public bool hasSent;

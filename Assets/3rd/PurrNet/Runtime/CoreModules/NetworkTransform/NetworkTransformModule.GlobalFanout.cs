@@ -322,7 +322,7 @@ namespace PurrNet.Modules
                 {
                     var nt = _demoted[d];
                     int index = nt.registration.GetIndex(_module._asServer);
-                    foreach (var (player, peer) in _module._sendStreams)
+                    foreach (var (player, peer) in _module.sendGroups)
                     {
                         if (peer.leader != g)
                             continue;
@@ -363,9 +363,9 @@ namespace PurrNet.Modules
                     return peer;
 
                 if (peer.leader != null)
-                    _module.MaterializeFollower(peer);
+                    _module.sendGroups.MaterializeFollower(peer);
                 for (int i = peer.followers.Count - 1; i >= 0; i--)
-                    _module.MaterializeFollower(peer.followers[i]);
+                    _module.sendGroups.MaterializeFollower(peer.followers[i]);
 
                 // A new peer has no baseline of its own yet: everything it observes starts as its own
                 // and joins the shared stream as its anchors are acknowledged.
@@ -380,8 +380,7 @@ namespace PurrNet.Modules
 
                 bool hadState = peer.pendingInitialized;
                 peer.pendingInitialized = true;
-                peer.leader = g;
-                g.followers.Add(peer);
+                peer.Follow(g);
 
                 for (int i = 0; i < _module._networkTransforms.Count; i++)
                 {
@@ -507,7 +506,7 @@ namespace PurrNet.Modules
             {
                 // Observer changes of this tick: a peer that starts observing a transform takes it over
                 // until it has the shared baseline; one that stops observing simply stops getting it.
-                foreach (var (player, peer) in _module._sendStreams)
+                foreach (var (player, peer) in _module.sendGroups)
                 {
                     if (peer.leader != g || peer.tickInvalidations.Count == 0)
                         continue;
@@ -571,7 +570,7 @@ namespace PurrNet.Modules
                 for (var i = 0; i < players.Count; i++)
                 {
                     var player = players[i];
-                    if (player == localPlayer || !_module._sendStreams.TryGetValue(player, out var peer) || peer.leader != g)
+                    if (player == localPlayer || !_module.sendGroups.TryGetValue(player, out var peer) || peer.leader != g)
                         continue;
 
                     _peerSlots.Add(player);
@@ -584,7 +583,7 @@ namespace PurrNet.Modules
                 for (var i = 0; i < players.Count; i++)
                 {
                     var player = players[i];
-                    if (player == localPlayer || !_module._sendStreams.TryGetValue(player, out var peer) || peer.leader != g)
+                    if (player == localPlayer || !_module.sendGroups.TryGetValue(player, out var peer) || peer.leader != g)
                         continue;
 
                     SendGlobalPeer(player, peer, localPlayer, _peerSlots[player]);

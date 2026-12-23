@@ -28,8 +28,7 @@ namespace PurrNet.Modules
         private readonly List<NetworkTransform> _byIndex = new();
         private readonly Stack<int> _freeIndices = new();
         private readonly List<NetworkTransform> _changedTransforms = new();
-        private readonly Dictionary<PlayerID, NTUnreliableSendStream> _sendStreams = new();
-        private readonly Dictionary<NTUnreliableSendStream, PlayerID> _streamPlayers = new();
+        internal readonly SendGroups sendGroups;
         private readonly Receiver _receiver;
         private readonly ScenePlayersModule _scenePlayers;
         private readonly PlayersBroadcaster _broadcaster;
@@ -48,6 +47,7 @@ namespace PurrNet.Modules
             _broadcaster = broadcaster;
             _scene = scene;
             _factory = factory;
+            sendGroups = new SendGroups(this);
             _sharedPackets = new SharedPacketCache(this);
             _fanout = new GlobalFanout(this);
             _receiver = new Receiver(this);
@@ -100,23 +100,16 @@ namespace PurrNet.Modules
 
         private void ReleaseAllStreams()
         {
-            foreach (var stream in _sendStreams.Values)
-            {
-                NTUnreliable.Release(stream.delivery.ring);
-                stream.ReleaseAdaptive();
-                stream.delivery.ReleaseDeferred();
-            }
+            foreach (var stream in sendGroups.Values)
+                SendGroups.ReleaseResources(stream);
             _receiver.ReleaseAll();
             _repairs.Clear();
             if (_global != null)
             {
-                NTUnreliable.Release(_global.delivery.ring);
-                _global.ReleaseAdaptive();
-                _global.delivery.ReleaseDeferred();
+                SendGroups.ReleaseResources(_global);
                 _global = null;
             }
-            _sendStreams.Clear();
-            _streamPlayers.Clear();
+            sendGroups.Clear();
             _hostViewSeqs.Clear();
         }
 
@@ -133,32 +126,8 @@ namespace PurrNet.Modules
                 return;
             }
 
-            ReleaseSendStream(player);
+            sendGroups.Release(player);
             _receiver.Release(player);
-        }
-
-        private void ReleaseSendStream(PlayerID player)
-        {
-            if (_sendStreams.TryGetValue(player, out var leaving))
-            {
-                if (leaving.leader == _global && _global != null)
-                {
-                    _global.followers.Remove(leaving);
-                    leaving.leader = null;
-                }
-                else
-                {
-                    Detach(leaving);
-                }
-            }
-
-            if (_sendStreams.Remove(player, out var send))
-            {
-                _streamPlayers.Remove(send);
-                NTUnreliable.Release(send.delivery.ring);
-                send.ReleaseAdaptive();
-                send.delivery.ReleaseDeferred();
-            }
         }
 
         private bool _hostView;
@@ -182,7 +151,7 @@ namespace PurrNet.Modules
                 return;
             }
 
-            ReleaseSendStream(_hostViewPlayer);
+            sendGroups.Release(_hostViewPlayer);
             _hostViewSeqs.Clear();
         }
 
@@ -203,7 +172,7 @@ namespace PurrNet.Modules
             if (_hostViewSeqs.Count == 0)
                 return;
 
-            if (_hostView && _sendStreams.TryGetValue(_hostViewPlayer, out var stream))
+            if (_hostView && sendGroups.TryGetValue(_hostViewPlayer, out var stream))
             {
                 for (var i = 0; i < _hostViewSeqs.Count; i++)
                     ProcessAck(stream, _hostViewSeqs[i], 0);
@@ -238,18 +207,7 @@ namespace PurrNet.Modules
                 stream.SetAdaptive(nt, null);
         }
 
-        internal NTUnreliableSendStream GetSendStream(PlayerID player)
-        {
-            if (!_sendStreams.TryGetValue(player, out var stream))
-            {
-                stream = new NTUnreliableSendStream { asServer = _asServer };
-                stream.EnsureBaselineCapacity(_byIndex.Count);
-                _sendStreams.Add(player, stream);
-                _streamPlayers[stream] = player;
-            }
-
-            return stream;
-        }
+        internal NTUnreliableSendStream GetSendStream(PlayerID player) => sendGroups.GetOrCreate(player);
 
         internal static void AddPending(NTUnreliableSendStream stream, NetworkTransform nt)
         {
@@ -343,7 +301,7 @@ namespace PurrNet.Modules
             var sender = asServer ? player : PlayerID.Server;
             var stream = GetRecvStream(sender);
 
-            if (data.ack.HasValue && _sendStreams.TryGetValue(sender, out var sendStream))
+            if (data.ack.HasValue && sendGroups.TryGetValue(sender, out var sendStream))
             {
                 var ack = data.ack.Value;
                 ProcessAck(sendStream, ack.seq, ack.ackBits);
@@ -358,7 +316,7 @@ namespace PurrNet.Modules
                 return;
 
             var key = asServer ? player : PlayerID.Server;
-            if (_sendStreams.TryGetValue(key, out var stream))
+            if (sendGroups.TryGetValue(key, out var stream))
                 ProcessAck(stream, data.seq, data.ackBits);
         }
 
@@ -458,7 +416,7 @@ namespace PurrNet.Modules
             }
             // First-baseline adoption is per-peer state: split the peer from its leader or followers.
             else if (slot.entries is not NTSharedEntries { hasAbsolute: false })
-                Detach(stream);
+                sendGroups.Detach(stream);
 
             AdoptEntries(stream, slot.entries, slot.order, slot.anchor, true, ref completed);
             slot.entries = null;
@@ -552,7 +510,7 @@ namespace PurrNet.Modules
 
             // Removing pending transforms is per-peer state.
             if (completed != null && completed.Count > start && stream.leader != _global)
-                Detach(stream);
+                sendGroups.Detach(stream);
         }
 
         // Whether adopting these entries with completion would change the pending set.
@@ -686,7 +644,7 @@ namespace PurrNet.Modules
             {
 
                 var key = asServer ? player : PlayerID.Server;
-                if (!_sendStreams.TryGetValue(key, out var stream))
+                if (!sendGroups.TryGetValue(key, out var stream))
                     return;
 
                 var localPlayer = GetLocalPlayer();
@@ -706,7 +664,7 @@ namespace PurrNet.Modules
                     }
                     else if (!detached)
                     {
-                        Detach(stream);
+                        sendGroups.Detach(stream);
                         detached = true;
                     }
 
@@ -803,7 +761,7 @@ namespace PurrNet.Modules
                 _fanout.QueueChangedExceptions(changed);
             }
 
-            foreach (var (player, stream) in _sendStreams)
+            foreach (var (player, stream) in sendGroups)
             {
                 if (!stream.pendingInitialized || stream.leader != null)
                     continue;
@@ -1225,158 +1183,6 @@ namespace PurrNet.Modules
             return i;
         }
 
-        // ---- Followers --------------------------------------------------------------------
-        // A peer whose whole send state equals another peer's (baselines, adaptive history,
-        // pending set, deferred anchors) follows it: it keeps no per-transform state of its own
-        // and resends the leader's packets each tick under its own seq/ack window. Anything that
-        // would make the two differ first copies the leader's state back into the follower.
-
-        private const int FOLLOW_RETRY_TICKS = 32;
-
-        private void Detach(NTUnreliableSendStream stream)
-        {
-            if (stream.leader != null)
-            {
-                MaterializeFollower(stream);
-                return;
-            }
-
-            if (stream.followers.Count == 0)
-                return;
-
-            // The leader is about to diverge: hand its state to one follower and let the rest
-            // follow that one, instead of copying the state into every follower.
-            var heir = stream.followers[0];
-            MaterializeFollower(heir);
-            for (int i = stream.followers.Count - 1; i >= 0; i--)
-            {
-                var follower = stream.followers[i];
-                follower.leader = heir;
-                heir.followers.Add(follower);
-            }
-
-            stream.followers.Clear();
-        }
-
-        private void DetachAll()
-        {
-            foreach (var stream in _sendStreams.Values)
-            {
-                if (stream.leader != null)
-                    MaterializeFollower(stream);
-            }
-        }
-
-        private void MaterializeFollower(NTUnreliableSendStream follower)
-        {
-            if (follower.leader == _global && _global != null)
-            {
-                for (int i = 0; i < _byIndex.Count; i++)
-                    _fanout.AddException(follower, i);
-                return;
-            }
-
-            var leader = follower.leader;
-            leader.followers.Remove(follower);
-            follower.leader = null;
-
-            follower.EnsureBaselineCapacity(leader.baselines.Length);
-            int n = leader.baselines.Length;
-            System.Array.Copy(leader.baselines, follower.baselines, n);
-            System.Array.Copy(leader.pendingByIndex, follower.pendingByIndex, n);
-            for (int i = n; i < follower.baselines.Length; i++)
-            {
-                follower.baselines[i] = default;
-                follower.pendingByIndex[i] = false;
-            }
-
-            for (int i = 0; i < follower.adaptiveByIndex.Length; i++)
-                follower.SetAdaptiveAt(i, i < n ? leader.adaptiveByIndex[i] : null);
-
-            follower.pending.Clear();
-            follower.pending.AddRange(leader.pending);
-            follower.pendingInitialized = leader.pendingInitialized;
-            follower.followRetryTick = (ushort)(_currentTick + FOLLOW_RETRY_TICKS);
-        }
-
-        // Membership changes are identical for a follower and its leader unless the peers see the
-        // transform differently (ownership, visibility); then the follower must split first.
-        private bool KeepsFollowing(NetworkTransform nt, PlayerID player, PlayerID leaderPlayer,
-            PlayerID localPlayer)
-        {
-            return IsSendCandidate(nt, player, localPlayer) == IsSendCandidate(nt, leaderPlayer, localPlayer);
-        }
-
-        private static bool CanShareState(NTUnreliableSendStream stream)
-        {
-            return stream.generationOverrides.Count == 0 && stream.pendingInitialized;
-        }
-
-        private void TryFollow(NTUnreliableSendStream stream)
-        {
-            var leader = stream.tickOrigin;
-            if (leader == null || leader == stream || stream.tickFresh || stream.tickMixed || !stream.tickShareable ||
-                stream.leader != null || stream.followers.Count > 0 || leader.leader != null ||
-                !leader.tickShareable || stream.budgetBits != leader.budgetBits ||
-                (short)(_currentTick - stream.followRetryTick) < 0 || !CanShareState(stream) || !CanShareState(leader))
-                return;
-
-            if (!SameSendState(stream, leader))
-            {
-                stream.followRetryTick = (ushort)(_currentTick + FOLLOW_RETRY_TICKS);
-                return;
-            }
-
-            stream.leader = leader;
-            leader.followers.Add(stream);
-        }
-
-        private static bool SameSendState(NTUnreliableSendStream a, NTUnreliableSendStream b)
-        {
-            var left = a.delivery.deferredAnchors;
-            var right = b.delivery.deferredAnchors;
-            if (a.pending.Count != b.pending.Count || left.Count != right.Count)
-                return false;
-
-            for (int i = 0; i < a.pending.Count; i++)
-            {
-                if (!ReferenceEquals(a.pending[i], b.pending[i]))
-                    return false;
-            }
-
-            for (int i = 0; i < left.Count; i++)
-            {
-                if (!ReferenceEquals(left[i].entries, right[i].entries) ||
-                    left[i].tick != right[i].tick)
-                    return false;
-            }
-
-            int n = System.Math.Max(a.baselines.Length, b.baselines.Length);
-            for (int i = 0; i < n; i++)
-            {
-                var x = i < a.baselines.Length ? a.baselines[i] : default;
-                var y = i < b.baselines.Length ? b.baselines[i] : default;
-                if (x.has != y.has || x.hasFloor != y.hasFloor || (x.hasFloor && x.floorTick != y.floorTick))
-                    return false;
-                if (x.has && (x.tick != y.tick || x.gen != y.gen || x.genEpoch != y.genEpoch ||
-                              x.revision != y.revision || !VelocityEquals(x.velocity, y.velocity) ||
-                              !x.state.Equals(y.state)))
-                    return false;
-
-                bool px = i < a.pendingByIndex.Length && a.pendingByIndex[i];
-                bool py = i < b.pendingByIndex.Length && b.pendingByIndex[i];
-                if (px != py)
-                    return false;
-
-                var wx = i < a.adaptiveByIndex.Length ? a.adaptiveByIndex[i] : null;
-                var wy = i < b.adaptiveByIndex.Length ? b.adaptiveByIndex[i] : null;
-                if (!ReferenceEquals(wx, wy) && (wx == null || wy == null || !wx.ContentEquals(wy)))
-                    return false;
-            }
-
-            return true;
-        }
-
         private static bool VelocityEquals(in NetworkTransformVelocity a, in NetworkTransformVelocity b)
         {
             return a.posX == b.posX && a.posY == b.posY && a.posZ == b.posZ &&
@@ -1453,7 +1259,7 @@ namespace PurrNet.Modules
         private void UpdateAnchorAdoptDelay()
         {
             int count = 0;
-            foreach (var stream in _sendStreams.Values)
+            foreach (var stream in sendGroups.Values)
             {
                 float lag = stream.delivery.anchorAckLag;
                 if (lag <= 0)
@@ -1498,7 +1304,7 @@ namespace PurrNet.Modules
             if (!shareable)
             {
                 stream.tickShareable = false;
-                Detach(stream);
+                sendGroups.Detach(stream);
                 if (stream.pending.Count > 0)
                     SendUnreliableStates(player, stream);
                 return;
@@ -1664,7 +1470,7 @@ namespace PurrNet.Modules
                 {
                     index = _byIndex.Count;
                     _byIndex.Add(networkTransform);
-                    foreach (var stream in _sendStreams.Values)
+                    foreach (var stream in sendGroups.Values)
                         stream.EnsureBaselineCapacity(_byIndex.Count);
                 }
 
@@ -1677,12 +1483,12 @@ namespace PurrNet.Modules
                 AddPending(_global, networkTransform);
             }
 
-            if (_sendStreams.Count == 0)
+            if (sendGroups.Count == 0)
                 return;
 
             var localPlayer = GetLocalPlayer();
-            SplitDivergingFollowers(networkTransform, localPlayer);
-            foreach (var (player, stream) in _sendStreams)
+            sendGroups.SplitDivergingFollowers(networkTransform, localPlayer);
+            foreach (var (player, stream) in sendGroups)
             {
                 if (!stream.pendingInitialized || stream.leader != null)
                     continue;
@@ -1691,29 +1497,6 @@ namespace PurrNet.Modules
                     AddPending(stream, networkTransform);
             }
         }
-
-        private void SplitDivergingFollowers(NetworkTransform nt, PlayerID localPlayer)
-        {
-            foreach (var (player, stream) in _sendStreams)
-            {
-                if (stream.leader == null || stream.leader == _global)
-                    continue;
-
-                if (!_streamPlayers.TryGetValue(stream.leader, out var leaderPlayer) ||
-                    !KeepsFollowing(nt, player, leaderPlayer, localPlayer))
-                    _splitScratch.Add(stream);
-            }
-
-            for (int i = 0; i < _splitScratch.Count; i++)
-            {
-                if (_splitScratch[i].leader != null)
-                    MaterializeFollower(_splitScratch[i]);
-            }
-
-            _splitScratch.Clear();
-        }
-
-        private readonly List<NTUnreliableSendStream> _splitScratch = new();
 
         private void AddTrs(NetworkTransform networkTransform)
         {
@@ -1781,7 +1564,7 @@ namespace PurrNet.Modules
             {
                 // Entries still in flight carry the registration's life, so their acks are
                 // ignored after this; no need to scan every stream's send history here.
-                foreach (var stream in _sendStreams.Values)
+                foreach (var stream in sendGroups.Values)
                 {
                     // Followers share the leader's per-transform state, which is cleared below.
                     if (stream.leader != null)
@@ -1844,7 +1627,7 @@ namespace PurrNet.Modules
 
         internal void InvalidateSendBaseline(PlayerID player, NetworkID nid, bool enqueue = true)
         {
-            if (!_sendStreams.TryGetValue(player, out var stream))
+            if (!sendGroups.TryGetValue(player, out var stream))
                 return;
 
             // Observer changes usually hit every peer alike (spawn, despawn). A follower records
@@ -1865,7 +1648,7 @@ namespace PurrNet.Modules
         // pending list is only touched when membership actually changes.
         internal void InvalidateSendBaseline(PlayerID player, NetworkTransform nt, bool enqueue)
         {
-            if (!_sendStreams.TryGetValue(player, out var stream))
+            if (!sendGroups.TryGetValue(player, out var stream))
                 return;
 
             int index = nt.registration.GetIndex(_asServer);
@@ -1932,20 +1715,20 @@ namespace PurrNet.Modules
         // costs an absolute, under-invalidating would keep sending a transform it can't see.
         private void ReconcileInvalidations()
         {
-            foreach (var (player, stream) in _sendStreams)
+            foreach (var (player, stream) in sendGroups)
             {
                 var leader = stream.leader;
                 if (leader == null || SameInvalidations(stream.tickInvalidations, leader.tickInvalidations))
                     continue;
 
-                MaterializeFollower(stream);
+                sendGroups.MaterializeFollower(stream);
                 for (int i = 0; i < leader.tickInvalidations.Count; i++)
                     ReapplyMembership(player, stream, leader.tickInvalidations[i]);
                 for (int i = 0; i < stream.tickInvalidations.Count; i++)
                     ReapplyMembership(player, stream, stream.tickInvalidations[i]);
             }
 
-            foreach (var stream in _sendStreams.Values)
+            foreach (var stream in sendGroups.Values)
                 stream.tickInvalidations.Clear();
         }
 
@@ -1975,15 +1758,15 @@ namespace PurrNet.Modules
             if (_global != null && TryGetRegisteredTransform(nid, out var resetNt))
             {
                 int index = resetNt.registration.GetIndex(_asServer);
-                foreach (var stream in _sendStreams.Values)
+                foreach (var stream in sendGroups.Values)
                 {
                     if (stream.leader == _global)
                         _fanout.AddException(stream, index);
                 }
             }
 
-            DetachAll();
-            foreach (var (player, stream) in _sendStreams)
+            sendGroups.DetachAll();
+            foreach (var (player, stream) in sendGroups)
             {
                 if (player == target)
                 {
@@ -2002,9 +1785,9 @@ namespace PurrNet.Modules
             var localPlayer = hasTransform ? GetLocalPlayer() : default;
 
             if (hasTransform)
-                SplitDivergingFollowers(nt, localPlayer);
+                sendGroups.SplitDivergingFollowers(nt, localPlayer);
 
-            foreach (var (player, stream) in _sendStreams)
+            foreach (var (player, stream) in sendGroups)
             {
                 stream.generationOverrides.Remove(nid);
 
@@ -2073,10 +1856,10 @@ namespace PurrNet.Modules
 
                 // Followers whose due anchors differ from their leader's split off before the
                 // leader adopts, so they copy the pre-adoption state.
-                foreach (var stream in _sendStreams.Values)
+                foreach (var stream in sendGroups.Values)
                 {
                     if (stream.leader != null && !SameDueAnchors(stream, stream.leader))
-                        MaterializeFollower(stream);
+                        sendGroups.MaterializeFollower(stream);
                 }
 
                 for (var i = 0; i < players.Count; i++)
@@ -2085,14 +1868,14 @@ namespace PurrNet.Modules
                     if (player == localPlayer)
                         continue;
 
-                    if (!_sendStreams.TryGetValue(player, out var stream) || stream.leader == null)
+                    if (!sendGroups.TryGetValue(player, out var stream) || stream.leader == null)
                         SendStatesShared(player, localPlayer);
                 }
 
                 for (var i = 0; i < players.Count; i++)
                 {
                     var player = players[i];
-                    if (player == localPlayer || !_sendStreams.TryGetValue(player, out var stream))
+                    if (player == localPlayer || !sendGroups.TryGetValue(player, out var stream))
                         continue;
 
                     if (stream.leader == null)
@@ -2110,15 +1893,15 @@ namespace PurrNet.Modules
                     }
                     else
                     {
-                        MaterializeFollower(stream);
+                        sendGroups.MaterializeFollower(stream);
                         SendStatesShared(player, localPlayer);
                     }
                 }
 
-                foreach (var stream in _sendStreams.Values)
+                foreach (var stream in sendGroups.Values)
                 {
                     if (stream.leader == null)
-                        TryFollow(stream);
+                        sendGroups.TryFollow(stream);
                 }
 
                 _sharedPackets.ReleaseShareGroups();
