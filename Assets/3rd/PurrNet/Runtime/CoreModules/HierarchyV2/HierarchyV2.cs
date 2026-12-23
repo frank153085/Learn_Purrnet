@@ -35,8 +35,7 @@ namespace PurrNet.Modules
         private readonly VisilityV2 _visibility;
         private readonly ParentChanges _parentChanges;
 
-        private readonly HierarchyPool _scenePool;
-        private readonly HierarchyPool _prefabsPool;
+        private ScenePrototypes _prototypes;
 
         private readonly SpawnedIdentityRegistry _registry = new();
         private readonly ObserverEventBatch _observerEvents;
@@ -50,8 +49,6 @@ namespace PurrNet.Modules
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
 
         private ulong _nextId;
-
-        private bool _areSceneObjectsReady;
 
         /// <summary>
         /// Invoked to validate the spawning of a client-side object before it is instantiated.
@@ -165,13 +162,11 @@ namespace PurrNet.Modules
                 EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
             _asyncSpawns = new AsyncSpawnCoordinator(this, sceneId, _registry, _pendingSpawns);
 
-            _scenePool = NetworkPoolManager.GetScenePool(scene, sceneId, manager);
-            _scenePool.Warmup(manager.prefabResolver.GetScenePrefabs(sceneId));
-            _prefabsPool = NetworkPoolManager.GetPool(manager);
+            _prototypes = new ScenePrototypes(this);
 
             UnityLatestUpdate.TriggerPendingAsaps();
 
-            SetupSceneObjects(scene);
+            _prototypes.Setup();
         }
 
         public void PromoteToServerModule()
@@ -283,101 +278,6 @@ namespace PurrNet.Modules
             }
         }
 
-        readonly List<GameObjectPrototype> _defaultPrototypes = new List<GameObjectPrototype>();
-
-        private void SetupSceneObjects(Scene scene)
-        {
-            if (_manager.TryGetModule<HierarchyFactory>(!_asServer, out var factory) &&
-                factory.TryGetHierarchy(_sceneId, out var other))
-            {
-                if (other._areSceneObjectsReady)
-                {
-                    _areSceneObjectsReady = true;
-                    return;
-                }
-            }
-
-            if (_areSceneObjectsReady)
-                return;
-
-            _defaultPrototypes.Clear();
-
-            var allSceneIdentities = ListPool<NetworkIdentity>.Instantiate();
-            SceneObjectsModule.GetSceneIdentities(scene, allSceneIdentities, _manager.networkRules.ShouldIncludeInstantiatedSceneObjects());
-
-            var roots = HashSetPool<NetworkIdentity>.Instantiate();
-
-            var count = allSceneIdentities.Count;
-            for (int i = 0; i < count; i++)
-            {
-                var identity = allSceneIdentities[i];
-                if (!identity)
-                    continue;
-
-                var root = identity.GetRootIdentity();
-
-                if (!root || !roots.Add(root))
-                    continue;
-
-                if (root.skipSceneAutoSpawning)
-                    continue;
-
-                var children = ListPool<NetworkIdentity>.Instantiate();
-                root.GetComponentsInChildren(true, children);
-
-                // don't spawn scene objects that don't pass the filters
-                for (int j = 0; j < children.Count; j++)
-                {
-                    if (children[j].skipSceneAutoSpawning)
-                        children.RemoveAt(j--);
-                }
-
-                var cc = children.Count;
-                if (cc == 0)
-                {
-                    ListPool<NetworkIdentity>.Destroy(children);
-                    continue;
-                }
-
-                onPreSpawn?.Invoke(root.gameObject, true);
-
-                var pid = -i - 2;
-
-                for (int j = 0; j < cc; j++)
-                {
-                    var child = children[j];
-
-                    if (child.isSetup)
-                        continue;
-
-                    var trs = child.transform;
-                    var first = trs.GetComponent<NetworkIdentity>();
-
-                    child.PreparePrefabInfo(pid, child == first ? j : first.componentIndex, true, true);
-
-                    if (!_asServer)
-                        child.ResetIdentity();
-                }
-
-                if (_asServer)
-                {
-                    SpawnSceneObject(children);
-                }
-                else
-                {
-                    for (var j = 0; j < cc; j++)
-                        _scenePool.RegisterActiveScenePiece(children[j]);
-                }
-
-                _defaultPrototypes.Add(HierarchyPool.GetFullPrototype(root.transform, null, true));
-                ListPool<NetworkIdentity>.Destroy(children);
-            }
-
-            ListPool<NetworkIdentity>.Destroy(allSceneIdentities);
-            HashSetPool<NetworkIdentity>.Destroy(roots);
-            _areSceneObjectsReady = true;
-        }
-
         public void Enable()
         {
             _enabled = true;
@@ -463,16 +363,8 @@ namespace PurrNet.Modules
                 NetworkPoolManager.RemovePool(_sceneId);
         }
 
-        private void OnSceneSpawnReconcilePacket(PlayerID player, SceneSpawnReconcilePacket data, bool asServer)
-        {
-            if (data.sceneId != _sceneId)
-                return;
-
-            if (_asServer)
-                return;
-
-            _scenePool.ReconcileActiveScenePieces();
-        }
+        private void OnSceneSpawnReconcilePacket(PlayerID player, SceneSpawnReconcilePacket data, bool asServer) =>
+            _prototypes.Reconcile(data.sceneId);
 
         public void TransferToNewServer()
         {
@@ -572,15 +464,7 @@ namespace PurrNet.Modules
             }
 
             if (!_manager.isTranferingToNewServer)
-            {
-                for (var i = 0; i < _defaultPrototypes.Count; i++)
-                {
-                    var defaultPrototype = _defaultPrototypes[i];
-                    CreatePrototype(defaultPrototype, null);
-                    defaultPrototype.Dispose();
-                }
-                _defaultPrototypes.Clear();
-            }
+                _prototypes.RestoreDefaults();
 
             HashSetPool<NetworkIdentity>.Destroy(hash);
             return true;
@@ -996,8 +880,8 @@ namespace PurrNet.Modules
 
             var createdNids = DisposableList<NetworkIdentity>.Create(16);
             var go = forceUnpooled
-                ? CreateUnpooledPrototype(data.prototype, createdNids.list)
-                : CreatePrototype(data.prototype, createdNids.list);
+                ? _prototypes.CreateUnpooledPrototype(data.prototype, createdNids.list)
+                : _prototypes.CreatePrototype(data.prototype, createdNids.list);
 
             if (!go || createdNids.Count == 0)
             {
@@ -1168,7 +1052,7 @@ namespace PurrNet.Modules
             ParentChanges.Apply(identity, parent, path);
 
         GameObject IAsyncSpawnHost.FinalizeInstance(GameObject instance, GameObjectPrototype prototype, bool shouldActivate) =>
-            FinalizePrototypeInstance(instance, prototype, shouldActivate);
+            _prototypes.FinalizePrototypeInstance(instance, prototype, shouldActivate);
 
         bool IAsyncSpawnHost.CompleteInstance(SpawnPacket packet, bool flushData, GameObject instance,
             DisposableList<NetworkIdentity> identities)
@@ -2234,7 +2118,7 @@ namespace PurrNet.Modules
                 }
             }
 
-            var pair = new PoolPair(_scenePool, _prefabsPool);
+            var pair = _prototypes.pools;
             using (_despawnPutBackInPoolMarker.Auto())
                 HierarchyPool.PutBackInPool(pair, gameObject, false, destroyAsync, msPerFrame);
 
@@ -2558,15 +2442,8 @@ namespace PurrNet.Modules
         /// <param name="prototype">The prototype containing the configuration details for the GameObject to be created.</param>
         /// <param name="createdNids">An optional list of NetworkIdentity objects that will be associated with the created GameObject. Can be null.</param>
         /// <returns>The newly created GameObject configured according to the given prototype, or null if creation fails.</returns>
-        public GameObject CreatePrototype(GameObjectPrototype prototype, List<NetworkIdentity> createdNids)
-        {
-            var pair = new PoolPair(_scenePool, _prefabsPool);
-
-            if (!HierarchyPool.TryBuildPrototype(pair, prototype, createdNids, out var result, out var shouldActivate))
-                return null;
-
-            return FinalizePrototypeInstance(result, prototype, shouldActivate);
-        }
+        public GameObject CreatePrototype(GameObjectPrototype prototype, List<NetworkIdentity> createdNids) =>
+            _prototypes.CreatePrototype(prototype, createdNids);
 
         internal static bool TryApplyPrototypeToExisting(GameObject result, GameObjectPrototype prototype,
             List<NetworkIdentity> createdNids, out bool shouldActivate)
@@ -2671,130 +2548,6 @@ namespace PurrNet.Modules
                     return false;
             }
             return true;
-        }
-
-        private GameObject CreateUnpooledPrototype(GameObjectPrototype prototype, List<NetworkIdentity> createdNids)
-        {
-            if (prototype.framework.Count == 0)
-                return null;
-
-            var poolRoot = new GameObject("[PurrNet] Unpooled Prototype Pieces")
-            {
-                hideFlags = HideFlags.HideAndDontSave
-            };
-            poolRoot.SetActive(false);
-            var temporaryPool = new HierarchyPool(poolRoot.transform, _manager.prefabResolver, true);
-
-            try
-            {
-                var pair = new PoolPair(_scenePool, temporaryPool, temporaryPool);
-                if (!HierarchyPool.TryBuildPrototype(pair, prototype, createdNids, out var result,
-                        out var shouldActivate))
-                    return null;
-
-                if (createdNids != null)
-                {
-                    for (var i = 0; i < createdNids.Count; i++)
-                    {
-                        var identity = createdNids[i];
-                        if (!identity || identity.prefabId < 0)
-                            continue;
-                        identity.PreparePrefabInfo(identity.scopedPrefabId, identity.componentIndex, false, false);
-                    }
-                }
-
-                result = FinalizePrototypeInstance(result, prototype, shouldActivate);
-                var actual = HierarchyPool.GetFullPrototype(result.transform, null, true);
-                bool shapeMatches = HaveMatchingNetworkFramework(prototype, actual);
-                actual.Dispose();
-                if (!shapeMatches)
-                {
-                    var prefabId = prototype.framework[0].pid.prefabId;
-                    if (_manager.prefabResolver.TryGetPrefabData(prefabId, out var prefabData))
-                        AsyncNetworkShapeValidator.shared.ReportMismatch(prefabData.prefab, result,
-                            "the NetworkIdentity framework changed when the instance was activated");
-                    else
-                        PurrLogger.LogError(
-                            "`InstantiateAsync` could not apply a spawn packet because its NetworkIdentity framework changed when the instance was activated.",
-                            result);
-                    createdNids?.Clear();
-                    UnityProxy.DestroyDirectly(result);
-                    return null;
-                }
-
-                return result;
-            }
-            finally
-            {
-                temporaryPool.Dispose();
-            }
-        }
-
-        private GameObject FinalizePrototypeInstance(GameObject result, GameObjectPrototype prototype,
-            bool shouldActivate)
-        {
-
-            var resultTrs = result.transform;
-            result.transform.SetParent(null, false);
-
-            if (prototype.parentID.HasValue)
-            {
-                if (TryGetIdentity(prototype.parentID.Value, out var parent))
-                {
-                    result.transform.SetParent(parent.transform, false);
-                    if (result.TryGetComponent<NetworkIdentity>(out var nid))
-                        ParentChanges.Apply(nid, parent, prototype.path);
-                    SetLocalPosAndRot(resultTrs, prototype.position, prototype.rotation, prototype.scale);
-                }
-                else
-                {
-                    if (result.scene != _scene)
-                    {
-                        try
-                        {
-                            SceneManager.MoveGameObjectToScene(result, _scene);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogException(e);
-                        }
-                    }
-
-                    if (!_asyncSpawns.TryParkOrphan(result, prototype))
-                    {
-                        PurrLogger.LogError(
-                            $"Failed to find parent for '{result.name}' with id '{prototype.parentID}'.",
-                            result);
-                    }
-                }
-            }
-            else if (prototype.defaultParentSiblingIndex.HasValue &&
-                     result.TryGetComponent<NetworkIdentity>(out var nid) && nid.defaultParent)
-            {
-                result.transform.SetParent(nid.defaultParent, false);
-                result.transform.SetSiblingIndex(prototype.defaultParentSiblingIndex.Value);
-                SetLocalPosAndRot(resultTrs, prototype.position, prototype.rotation, prototype.scale);
-            }
-            else
-            {
-                if (result.scene != _scene)
-                {
-                    try
-                    {
-                        SceneManager.MoveGameObjectToScene(result, _scene);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
-                }
-                SetLocalPosAndRot(resultTrs, prototype.position, prototype.rotation, prototype.scale);
-            }
-
-            if (shouldActivate && !result.activeSelf)
-                result.SetActive(true);
-
-            return result;
         }
 
         /// <summary>
