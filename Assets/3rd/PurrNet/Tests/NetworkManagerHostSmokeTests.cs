@@ -94,6 +94,7 @@ namespace PurrNet.Tests
                 Assert.That(clientTicks, Is.Not.SameAs(previousClient));
                 Assert.That(serverTicks, Is.Not.SameAs(clientTicks));
                 Assert.That(manager.tickModule, Is.SameAs(serverTicks));
+                Assert.That(manager.deltaModule, Is.SameAs(manager.GetModule<DeltaModule>(true)));
                 Assert.That(manager.playerModule, Is.SameAs(manager.GetModule<PlayersManager>(true)));
                 Assert.That(manager.sceneModule, Is.SameAs(manager.GetModule<ScenesModule>(true)));
                 Assert.That(manager.scenePlayersModule, Is.SameAs(manager.GetModule<ScenePlayersModule>(true)));
@@ -122,6 +123,7 @@ namespace PurrNet.Tests
                 Assert.IsTrue(manager.isOffline);
                 Assert.IsFalse(manager.isLocalPlayerReady);
                 Assert.IsNull(manager.tickModule);
+                Assert.IsNull(manager.deltaModule);
                 Assert.IsNull(manager.playerModule);
                 Assert.IsNull(manager.sceneModule);
                 Assert.IsNull(manager.scenePlayersModule);
@@ -332,6 +334,26 @@ namespace PurrNet.Tests
             Assert.IsNull(room.players);
             Assert.IsNull(room.localPlayer);
             yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator ServerShutdownExposesPreservedClientDeltaUntilRelease()
+        {
+            manager.StartHost();
+            yield return WaitForHost("login");
+            var clientDelta = manager.GetModule<DeltaModule>(false);
+            Assert.That(manager.deltaModule, Is.Not.SameAs(clientDelta));
+
+            manager.PreserveClientStateForHostMigration();
+            manager.StopClient();
+            manager.StopServer();
+            yield return WaitFor(manager, () => manager.serverState == ConnectionState.Disconnected &&
+                manager.clientState == ConnectionState.Disconnected, "server teardown with preserved client");
+            Assert.That(manager.deltaModule, Is.SameAs(clientDelta));
+
+            manager.ReleaseClientStateForHostMigration();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected, "client cleanup");
+            Assert.IsNull(manager.deltaModule);
         }
 
         [UnityTest]
