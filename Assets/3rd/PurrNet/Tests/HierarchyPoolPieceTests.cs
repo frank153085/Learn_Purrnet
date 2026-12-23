@@ -53,6 +53,29 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void ReentrantReturnPublishesPiecesInCompletionOrder()
+        {
+            var outer = Piece(11);
+            var inner = Piece(11);
+            var probe = outer.gameObject.AddComponent<PoolReturnProbe>();
+            int visibleDuringDisable = -1;
+            probe.disabled = () =>
+            {
+                visibleDuringDisable = _pool.GetPooledCount(11);
+                _pool.PutBackInPool(inner.gameObject);
+            };
+
+            _pool.PutBackInPool(outer.gameObject);
+            probe.disabled = null;
+
+            Assert.AreEqual(0, visibleDuringDisable);
+            Assert.AreEqual(2, _pool.GetPooledCount(11));
+            var pair = new PoolPair(null, _pool);
+            Assert.AreSame(inner.gameObject, Build(pair, 11));
+            Assert.AreSame(outer.gameObject, Build(pair, 11));
+        }
+
+        [Test]
         public void DuplicateReturnsAndDestroyedEntriesPreserveFifo()
         {
             var stale = Piece(17);

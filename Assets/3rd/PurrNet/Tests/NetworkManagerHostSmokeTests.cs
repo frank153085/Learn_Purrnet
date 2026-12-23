@@ -44,6 +44,14 @@ namespace PurrNet.Tests
         {
             try
             {
+                if (manager.isPromotingToServer || manager.isTranferingToNewServer)
+                {
+                    manager.CancelHostMigration();
+                    yield return WaitFor(manager, () => !manager.isPromotingToServer && !manager.isTranferingToNewServer,
+                        "migration cancellation");
+                }
+                if (manager.isClientStatePreservedForHostMigration)
+                    manager.ReleaseClientStateForHostMigration();
                 if (manager.isClient)
                     manager.StopClient();
                 if (manager.isServer)
@@ -53,6 +61,7 @@ namespace PurrNet.Tests
             }
             finally
             {
+                NetworkPoolManager.RemovePool(_prefabs);
                 Object.Destroy(_host);
                 Object.Destroy(_prefabs);
                 Object.Destroy(_rules);
@@ -422,6 +431,102 @@ namespace PurrNet.Tests
             Assert.IsFalse(manager.isClientStatePreservedForHostMigration);
             Assert.IsFalse(manager.HasModule<PlayersManager>(false));
             Assert.That(manager.GetModule<PlayersManager>(true), Is.SameAs(server));
+        }
+
+        private IEnumerator PreserveClientAndStopHost()
+        {
+            manager.StartHost();
+            yield return WaitForHost("initial host login");
+            manager.PreserveClientStateForHostMigration();
+            manager.StopClient();
+            manager.StopServer();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected &&
+                manager.serverState == ConnectionState.Disconnected, "preserve the client before promotion");
+        }
+
+        [UnityTest]
+        public IEnumerator PromotionKeepsTheClientModulesUntilListenSucceeds()
+        {
+            var probe = _host.AddComponent<PromotionListenProbe>();
+            manager.transport = probe;
+            yield return PreserveClientAndStopHost();
+            var players = manager.GetModule<PlayersManager>(false);
+            var delta = manager.GetModule<DeltaModule>(false);
+            var scenes = manager.GetModule<ScenesModule>(false);
+            var ticks = manager.GetModule<TickManager>(false);
+
+            probe.rejectListen = true;
+            manager.keepClientStateOnFailedHostMigration = true;
+            manager.PromoteToServer();
+            yield return WaitFor(manager, () => probe.rejectedAttempts >= 2, "retry failed listen");
+            Assert.IsTrue(manager.isPromotingToServer);
+            Assert.IsFalse(manager.HasModule<PlayersManager>(true));
+            Assert.AreSame(players, manager.GetModule<PlayersManager>(false));
+
+            manager.CancelHostMigration();
+            yield return WaitFor(manager, () => !manager.isPromotingToServer &&
+                manager.isClientStatePreservedForHostMigration, "abort and preserve");
+            Assert.AreSame(delta, manager.GetModule<DeltaModule>(false));
+
+            probe.rejectListen = false;
+            manager.PromoteToServer();
+            yield return WaitForHost("new host login");
+            Assert.IsTrue(manager.isPromotedHost);
+            Assert.AreSame(players, manager.GetModule<PlayersManager>(true));
+            Assert.AreSame(delta, manager.GetModule<DeltaModule>(true));
+            Assert.AreSame(scenes, manager.GetModule<ScenesModule>(true));
+            Assert.AreSame(ticks, manager.GetModule<TickManager>(true));
+            Assert.AreNotSame(players, manager.GetModule<PlayersManager>(false));
+        }
+
+        [UnityTest]
+        public IEnumerator CancelledPromotionWithoutPreservationReleasesClientBeforeRestart()
+        {
+            var probe = _host.AddComponent<PromotionListenProbe>();
+            manager.transport = probe;
+            yield return PreserveClientAndStopHost();
+            var oldClient = manager.GetModule<PlayersManager>(false);
+
+            probe.rejectListen = true;
+            manager.keepClientStateOnFailedHostMigration = false;
+            manager.PromoteToServer();
+            yield return WaitFor(manager, () => probe.rejectedAttempts > 0, "reject listen");
+            manager.CancelHostMigration();
+            yield return WaitFor(manager, () => !manager.isPromotingToServer &&
+                !manager.HasModule<PlayersManager>(false) && !manager.HasModule<PlayersManager>(true),
+                "discard preserved modules");
+            Assert.IsFalse(manager.isClientStatePreservedForHostMigration);
+
+            probe.rejectListen = false;
+            manager.StartHost();
+            yield return WaitForHost("ordinary restart");
+            Assert.AreNotSame(oldClient, manager.GetModule<PlayersManager>(true));
+            Assert.AreNotSame(oldClient, manager.GetModule<PlayersManager>(false));
+        }
+
+        [UnityTest]
+        public IEnumerator LocalStopAndKickAreConsumedOncePerDisconnect()
+        {
+            var events = new List<ClientDisconnectInfo>();
+            manager.onClientDisconnected += events.Add;
+            manager.StartHost();
+            yield return WaitForHost("first login");
+
+            manager.MarkClientKicked();
+            manager.StopClient();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected, "local stop");
+            Assert.AreEqual(1, events.Count);
+            Assert.IsTrue(events[0].wasLocalRequest);
+            Assert.IsTrue(events[0].wasKicked);
+
+            manager.StartClient();
+            yield return WaitForHost("login after kick");
+            _host.GetComponent<LocalTransport>().Disconnect();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected,
+                "transport disconnect");
+            Assert.AreEqual(2, events.Count);
+            Assert.IsFalse(events[1].wasLocalRequest);
+            Assert.IsFalse(events[1].wasKicked);
         }
 
         [UnityTest]
