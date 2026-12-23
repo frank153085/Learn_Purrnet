@@ -64,6 +64,89 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void IdleFrameRechecksTheSameParentsSpawnStateAndId()
+        {
+            var parent = new GameObject("Cached parent");
+            parent.SetActive(false);
+            var identity = parent.AddComponent<NetworkIdentity>();
+            var sender = new NetworkTransformSendState();
+            try
+            {
+                sender.GatherForCapture();
+                sender.RefreshLatestFrame(null, true);
+                Assert.IsTrue(sender.canReuseCapture);
+                sender.RefreshLatestFrame(parent.transform, true);
+                Assert.IsFalse(sender.canReuseCapture);
+                Assert.AreEqual(NetworkTransformFrame.LocalStatic, sender.latest.frame);
+                Assert.AreEqual(NetworkTransformFrame.World, sender.current.frame);
+
+                sender.GatherForCapture();
+                identity.SetIsSpawned(true, true);
+                sender.RefreshLatestFrame(parent.transform, true);
+                Assert.IsTrue(sender.canReuseCapture, "A spawned identity still needs an ID");
+                identity.SetID(new NetworkID(10));
+                sender.RefreshLatestFrame(parent.transform, true);
+                Assert.IsFalse(sender.canReuseCapture);
+                Assert.AreEqual(NetworkTransformFrame.LocalIdentity, sender.latest.frame);
+                Assert.AreEqual(NetworkTransformFrame.LocalStatic, sender.current.frame);
+
+                sender.GatherForCapture();
+                sender.RefreshLatestFrame(parent.transform, true);
+                Assert.IsTrue(sender.canReuseCapture);
+                identity.SetID(new NetworkID(11));
+                sender.RefreshLatestFrame(parent.transform, true);
+                Assert.IsFalse(sender.canReuseCapture);
+                Assert.AreEqual(new NetworkID(11), sender.latest.parentId);
+                Assert.AreEqual(new NetworkID(10), sender.current.parentId);
+
+                sender.GatherForCapture();
+                identity.SetIsSpawned(false, true);
+                sender.RefreshLatestFrame(parent.transform, true);
+                Assert.IsFalse(sender.canReuseCapture);
+                Assert.AreEqual(NetworkTransformFrame.LocalStatic, sender.latest.frame);
+                Assert.AreEqual(default(NetworkID), sender.latest.parentId);
+            }
+            finally
+            {
+                identity.SetIsSpawned(false, true);
+                Object.DestroyImmediate(parent);
+            }
+        }
+
+        [Test]
+        public void RefreshCurrentFrameCopiesOnlyFrameAndHonorsParentSync()
+        {
+            var parent = new GameObject("Network parent");
+            parent.SetActive(false);
+            var identity = parent.AddComponent<NetworkIdentity>();
+            var sender = new NetworkTransformSendState { current = At(1), latest = At(2) };
+            try
+            {
+                identity.SetID(new NetworkID(7));
+                identity.SetIsSpawned(true, true);
+                sender.RefreshCurrentFrame(parent.transform, false);
+                Assert.AreEqual(NetworkTransformFrame.LocalStatic, sender.current.frame);
+                Assert.AreEqual(default(NetworkID), sender.current.parentId);
+
+                sender.RefreshLatestFrame(parent.transform, true);
+                sender.RefreshCurrentFrame(parent.transform, true);
+                Assert.AreEqual(NetworkTransformFrame.LocalIdentity, sender.current.frame);
+                Assert.AreEqual(new NetworkID(7), sender.current.parentId);
+                Assert.AreEqual(At(1).data, sender.current.data);
+                Assert.AreEqual(At(2).data, sender.latest.data);
+
+                sender.RefreshCurrentFrame(null, true);
+                Assert.AreEqual(NetworkTransformFrame.World, sender.current.frame);
+                Assert.AreEqual(default(NetworkID), sender.current.parentId);
+            }
+            finally
+            {
+                identity.SetIsSpawned(false, true);
+                Object.DestroyImmediate(parent);
+            }
+        }
+
+        [Test]
         public void GenerationWrapsWhileTheEpochKeepsAdvancing()
         {
             var sender = new NetworkTransformSendState();

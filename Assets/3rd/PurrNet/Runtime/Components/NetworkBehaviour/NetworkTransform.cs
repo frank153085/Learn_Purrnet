@@ -434,9 +434,7 @@ namespace PurrNet
 
             ResetUnreliableRecvState();
             BumpSendGen();
-            RefreshLatestFrame();
-            _send.current.frame = _send.latest.frame;
-            _send.current.parentId = _send.latest.parentId;
+            _send.RefreshCurrentFrame(_trs.parent, _syncParent);
             CaptureUnreliableState();
         }
 
@@ -815,7 +813,7 @@ namespace PurrNet
             else
             {
                 _send.latest.data = GetCurrentTransformData();
-                RefreshLatestFrame();
+                _send.RefreshLatestFrame(_trs.parent, _syncParent);
                 TeleportToData(_send.latest.data);
                 CacheCurrentPose();
             }
@@ -962,7 +960,7 @@ namespace PurrNet
             if (_cachedIsController)
             {
                 _send.latest.data = GetCurrentTransformData();
-                RefreshLatestFrame();
+                _send.RefreshLatestFrame(_trs.parent, _syncParent);
             }
 
             if (_syncPosition == SyncMode.Local && positionTransform != null)
@@ -1242,37 +1240,6 @@ namespace PurrNet
             ResetUnreliableRecvState();
         }
 
-        private Transform _cachedParentTrs;
-        private NetworkIdentity _cachedParentIdentity;
-        private void RefreshLatestFrame()
-        {
-            var p = _trs.parent;
-
-            if (!ReferenceEquals(p, _cachedParentTrs))
-            {
-                _cachedParentTrs = p;
-                _cachedParentIdentity = p && p.TryGetComponent<NetworkIdentity>(out var found) ? found : null;
-            }
-
-            var parentIdentity = _cachedParentIdentity;
-            NetworkTransformFrame frame;
-            NetworkID parentId;
-
-            if (_syncParent && parentIdentity && parentIdentity.isSpawned && parentIdentity.id.HasValue)
-            {
-                frame = NetworkTransformFrame.LocalIdentity;
-                parentId = parentIdentity.id.Value;
-            }
-            else
-            {
-                frame = p ? NetworkTransformFrame.LocalStatic : NetworkTransformFrame.World;
-                parentId = default;
-            }
-
-            if (frame != _send.latest.frame || !parentId.Equals(_send.latest.parentId))
-                _send.ChangeFrame(frame, parentId);
-        }
-
         [NonSerialized] private NetworkTransformCaptureHistory _captureHistory;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1334,7 +1301,7 @@ namespace PurrNet
             if (!_send.hasRawPose)
                 RefreshLatestData();
 
-            RefreshLatestFrame();
+            _send.RefreshLatestFrame(_trs.parent, _syncParent);
 
             if (_send.canReuseCapture)
             {
@@ -1364,9 +1331,7 @@ namespace PurrNet
             InvalidateLatest();
             _send.current.data = GetCurrentTransformData();
             _send.latest.data = _send.current.data;
-            RefreshLatestFrame();
-            _send.current.frame = _send.latest.frame;
-            _send.current.parentId = _send.latest.parentId;
+            _send.RefreshCurrentFrame(_trs.parent, _syncParent);
         }
 
         private void AdoptState(in NetworkTransformState state)

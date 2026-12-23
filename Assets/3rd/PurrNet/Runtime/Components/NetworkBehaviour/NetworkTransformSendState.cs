@@ -14,6 +14,8 @@ namespace PurrNet
         private Vector3 _rawPosition;
         private Quaternion _rawRotation;
         private Vector3 _rawScale;
+        private Transform _cachedParent;
+        private NetworkIdentity _cachedParentIdentity;
         private bool _hasCapture;
         public bool hasRawPose;
         public bool canReuseCapture;
@@ -46,6 +48,41 @@ namespace PurrNet
             _rawScale = scale;
             hasRawPose = true;
             canReuseCapture = false;
+        }
+
+        public void RefreshLatestFrame(Transform parent, bool syncParent)
+        {
+            // Cache only the component lookup. Its spawn state and ID can change
+            // without a transform change, including while the child is at rest.
+            if (!ReferenceEquals(parent, _cachedParent))
+            {
+                _cachedParent = parent;
+                _cachedParentIdentity = parent && parent.TryGetComponent<NetworkIdentity>(out var found) ? found : null;
+            }
+
+            var identity = _cachedParentIdentity;
+            NetworkTransformFrame frame;
+            NetworkID parentId;
+            if (syncParent && identity && identity.isSpawned && identity.id.HasValue)
+            {
+                frame = NetworkTransformFrame.LocalIdentity;
+                parentId = identity.id.Value;
+            }
+            else
+            {
+                frame = parent ? NetworkTransformFrame.LocalStatic : NetworkTransformFrame.World;
+                parentId = default;
+            }
+
+            if (frame != latest.frame || !parentId.Equals(latest.parentId))
+                ChangeFrame(frame, parentId);
+        }
+
+        public void RefreshCurrentFrame(Transform parent, bool syncParent)
+        {
+            RefreshLatestFrame(parent, syncParent);
+            current.frame = latest.frame;
+            current.parentId = latest.parentId;
         }
 
         public void ChangeFrame(NetworkTransformFrame frame, NetworkID parentId)
