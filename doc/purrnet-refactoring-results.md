@@ -1,6 +1,8 @@
-# PurrNet 本轮重构与验证记录
+# PurrNet 第一轮架构重构与验证记录
 
 以 `217e652` 为起点，运行时代码和测试截至 `6d56dff`。变更限于 PurrNet 的 Runtime、Tests 和本目录文档。现有预制体、场景、共享配置和 PurrDiction 均未修改。可对照 [实施计划](./purrnet-state-refactoring-plan.md)、[基线清单](./purrnet-refactoring-checks.md) 与 [当前源码导读](./purrnet-source-guide.md) 阅读。
+
+后续的[组合重构与验证](./purrnet-composition-results.md) 补齐了场景、层级、WebRTC、动画、RPC 缓存和变换确认的覆盖。下文“保留”指本轮结束时的决定。
 
 ## 哪些状态有了明确的归属
 

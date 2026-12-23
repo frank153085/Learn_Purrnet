@@ -2,7 +2,7 @@
 
 让维护者沿着一次所有权转移、断线或回池，能看清谁修改状态、何时通知其他模块、失败后由谁清理。建议先处理 `NetworkIdentity` 的双端运行时状态，随后分离连接与层级流程。等这些行为可以独立验证后，再迁移配置和优化每帧执行的代码。
 
-实施结果见 [重构与验证记录](./purrnet-refactoring-results.md)。本计划保留实施前的数据和验收条件。
+实施结果见[第一轮重构](./purrnet-refactoring-results.md)与[后续组合重构](./purrnet-composition-results.md)。本计划保留实施前的数据和验收条件。
 
 ## 已确定的范围
 

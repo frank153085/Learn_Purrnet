@@ -1,6 +1,6 @@
 # PurrNet 大类清单与验收用例
 
-配合 [PurrNet 内部架构优化计划](./purrnet-state-refactoring-plan.md) 使用。统计、源码链接和对照场景以本地提交 `217e652` 为准。表中阶段表示审查和验证顺序。文中行号以基线为准，当前代码入口见 [源码导读](./purrnet-source-guide.md)，前后指标见 [重构与验证记录](./purrnet-refactoring-results.md)。
+配合 [PurrNet 内部架构优化计划](./purrnet-state-refactoring-plan.md) 使用。统计、源码链接和对照场景以本地提交 `217e652` 为准。表中阶段表示审查和验证顺序。文中行号以基线为准，当前代码入口见 [源码导读](./purrnet-source-guide.md)，前后指标见[第一轮重构](./purrnet-refactoring-results.md)与[后续组合重构](./purrnet-composition-results.md)。
 
 ## 运行时规模与处置建议
 
