@@ -158,86 +158,29 @@ namespace PurrNet
 
     public abstract partial class NetworkRigidbodyBase : NetworkIdentity, ITick
     {
-        [Header("Authority")]
-        [Tooltip("If true, the client owning the object calculates physics (Client Auth). If false, the server calculates physics (Server Auth).")]
-        [SerializeField] private bool _ownerAuth = true;
+        [SerializeField, InspectorName("Authority")]
+        private RigidbodyAuthoritySettings _authority = RigidbodyAuthoritySettings.Default;
 
-        [Tooltip("Space used to sync position and rotation. Local is relative to the current parent, World is absolute.")]
-        [SerializeField] private RigidbodyTransformSpace _space = RigidbodyTransformSpace.Local;
+        [SerializeField, InspectorName("Interpolation and Prediction")]
+        private RigidbodyPlaybackSettings _smoothing = RigidbodyPlaybackSettings.Default;
 
-        [Tooltip("Whether to sync parent changes (SetParent) through the hierarchy. Only works when the new parent has a NetworkIdentity.")]
-        [SerializeField] private bool _syncParent = true;
+        [SerializeField, InspectorName("Correction")]
+        private RigidbodySpringSettings _spring = RigidbodySpringSettings.Default;
+
+        [SerializeField, InspectorName("Hard Snap")]
+        private RigidbodySnapSettings _snap = RigidbodySnapSettings.Default;
+
+        [SerializeField, InspectorName("Stall Recovery")]
+        private RigidbodyRecoverySettings _recovery = RigidbodyRecoverySettings.Default;
+
+        [SerializeField, InspectorName("Sync")]
+        private RigidbodySyncThresholds _thresholds = RigidbodySyncThresholds.Default;
 
         // Serialized only so existing prefabs keep their old data without being rewritten.
         // Parent-local velocity semantics are automatic and never branch on this value.
 #pragma warning disable 0414
         [SerializeField, HideInInspector] private bool _syncVelocityRelativeToParent = true;
 #pragma warning restore 0414
-
-        [Tooltip("If true, position error for correction and hard-snap decisions is measured in the parent or soft-parent frame when active.")]
-        [SerializeField] private bool _useParentFramePositionError;
-
-        [Header("Interpolation and Prediction")]
-        [Tooltip("How far behind real-time (in seconds) the interpolation target sits. Higher values absorb more jitter but add latency.")]
-        [SerializeField] private float _interpolationDelay = 0.05f;
-
-        [Tooltip("Raises the interpolation delay to one send interval when the configured value is smaller than that, since below that there is never a newer snapshot to interpolate towards. This is a floor against misconfiguration, not a recommendation: budget roughly two send intervals if you want headroom for jitter.")]
-        [SerializeField] private bool _autoInterpolationDelay = true;
-
-        [Tooltip("Pushes the target position forward using velocity and estimated acceleration. The offset is interpolationDelay * predictionFactor, making it identical on all machines regardless of network role. 0 = no prediction, 1 = compensate for interpolation delay, >1 = predict further ahead.")]
-        [SerializeField] private float _predictionFactor;
-
-        [Tooltip("Maximum time in seconds a receiver can extrapolate from the newest snapshot before holding the target near that snapshot.")]
-        [SerializeField] private float _maxExtrapolationDuration = 0.25f;
-
-        [Header("Correction")]
-        [Tooltip("How aggressively the rigidbody chases the target position. Acts as the natural frequency of a critically-damped spring.")]
-        [SerializeField] private float _positionStrength = 5f;
-
-        [Tooltip("The distance over which position correction ramps from zero to full strength. Larger values give softer correction, letting local collisions play out before being pulled back.")]
-        [SerializeField] private float _correctionRange = 2f;
-
-        [Tooltip("How a receiver drives its rigidbody towards the synced rotation. Auto picks Kinematic for bodies with constrained rotation axes (characters) and Torque for freely rotating bodies (props).")]
-        [SerializeField] private RigidbodyRotationCorrection _rotationCorrection = RigidbodyRotationCorrection.Auto;
-
-        [Tooltip("How aggressively the rigidbody corrects rotation, as the natural frequency of a critically-damped spring in radians per second. Only used by the Torque rotation mode.")]
-        [SerializeField] private float _rotationStrength = 12f;
-
-        [Header("Hard Snap")]
-        [Tooltip("If the position error exceeds this distance, teleport instead of using forces.")]
-        [SerializeField] private float _hardSnapDistance = 3f;
-
-        [Tooltip("If true, resets the rigidbody linear velocity once the hard snap distance is exceeded.")]
-        [SerializeField] private bool _resetLinearVelocityOnSnap = false;
-
-        [Tooltip("If the rotation error (degrees) exceeds this threshold, snap rotation instead of using torque. Rotation error can never exceed 180 degrees, so values above 175 are clamped to 175. Negative to disable.")]
-        [SerializeField] private float _hardSnapAngle = 120f;
-
-        [Tooltip("If true, resets the rigidbody angular velocity once the hard snap angle is exceeded.")]
-        [SerializeField] private bool _resetAngularVelocityOnSnap = false;
-
-        [Tooltip("Rotation error (degrees) below which rotation correction stops. Negative to disable rotation correction entirely.")]
-        [SerializeField] private float _acceptableRotationError = 1f;
-
-        [Header("Stall Recovery")]
-        [Tooltip("Master switch for stall recovery: the settle servo that eases a settling body onto the settled target, the kinematic recovery for rotation errors torque cannot close, and the opt-in settled hard snap (which uses this value as its delay). Negative to disable all of them.")]
-        [SerializeField] private float _stallRecoveryDelay = 0.25f;
-
-        [Tooltip("Position error (meters) above which a settled body is considered misaligned and recovered to the settled target.")]
-        [SerializeField] private float _settledSnapPositionError = 0.01f;
-
-        [Tooltip("If true, a body that stays settled in the wrong pose teleports straight to the settled target instead of relying on the settle servo. Enable only when instant realignment matters more than visual continuity.")]
-        [SerializeField] private bool _hardSnapOnStall;
-
-        [Header("Sync")]
-        [Tooltip("Minimum distance moved required to trigger a network update.")]
-        [SerializeField] private float _positionChangeThreshold = 0.001f;
-
-        [Tooltip("Minimum angle rotated required to trigger a network update.")]
-        [SerializeField] private float _rotationChangeThreshold = 0.001f;
-
-        [Tooltip("If linear and angular velocities are below this value, the object is considered stopped and will stop sending updates.")]
-        [SerializeField] private float _velocityStopThreshold = 0.001f;
 
         protected abstract Component bodyComponent { get; }
         protected abstract Vector3 bodyPosition { get; set; }
@@ -347,7 +290,7 @@ namespace PurrNet
 
             EnsureSettingsInstance();
 
-            if (_parentBinding.soft && IsController(_ownerAuth) && isActiveAndEnabled)
+            if (_parentBinding.soft && IsController(_authority.ownerAuth) && isActiveAndEnabled)
                 SendCurrentState(true, IsSettledForSync());
         }
 
@@ -356,7 +299,7 @@ namespace PurrNet
             if (!hasBody)
                 return;
 
-            if (!TryGetSendTarget(player, _ownerAuth, out var target))
+            if (!TryGetSendTarget(player, _authority.ownerAuth, out var target))
                 return;
 
             var parentIdentity = GetSyncParentIdentity(out var isSoft);
@@ -412,7 +355,7 @@ namespace PurrNet
             if (!isSpawned || !hasBody)
                 return;
 
-            if (!_ownerAuth)
+            if (!_authority.ownerAuth)
                 return;
 
             if (asServer)
@@ -542,7 +485,7 @@ namespace PurrNet
             if (!isActiveAndEnabled)
                 return;
 
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 ControllerTick();
             else
                 NonControllerTick();
@@ -642,7 +585,7 @@ namespace PurrNet
 
         private void FixedUpdate()
         {
-            if (!isFullySpawned || IsController(_ownerAuth) || _correction.hasPendingTeleport)
+            if (!isFullySpawned || IsController(_authority.ownerAuth) || _correction.hasPendingTeleport)
                 return;
 
             if (!hasBody)
@@ -726,7 +669,7 @@ namespace PurrNet
             }
             else
             {
-                if (positionError >= _hardSnapDistance)
+                if (positionError >= _snap.hardSnapDistance)
                 {
                     _correction.lastReason = "Hard (Distance)";
                     HardCorrect(worldTargetPos, worldTargetRot, worldTargetLinVel, worldTargetAngVel);
@@ -740,20 +683,20 @@ namespace PurrNet
                 bool hardSnapRotation = !kinematicRotation
                                       && !rotationRecovery
                                       && snapAngle >= 0
-                                      && _acceptableRotationError >= 0
+                                      && _snap.acceptableRotationError >= 0
                                       && rotationError > snapAngle;
                 if (hardSnapRotation)
                 {
                     _correction.lastReason = "Hard (Rotation)";
                     MoveBodyRotation(NormalizeQuaternion(worldTargetRot));
-                    SetAngularVelocity(_resetAngularVelocityOnSnap ? Vector3.zero : worldTargetAngVel);
+                    SetAngularVelocity(_snap.resetAngularVelocityOnSnap ? Vector3.zero : worldTargetAngVel);
                 }
 
                 bool correctRotation = !rotationRecovery
                                      && (kinematicRotation
                                          || (!hardSnapRotation
-                                             && _acceptableRotationError >= 0
-                                             && rotationError > _acceptableRotationError));
+                                             && _snap.acceptableRotationError >= 0
+                                             && rotationError > _snap.acceptableRotationError));
 
                 _correction.lastReason = rotationRecovery
                     ? "Rotation (Stall Recovery)"
@@ -782,14 +725,14 @@ namespace PurrNet
                 || (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude > SETTLED_ANGULAR_SPEED_SQR)
                 return false;
 
-            if (ctx.positionError > Mathf.Max(_settledSnapPositionError * 0.25f, 0.001f))
+            if (ctx.positionError > Mathf.Max(_recovery.settledSnapPositionError * 0.25f, 0.001f))
                 return false;
 
-            bool rotationMatters = ctx.useKinematicRotation || _acceptableRotationError >= 0f;
+            bool rotationMatters = ctx.useKinematicRotation || _snap.acceptableRotationError >= 0f;
             return !rotationMatters || ctx.rotationError <= SETTLE_SERVO_ROTATION_EPSILON;
         }
 
-        private float effectiveHardSnapAngle => _hardSnapAngle < 0f ? _hardSnapAngle : Mathf.Min(_hardSnapAngle, MAX_HARD_SNAP_ANGLE);
+        private float effectiveHardSnapAngle => _snap.hardSnapAngle < 0f ? _snap.hardSnapAngle : Mathf.Min(_snap.hardSnapAngle, MAX_HARD_SNAP_ANGLE);
 
         private bool IsTargetSettled() =>
             _target.linearVelocity.sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
@@ -797,16 +740,16 @@ namespace PurrNet
 
         private bool IsStalledAtSettledTarget(in RigidbodyCorrectionData ctx)
         {
-            if (!_hardSnapOnStall || _stallRecoveryDelay < 0f || !CanApplyDynamicMotion())
+            if (!_recovery.hardSnapOnStall || _recovery.stallRecoveryDelay < 0f || !CanApplyDynamicMotion())
                 return false;
 
             bool targetSettled = IsTargetSettled();
             bool bodySettled = (GetLinearVelocity() - ctx.targetLinearVelocity).sqrMagnitude <= SETTLED_LINEAR_SPEED_SQR
                             && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
 
-            bool rotationMatters = useKinematicRotationCorrection || _acceptableRotationError >= 0f;
-            float positionEpsilon = Mathf.Max(_settledSnapPositionError, 0.001f);
-            float rotationEpsilon = Mathf.Max(_acceptableRotationError, 1f);
+            bool rotationMatters = useKinematicRotationCorrection || _snap.acceptableRotationError >= 0f;
+            float positionEpsilon = Mathf.Max(_recovery.settledSnapPositionError, 0.001f);
+            float rotationEpsilon = Mathf.Max(_snap.acceptableRotationError, 1f);
             bool poseMismatch = ctx.positionError > positionEpsilon
                              || (rotationMatters && ctx.rotationError > rotationEpsilon);
             return targetSettled && bodySettled && poseMismatch;
@@ -814,7 +757,7 @@ namespace PurrNet
 
         private bool TryStallSnapRecovery(in RigidbodyCorrectionData ctx)
         {
-            if (!_correction.UpdateSettledSnap(IsStalledAtSettledTarget(in ctx), _stallRecoveryDelay))
+            if (!_correction.UpdateSettledSnap(IsStalledAtSettledTarget(in ctx), _recovery.stallRecoveryDelay))
                 return false;
 
             if (_correction.settingsInstance != null)
@@ -833,7 +776,7 @@ namespace PurrNet
 
         private void ApplySettleServo(in RigidbodyCorrectionData ctx, bool rotationRecovery)
         {
-            if (_stallRecoveryDelay < 0f || !CanApplyDynamicMotion() || !IsTargetSettled())
+            if (_recovery.stallRecoveryDelay < 0f || !CanApplyDynamicMotion() || !IsTargetSettled())
             {
                 _correction.StopSettleServo();
                 return;
@@ -847,8 +790,8 @@ namespace PurrNet
             var toTarget = ctx.targetPosition - bodyPosition;
             float distance = toTarget.magnitude;
 
-            bool rotationMatters = !rotationRecovery && !ctx.useKinematicRotation && _acceptableRotationError >= 0f;
-            float positionEpsilon = Mathf.Max(_settledSnapPositionError * 0.25f, 0.001f);
+            bool rotationMatters = !rotationRecovery && !ctx.useKinematicRotation && _snap.acceptableRotationError >= 0f;
+            float positionEpsilon = Mathf.Max(_recovery.settledSnapPositionError * 0.25f, 0.001f);
             bool positionDone = distance <= positionEpsilon;
             bool rotationDone = !rotationMatters || ctx.rotationError <= SETTLE_SERVO_ROTATION_EPSILON;
 
@@ -886,7 +829,7 @@ namespace PurrNet
 
         private bool UpdateRotationStallRecovery(in RigidbodyCorrectionData ctx)
         {
-            if (_stallRecoveryDelay < 0f || !CanApplyDynamicMotion() || ctx.useKinematicRotation || _acceptableRotationError < 0f)
+            if (_recovery.stallRecoveryDelay < 0f || !CanApplyDynamicMotion() || ctx.useKinematicRotation || _snap.acceptableRotationError < 0f)
             {
                 _correction.ResetRotationRecovery();
                 return false;
@@ -894,7 +837,7 @@ namespace PurrNet
 
             bool stalled = _correction.NeedsRotationStallCheck(ctx.rotationError)
                            && (bodyAngularVelocity - ctx.targetAngularVelocity).sqrMagnitude <= SETTLED_ANGULAR_SPEED_SQR;
-            if (!_correction.UpdateRotationRecovery(stalled, _stallRecoveryDelay, ctx.rotationError, _acceptableRotationError))
+            if (!_correction.UpdateRotationRecovery(stalled, _recovery.stallRecoveryDelay, ctx.rotationError, _snap.acceptableRotationError))
                 return false;
 
             var step = Quaternion.RotateTowards(
@@ -911,10 +854,10 @@ namespace PurrNet
             if (!CanApplyDynamicMotion())
                 return;
 
-            ApplyBodyPositionSpring(worldTargetPos, worldTargetLinVel, positionError, _positionStrength, _correctionRange);
+            ApplyBodyPositionSpring(worldTargetPos, worldTargetLinVel, positionError, _spring.positionStrength, _spring.correctionRange);
 
             if (correctRotation)
-                ApplyBodyRotationSpring(NormalizeQuaternion(worldTargetRot), worldTargetAngVel, _rotationStrength, useKinematicRotationCorrection);
+                ApplyBodyRotationSpring(NormalizeQuaternion(worldTargetRot), worldTargetAngVel, _spring.rotationStrength, useKinematicRotationCorrection);
         }
 
         /// <summary>
@@ -926,7 +869,7 @@ namespace PurrNet
         {
             get
             {
-                switch (_rotationCorrection)
+                switch (_spring.rotationCorrection)
                 {
                     case RigidbodyRotationCorrection.Kinematic:
                         return true;
@@ -975,12 +918,12 @@ namespace PurrNet
                 positionError = positionError,
                 rotationError = rotationError,
                 drag = bodyDrag,
-                positionStrength = _positionStrength,
-                correctionRange = _correctionRange,
-                rotationStrength = _rotationStrength,
-                hardSnapDistance = _hardSnapDistance,
+                positionStrength = _spring.positionStrength,
+                correctionRange = _spring.correctionRange,
+                rotationStrength = _spring.rotationStrength,
+                hardSnapDistance = _snap.hardSnapDistance,
                 hardSnapAngle = effectiveHardSnapAngle,
-                acceptableRotationError = _acceptableRotationError,
+                acceptableRotationError = _snap.acceptableRotationError,
                 useKinematicRotation = useKinematicRotationCorrection
             };
         }
@@ -989,8 +932,8 @@ namespace PurrNet
         {
             bodyPosition = worldTargetPos;
             bodyRotation = NormalizeQuaternion(worldTargetRot);
-            SetLinearVelocity(_resetLinearVelocityOnSnap ? Vector3.zero : worldTargetLinVel);
-            SetAngularVelocity(_resetAngularVelocityOnSnap ? Vector3.zero : worldTargetAngVel);
+            SetLinearVelocity(_snap.resetLinearVelocityOnSnap ? Vector3.zero : worldTargetLinVel);
+            SetAngularVelocity(_snap.resetAngularVelocityOnSnap ? Vector3.zero : worldTargetAngVel);
         }
 
         private static Quaternion NormalizeQuaternion(Quaternion q) => NetworkRigidbodyMath.NormalizeQuaternion(q);
@@ -1019,18 +962,18 @@ namespace PurrNet
 
         #region Parent sync
 
-        public bool syncParent => _syncParent;
-        public bool ownerAuth => _ownerAuth;
-        public new bool isController => IsController(_ownerAuth);
+        public bool syncParent => _authority.syncParent;
+        public bool ownerAuth => _authority.ownerAuth;
+        public new bool isController => IsController(_authority.ownerAuth);
 
         /// <summary>Configured sync space. Local is relative to the current parent, World is absolute.</summary>
-        public RigidbodyTransformSpace space => _space;
+        public RigidbodyTransformSpace space => _authority.space;
 
         /// <summary>Configured rotation correction mode. See <see cref="RigidbodyRotationCorrection"/>.</summary>
         public RigidbodyRotationCorrection rotationCorrection
         {
-            get => _rotationCorrection;
-            set => _rotationCorrection = value;
+            get => _spring.rotationCorrection;
+            set => _spring.rotationCorrection = value;
         }
 
         /// <summary>
@@ -1056,8 +999,8 @@ namespace PurrNet
         /// </summary>
         public bool useParentFramePositionError
         {
-            get => _useParentFramePositionError;
-            set => _useParentFramePositionError = value;
+            get => _authority.useParentFramePositionError;
+            set => _authority.useParentFramePositionError = value;
         }
 
         /// <summary>
@@ -1093,7 +1036,7 @@ namespace PurrNet
             if (_parentBinding.soft == identity)
                 return;
 
-            if (isSpawned && !IsController(_ownerAuth))
+            if (isSpawned && !IsController(_authority.ownerAuth))
             {
                 PurrLogger.LogWarning($"SetSoftParent called on {gameObject.name} from a non-controller. Ignored.", this);
                 return;
@@ -1128,7 +1071,7 @@ namespace PurrNet
             if (_parentBinding.ignoringChanges)
                 return;
 
-            if (!_syncParent)
+            if (!_authority.syncParent)
                 return;
 
             if (networkManager.TryGetModule<HierarchyFactory>(isServer, out var factory) &&
@@ -1143,7 +1086,7 @@ namespace PurrNet
         #region Helpers
 
         /// <summary>
-        /// Interpolation delay actually used for sampling. With <c>_autoInterpolationDelay</c> the
+        /// Interpolation delay actually used for sampling. With <c>_smoothing.autoInterpolationDelay</c> the
         /// configured value is floored at one send interval, since below that the render time is
         /// past the newest snapshot on every frame and the receiver can only ever extrapolate.
         /// </summary>
@@ -1151,21 +1094,21 @@ namespace PurrNet
         {
             get
             {
-                if (!_autoInterpolationDelay)
-                    return _interpolationDelay;
+                if (!_smoothing.autoInterpolationDelay)
+                    return _smoothing.interpolationDelay;
 
                 var manager = networkManager;
                 if (!manager || manager.tickRate <= 0)
-                    return _interpolationDelay;
+                    return _smoothing.interpolationDelay;
 
-                return Mathf.Max(_interpolationDelay, 1f / manager.tickRate);
+                return Mathf.Max(_smoothing.interpolationDelay, 1f / manager.tickRate);
             }
         }
 
         private NetworkIdentity GetSyncParentIdentity() => GetSyncParentIdentity(out _);
 
         private NetworkIdentity GetSyncParentIdentity(out bool isSoft) =>
-            _parentBinding.Resolve(this, _space, out isSoft);
+            _parentBinding.Resolve(this, _authority.space, out isSoft);
 
         private static double3 ToD3(Vector3 v) => new double3(v.x, v.y, v.z);
         private static Vector3 ToV3(double3 v) => new Vector3((float)v.x, (float)v.y, (float)v.z);
@@ -1377,7 +1320,7 @@ namespace PurrNet
 
         private float GetPositionError(Vector3 worldTargetPos)
         {
-            if (_useParentFramePositionError && _target.parent)
+            if (_authority.useParentFramePositionError && _target.parent)
             {
                 Vector3 localCurrent = ParentInverseTransformPoint(_target.parent, bodyPosition);
                 return Vector3.Distance(localCurrent, ToV3(_target.position));
@@ -1448,10 +1391,10 @@ namespace PurrNet
             float linearVelocityDelta = Vector3.Distance(ReadLinearVelocity(parent), _send.linearVelocity);
             float angularVelocityDelta = Vector3.Distance(ReadAngularVelocity(parent), _send.angularVelocity);
 
-            return positionDelta > _positionChangeThreshold
-                || rotationDelta > _rotationChangeThreshold
-                || linearVelocityDelta > _velocityStopThreshold
-                || angularVelocityDelta > _velocityStopThreshold;
+            return positionDelta > _thresholds.positionChangeThreshold
+                || rotationDelta > _thresholds.rotationChangeThreshold
+                || linearVelocityDelta > _thresholds.velocityStopThreshold
+                || angularVelocityDelta > _thresholds.velocityStopThreshold;
         }
 
         private bool IsSettledForSync()
@@ -1470,7 +1413,7 @@ namespace PurrNet
 
         private bool IsSettledState(Vector3 linearVelocity, Vector3 angularVelocity)
         {
-            float threshold = Mathf.Max(0f, _velocityStopThreshold);
+            float threshold = Mathf.Max(0f, _thresholds.velocityStopThreshold);
             float thresholdSqr = threshold * threshold;
             return linearVelocity.sqrMagnitude < thresholdSqr
                 && angularVelocity.sqrMagnitude < thresholdSqr;
@@ -1499,7 +1442,7 @@ namespace PurrNet
             if (!hasBody)
                 return;
 
-            if (!IsController(_ownerAuth) || !isActiveAndEnabled)
+            if (!IsController(_authority.ownerAuth) || !isActiveAndEnabled)
                 return;
 
             var settings = GetCurrentSettings();
@@ -1624,7 +1567,7 @@ namespace PurrNet
             if (!isSpawned || !hasBody)
                 return;
 
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 AddBodyForce(force, mode);
             else if (isActiveAndEnabled)
                 BroadcastForce(new AppliedForce { force = force, mode = mode });
@@ -1635,7 +1578,7 @@ namespace PurrNet
             if (!isSpawned || !hasBody)
                 return;
 
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 AddBodyForceAtPosition(force, position, mode);
             else if (isActiveAndEnabled)
                 BroadcastForce(EncodeForceAtPosition(force, position, mode));
@@ -1646,7 +1589,7 @@ namespace PurrNet
             if (!isSpawned || !hasBody)
                 return;
 
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 AddBodyTorque(torque, mode);
             else if (isActiveAndEnabled)
                 BroadcastForce(new AppliedForce { force = torque, mode = mode, isTorque = true });
@@ -1666,7 +1609,7 @@ namespace PurrNet
 
             ApplyLocalTeleport(position, rotation);
 
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
             {
                 if (isActiveAndEnabled)
                     BroadcastTeleport();
@@ -1782,7 +1725,7 @@ namespace PurrNet
             if (!isSpawned)
                 return;
 
-            if (!IsController(_ownerAuth))
+            if (!IsController(_authority.ownerAuth))
             {
                 PurrLogger.LogWarning($"ForceSyncFor called on {gameObject.name} from a non-controller. Ignored.", this);
                 return;
@@ -1834,7 +1777,7 @@ namespace PurrNet
         [TargetRpc(channel: Channel.ReliableOrdered, deltaPacked: true)]
         private void SendInitialStateToObserver(PlayerID player, RigidbodyStateData data, RigidbodySettingsData settings)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             if (!hasBody)
@@ -1868,7 +1811,7 @@ namespace PurrNet
         [TargetRpc(channel: Channel.ReliableOrdered, deltaPacked: true)]
         private void SendHandoffState(PlayerID player, RigidbodyStateData data)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             if (!hasBody)
@@ -1903,7 +1846,7 @@ namespace PurrNet
         [ObserversRpc(channel: Channel.Unreliable, deltaPacked: true, runLocally: true)]
         private void SyncState(RigidbodyStateData data)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             PushSnapshot(data);
@@ -1919,7 +1862,7 @@ namespace PurrNet
         [ObserversRpc(channel: Channel.ReliableOrdered, deltaPacked: true, runLocally: true)]
         private void SyncReliableState(RigidbodyStateData data)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             PushSnapshot(data);
@@ -1952,7 +1895,7 @@ namespace PurrNet
 
         private void ReceiveTeleport(in RigidbodyTeleportData data)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             if (!hasBody)
@@ -2019,7 +1962,7 @@ namespace PurrNet
 
         private void SyncSettings_Internal(RigidbodySettingsData data)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             if (!hasBody)
@@ -2031,7 +1974,7 @@ namespace PurrNet
         [ServerRpc(requireOwnership: false, deltaPacked: true)]
         private void RequestTeleport(CompressedVector3 position, double3 absolutePosition, RigidbodyPositionFrame frame, PackedQuaternion rotation)
         {
-            if (_ownerAuth && owner.HasValue)
+            if (_authority.ownerAuth && owner.HasValue)
             {
                 // position stays in the peer-agnostic wire frame; the owner converts it.
                 ForwardTeleportRequest(owner.Value, position, absolutePosition, frame, rotation);
@@ -2115,7 +2058,7 @@ namespace PurrNet
 
         private void SyncForceSyncWindow_Internal(float seconds)
         {
-            if (IsController(_ownerAuth))
+            if (IsController(_authority.ownerAuth))
                 return;
 
             OpenForceSyncWindowLocal(seconds);

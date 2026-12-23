@@ -15,7 +15,7 @@ namespace PurrNet
             if (!_debugGizmos || !hasBody)
                 return;
 
-            bool amIController = isSpawned && IsController(_ownerAuth);
+            bool amIController = isSpawned && IsController(_authority.ownerAuth);
 
             Gizmos.color = amIController ? Color.green : Color.cyan;
             Gizmos.DrawWireSphere(bodyPosition, 0.2f);
@@ -46,7 +46,7 @@ namespace PurrNet
 
         private void OnDrawGizmosSelected()
         {
-            if (!hasBody || !isSpawned || IsController(_ownerAuth))
+            if (!hasBody || !isSpawned || IsController(_authority.ownerAuth))
                 return;
 
             if (!TryToWorldPosition(_playback.diagnostics.prePredictionTarget, _target.parent, _target.positionFrame,
@@ -60,7 +60,7 @@ namespace PurrNet
             Gizmos.color = Color.magenta;
             Gizmos.DrawWireSphere(worldTargetPos, 0.15f);
 
-            if (_predictionFactor > 0f)
+            if (_smoothing.predictionFactor > 0f)
             {
                 Gizmos.color = Color.magenta;
                 Gizmos.DrawLine(worldPrePred, worldTargetPos);
@@ -95,7 +95,7 @@ namespace PurrNet
 
             screenPos.y = Screen.height - screenPos.y;
 
-            bool amIController = IsController(_ownerAuth);
+            bool amIController = IsController(_authority.ownerAuth);
             bool targetAvailable = TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos);
             float posError = targetAvailable ? GetPositionError(worldTargetPos) : 0f;
             float rotError = targetAvailable ? Quaternion.Angle(bodyRotation, NormalizeQuaternion(ToWorldRotation(_target.rotation, _target.parent))) : 0f;
@@ -106,7 +106,7 @@ namespace PurrNet
             float ratio = 0f;
             if (!amIController)
             {
-                float range = Mathf.Max(_correctionRange, 0.01f);
+                float range = Mathf.Max(_spring.correctionRange, 0.01f);
                 ratio = Mathf.Clamp01(posError / range);
             }
 
@@ -114,11 +114,11 @@ namespace PurrNet
             string frame = _parentBinding.soft && _parentBinding.soft.isSpawned
                 ? $"Soft->{_parentBinding.soft.name}"
                 : syncParentInstance ? $"Parent->{syncParentInstance.name}"
-                : _space == RigidbodyTransformSpace.Local ? "Local" : "World";
+                : _authority.space == RigidbodyTransformSpace.Local ? "Local" : "World";
 
             string info = $"<b>{GetType().Name}</b>\n" +
                           $"Server: {isServer} | Controller: {amIController}\n" +
-                          $"OwnerAuth: {_ownerAuth}\n" +
+                          $"OwnerAuth: {_authority.ownerAuth}\n" +
                           $"Owner: {(owner.HasValue ? owner.Value.ToString() : "none")}\n" +
                           $"Frame: {frame}\n" +
                           $"---\n" +
@@ -132,7 +132,7 @@ namespace PurrNet
                           $"Sample: {_playback.diagnostics.FormatMode()}\n" +
                           $"Span: {bufferSpan:F3}s\n" +
                           $"Delay: {interpolationDelay:F3}s\n" +
-                          $"Predict: {_predictionFactor:F2}\n" +
+                          $"Predict: {_smoothing.predictionFactor:F2}\n" +
                           $"PredOffset: {_playback.diagnostics.predictionOffset:F3}m";
 
             GUIStyle style = new GUIStyle(GUI.skin.label)

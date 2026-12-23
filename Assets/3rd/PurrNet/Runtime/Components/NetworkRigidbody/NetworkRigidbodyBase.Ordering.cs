@@ -18,7 +18,7 @@ namespace PurrNet
 
         private bool IsCurrentControllerSender(in RPCInfo info)
         {
-            return _ownerAuth
+            return _authority.ownerAuth
                    && hasConnectedOwner
                    && owner.HasValue
                    && info.sender == owner.Value;
@@ -47,14 +47,14 @@ namespace PurrNet
         private RigidbodyStateData CaptureServerAuthorityAnchor()
         {
             // Auto-ownership can change before OnSpawned initializes the interpolation target.
-            return !isFullySpawned || IsController(_ownerAuth)
+            return !isFullySpawned || IsController(_authority.ownerAuth)
                 ? CaptureCurrentState()
                 : CaptureTargetState();
         }
 
         private void BroadcastServerAuthorityTransition(PlayerID? primaryTarget, PlayerID? secondaryTarget)
         {
-            if (!isServer || !_ownerAuth || !isSpawned || !hasBody)
+            if (!isServer || !_authority.ownerAuth || !isSpawned || !hasBody)
                 return;
 
             if (!_ordering.TryBeginAuthority(connectedController))

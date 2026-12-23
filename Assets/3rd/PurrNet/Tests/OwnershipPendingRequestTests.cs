@@ -69,7 +69,7 @@ namespace PurrNet.Tests
                     if (probe.isSpawned)
                         hierarchy.ManualDespawn(probe);
                     probe.ResetIdentity();
-                    Object.Destroy(probe.gameObject);
+                    Object.DestroyImmediate(probe.gameObject);
                 }
                 _spawned.Clear();
                 if (_manager.isClient)

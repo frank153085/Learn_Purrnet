@@ -169,7 +169,7 @@ namespace PurrNet
             string localId = localPlayer.HasValue ? localPlayer.Value.ToString() : "<null>";
             string positionTransformName = _positionTransform?.GetType().FullName ?? "<null>";
             string parentName = parent ? parent.name : "<null>";
-            return $"object={name} scene={sceneId} networkId={networkId} objectId={objectId} owner={ownerId} local={localId} server={isServer} controller={IsController(_ownerAuth)} ownerAuth={_ownerAuth} parent={parentName} softParent={isSoftParent} positionTransform={positionTransformName} frame={Time.frameCount} fixedTime={Time.fixedTime:F3}";
+            return $"object={name} scene={sceneId} networkId={networkId} objectId={objectId} owner={ownerId} local={localId} server={isServer} controller={IsController(_authority.ownerAuth)} ownerAuth={_authority.ownerAuth} parent={parentName} softParent={isSoftParent} positionTransform={positionTransformName} frame={Time.frameCount} fixedTime={Time.fixedTime:F3}";
         }
 
         internal string GetCurrentRigidbodyState()

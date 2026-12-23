@@ -18,7 +18,7 @@
 
 ## 第四轮分阶段实施计划
 
-**阶段 0 至 6 已完成，阶段 7 进行中。** 已验证 18/22，采用 16，保留原实现 2，待验证 4。已单独修复 ByteData.Duplicate 切片偏移。见[第四轮验收记录](./purrnet-round4-validation.md)。
+**阶段 0 至 7 已完成，阶段 8 组合复验中。** 已验证 22/22，采用 20，保留原实现 2。已单独修复 ByteData.Duplicate 切片偏移。见[第四轮验收记录](./purrnet-round4-validation.md)。
 
 先用资源索引和统计计时验证组合能否减少跨类写入，再稳定底层编码、传输和管理器。这样排查对象回池或控制权交接时，可以分别核对消息、连接和身份状态。各阶段按表中顺序验证，回退只涉及出错的改动和依赖它的后续改动。
 
@@ -31,7 +31,7 @@
 | 4 管理器与玩家（3） | `RawNetManager`、`NetworkManager` 分开验证，再做 `PlayersManager` | 区分两种管理器各自的订阅与 Tick 规则。覆盖离线换层、[监听失败后晋升](../Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs#L448)、旧连接迟到和凭据恢复。复跑阶段 1 的统计与阶段 2 的同帧发送。 | 分别恢复精简管理器绑定、完整管理器绑定或玩家索引。保留通过验证的传输实现。 |
 | 5 身份、退场与归属（3） | `NetworkIdentity` → `HierarchyV2` → `GlobalOwnershipModule`，串行 | 每步复跑回池、退场和异常重试。核对[授权和转移在首次回调前更新整批索引，移除按对象处理](../Assets/3rd/PurrNet/Tests/NetworkIdentityOwnershipTests.cs#L240)。核对生成后的模块编号、空槽和派生回调。 | 身份状态、退场通知和待处理归属请求分别留存对照点。联动异常按依赖逆序撤回。 |
 | 6 变换同步（已采用 3/3） | `NTUnreliableSendStream` → `NetworkTransformModule` → `NetworkTransform`，串行 | 已核对[双端退场、晋升和迟到确认](../Assets/3rd/PurrNet/Tests/NetworkTransformRegistrationTests.cs#L42)。已验证交接、丢包修复、样本归还和逐观察者消息。组件配置和仓库预制体已同步迁移。 | 配置与运行时交接分开验证。槽位、数组和确认窗口若互相依赖，按相反顺序恢复到最近通过点。 |
-| 7 物理与动画（4） | 两路分别为 `NetworkRigidbodyBase` → `RollbackModule` 和 `NetworkBones` → `NetworkAnimator` | 分别验证 2D、3D 校正与恢复，回滚命中次序与去重，骨骼重建、动画触发与控制器替换。合并后复跑父子关系变化、控制权转移和回池重生。 | 刚体配置和校正分别回退。回滚索引、骨骼缓冲、动画动作队列各自保留独立对照。 |
+| 7 物理与动画（已采用 4/4） | 两路分别为 `NetworkRigidbodyBase` → `RollbackModule` 和 `NetworkBones` → `NetworkAnimator` | 已验证 2D、3D 校正与恢复，回滚命中次序与去重，骨骼重建、动画触发与控制器替换。合并后复跑父子关系变化、控制权转移和回池重生。 | 刚体配置和校正分别回退。回滚索引、骨骼缓冲、动画动作队列各自保留独立对照。 |
 | 8 综合复验 | 汇总全部 22 个类 | 从启动、生成、重连、控制权交接到回池和停机运行连续场景。重跑完整测试、编译组合、资源检查和性能对照。无论是否迁移配置，都要在隔离环境复验 PurrDiction 预测帧的同帧发送和补帧后的单次校正。 | 如组合后出现差异，按阶段留存的对照点定位首个变化，撤回相关实现和依赖改动，重跑受影响场景。 |
 
 ### 阶段 0 先固定哪些行为

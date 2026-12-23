@@ -79,9 +79,9 @@ namespace PurrNet
                 ref var diagnostics = ref body._playback.diagnostics;
                 diagnostics.prePredictionTarget = target.position;
 
-                if (body._predictionFactor > 0f)
+                if (body._smoothing.predictionFactor > 0f)
                 {
-                    float compensation = body.interpolationDelay * body._predictionFactor;
+                    float compensation = body.interpolationDelay * body._smoothing.predictionFactor;
                     target.position += ToD3(target.linearVelocity * compensation);
                     diagnostics.predictionOffset = compensation;
                 }
@@ -123,7 +123,7 @@ namespace PurrNet
                 if (renderTime >= newest.time)
                 {
                     float overshoot = (float)(renderTime - newest.time);
-                    float maxExtrapolation = Mathf.Max(0f, body._maxExtrapolationDuration);
+                    float maxExtrapolation = Mathf.Max(0f, body._smoothing.maxExtrapolationDuration);
                     float extrapolationTime = Mathf.Min(overshoot, maxExtrapolation);
                     bool clamped = overshoot > maxExtrapolation;
 

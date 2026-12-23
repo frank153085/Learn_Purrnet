@@ -61,7 +61,7 @@ namespace PurrNet.Tests
                     _root.onPhase = null;
                     _root.onChange = null;
                     _root.ResetIdentity();
-                    Object.Destroy(_root.gameObject);
+                    Object.DestroyImmediate(_root.gameObject);
                 }
                 if (_manager.isClient)
                     _manager.StopClient();

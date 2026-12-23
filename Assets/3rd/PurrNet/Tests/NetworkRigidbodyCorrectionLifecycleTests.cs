@@ -52,10 +52,10 @@ namespace PurrNet.Tests
             if (_receiver is NetworkRigidbody2D sync2D)
                 sync2D.onTeleportCorrection += _ => RecordTeleport(((Rigidbody2D)_data.body).position.x);
 #endif
-            Configure("_stallRecoveryDelay", 2f * Time.fixedDeltaTime);
-            Configure("_hardSnapOnStall", true);
-            Configure("_settledSnapPositionError", 0.125f);
-            Configure("_acceptableRotationError", 1f);
+            Configure("_recovery.stallRecoveryDelay", 2f * Time.fixedDeltaTime);
+            Configure("_recovery.hardSnapOnStall", true);
+            Configure("_recovery.settledSnapPositionError", 0.125f);
+            Configure("_snap.acceptableRotationError", 1f);
         }
 
         [TearDown]
@@ -67,8 +67,14 @@ namespace PurrNet.Tests
             _positionAtTeleport = x;
         }
 
-        private void Configure(string field, object value) =>
-            typeof(NetworkRigidbodyBase).GetField(field, Flags).SetValue(_receiver, value);
+        private void Configure(string path, object value)
+        {
+            int separator = path.IndexOf('.');
+            var field = typeof(NetworkRigidbodyBase).GetField(path.Substring(0, separator), Flags);
+            var group = field.GetValue(_receiver);
+            group.GetType().GetField(path.Substring(separator + 1)).SetValue(group, value);
+            field.SetValue(_receiver, group);
+        }
 
         // Exercise the receiver with a fixed sequence of samples, without advancing the physics world.
         private Check Bind(string method) => (Check)Delegate.CreateDelegate(
@@ -86,7 +92,7 @@ namespace PurrNet.Tests
             _data.positionError = 0f;
             _data.rotationError += 0.001f;
             Assert.IsFalse(resting(in _data));
-            Configure("_acceptableRotationError", -1f);
+            Configure("_snap.acceptableRotationError", -1f);
             Assert.IsTrue(resting(in _data));
             _data.useKinematicRotation = true;
             Assert.IsFalse(resting(in _data));
