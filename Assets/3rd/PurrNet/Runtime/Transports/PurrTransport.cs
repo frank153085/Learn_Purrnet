@@ -620,18 +620,17 @@ namespace PurrNet.Transports
 
         public override ITransport transport => this;
 
-        private bool _isPipeMode;
-        private int _pipeConnId;
+        [NonSerialized] private PipeSession _pipe;
 
         /// <summary>
         /// This client's connection ID on the relay (pipe mode only).
         /// </summary>
-        public int pipeConnId => _pipeConnId;
+        public int pipeConnId => _pipe.connectionId;
 
         /// <summary>
         /// Whether this transport is connected in pipe mode.
         /// </summary>
-        public bool isPipeMode => _isPipeMode;
+        public bool isPipeMode => _pipe.active;
 
         /// <summary>
         /// Data received from a pipe peer. Args: senderConnId, data.
@@ -791,7 +790,7 @@ namespace PurrNet.Transports
                     return "P2P (WebRTC)";
                 if (_clientNat.direct && _clientNat.hostPeer != null)
                     return $"P2P {_clientNat.hostPeer} (UDP)";
-                if (_isPipeMode)
+                if (isPipeMode)
                     return $"Pipe relay ({protocol})";
                 var relay = string.IsNullOrEmpty(_region) ? "Relay" : $"Relay {_region}";
                 return $"{relay} ({protocol})";
@@ -873,8 +872,8 @@ namespace PurrNet.Transports
         internal override bool isFinishingConnection => clientSessionLink == SessionLink.Resolving;
 
         /// <summary>NAT punching is only relevant on the (non-pipe) UDP transport.</summary>
-        private bool clientNatEnabled => _isUsingUDP && !_isPipeMode && _clientChannel.udp?.NatPunchEnabled == true;
-        private bool serverNatEnabled => _isUsingUDP && !_isPipeMode && _hostChannel.udp?.NatPunchEnabled == true;
+        private bool clientNatEnabled => _isUsingUDP && !isPipeMode && _clientChannel.udp?.NatPunchEnabled == true;
+        private bool serverNatEnabled => _isUsingUDP && !isPipeMode && _hostChannel.udp?.NatPunchEnabled == true;
 
         private void ResolveHostConn(int connId, bool direct)
         {
@@ -1125,7 +1124,7 @@ namespace PurrNet.Transports
 
         private void OnClientOrPipeConnectedUDP(NetPeer peer)
         {
-            if (_isPipeMode)
+            if (isPipeMode)
             {
                 OnPipeConnected();
                 return;
@@ -1151,7 +1150,7 @@ namespace PurrNet.Transports
 
         private void OnClientOrPipeDisconnectedUDP(NetPeer peer, DisconnectInfo info)
         {
-            if (_isPipeMode)
+            if (isPipeMode)
             {
                 OnPipeDisconnectedUDP();
                 return;
@@ -1175,7 +1174,7 @@ namespace PurrNet.Transports
         private void OnClientOrPipeDataUDP(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliveryMethod)
         {
             var data = reader.GetRemainingBytesSegment();
-            if (_isPipeMode)
+            if (isPipeMode)
             {
                 OnPipeData(data);
                 return;
@@ -1718,10 +1717,10 @@ namespace PurrNet.Transports
             }
             try
             {
-                if (_isPipeMode && clientState != ConnectionState.Disconnected)
+                if (isPipeMode && clientState != ConnectionState.Disconnected)
                     DisconnectPipe();
 
-                _isPipeMode = true;
+                _pipe.Begin();
                 clientState = ConnectionState.Connecting;
 
                 var token = new CancellationTokenSource();
@@ -1766,50 +1765,14 @@ namespace PurrNet.Transports
                 _clientChannel.web.Send(data);
         }
 
-        private void OnPipeData(ArraySegment<byte> data)
-        {
-            if (data.Array == null || data.Count == 0)
-                return;
-
-            if (clientState != ConnectionState.Connected)
-            {
-                var type = (SERVER_PACKET_TYPE)data.Array[data.Offset];
-
-                if (type == SERVER_PACKET_TYPE.SERVER_PIPE_AUTHENTICATED && data.Count >= 5)
-                {
-                    _pipeConnId = data.Array[data.Offset + 1]
-                                | data.Array[data.Offset + 2] << 8
-                                | data.Array[data.Offset + 3] << 16
-                                | data.Array[data.Offset + 4] << 24;
-
-                    clientState = ConnectionState.Connected;
-                    onConnected?.Invoke(new Connection(_pipeConnId), false);
-                }
-                else if (type == SERVER_PACKET_TYPE.SERVER_AUTHENTICATION_FAILED)
-                {
-                    DisconnectPipe();
-                }
-            }
-            else
-            {
-                if (data.Count < 5) return;
-
-                int senderConnId = data.Array[data.Offset]
-                                 | data.Array[data.Offset + 1] << 8
-                                 | data.Array[data.Offset + 2] << 16
-                                 | data.Array[data.Offset + 3] << 24;
-
-                var payload = new ByteData(data.Array, data.Offset + 4, data.Count - 4);
-                onPipeDataReceived?.Invoke(senderConnId, payload);
-            }
-        }
+        private void OnPipeData(ArraySegment<byte> data) => _pipe.Receive(this, data);
 
         private void OnPipeDisconnected()
         {
             if (clientState != ConnectionState.Disconnected)
             {
                 clientState = ConnectionState.Disconnecting;
-                onDisconnected?.Invoke(new Connection(_pipeConnId), DisconnectReason.ServerRequest, false);
+                onDisconnected?.Invoke(new Connection(pipeConnId), DisconnectReason.ServerRequest, false);
                 clientState = ConnectionState.Disconnected;
             }
         }
@@ -1824,7 +1787,7 @@ namespace PurrNet.Transports
         /// </summary>
         public void SendPipeData(int targetConnId, ByteData data, Channel channel = Channel.ReliableOrdered)
         {
-            if (!_isPipeMode || clientState != ConnectionState.Connected)
+            if (!isPipeMode || clientState != ConnectionState.Connected)
                 return;
 
             _packer.ResetPositionAndMode(false);
@@ -1854,8 +1817,7 @@ namespace PurrNet.Transports
         public void DisconnectPipe()
         {
             if (consensus) return;
-            _isPipeMode = false;
-            _pipeConnId = 0;
+            _pipe.Reset();
 
             _relay.CancelRequests(false);
 

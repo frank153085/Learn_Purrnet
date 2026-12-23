@@ -69,9 +69,9 @@ namespace PurrNet.Transports
             }
         }
 
-        public IReadOnlyList<Connection> connections => _connections;
+        public IReadOnlyList<Connection> connections => _serverConnections.connections;
 
-        public IReadOnlyDictionary<Connection, PeerInfo> peers => _peers;
+        public IReadOnlyDictionary<Connection, PeerInfo> peers => _serverConnections.peers;
 
         /// <summary>
         /// Toggles LiteNetLib's socket-level statistics on both the client and server managers.
@@ -103,12 +103,7 @@ namespace PurrNet.Transports
 
         public ConnectionState listenerState { get; private set; } = ConnectionState.Disconnected;
 
-        readonly List<Connection> _connections = new List<Connection>();
-
-        readonly Dictionary<Connection, PeerInfo> _peers = new Dictionary<Connection, PeerInfo>();
-        readonly Dictionary<NetPeer, Connection> _peerToConnection = new Dictionary<NetPeer, Connection>();
-        readonly Dictionary<Connection, NetPeer> _connectionToPeer = new Dictionary<Connection, NetPeer>();
-        private int _nextConnectionId = 1;
+        [System.NonSerialized] private UDPServerConnections _serverConnections = UDPServerConnections.Create();
 
         public override bool isSupported => Application.platform != RuntimePlatform.WebGLPlayer;
 
@@ -128,7 +123,7 @@ namespace PurrNet.Transports
         {
             if (asServer)
             {
-                if (_connectionToPeer.TryGetValue(target, out var peer) && peer != null)
+                if (_serverConnections.TryGetPeer(target, out var peer) && peer != null)
                     return peer.GetMaxSinglePacketSize(ToDeliveryMethod(channel));
                 return 1024;
             }
@@ -142,7 +137,7 @@ namespace PurrNet.Transports
         public int GetRoundTripTime(Connection conn, bool asServer)
         {
             if (asServer)
-                return _connectionToPeer.TryGetValue(conn, out var peer) ? GetRoundTripTime(peer) : -1;
+                return _serverConnections.TryGetPeer(conn, out var peer) ? GetRoundTripTime(peer) : -1;
 
             return GetRoundTripTime(_client?.FirstPeer);
         }
@@ -239,7 +234,7 @@ namespace PurrNet.Transports
 
         private void OnServerData(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliverymethod)
         {
-            if (!_peerToConnection.TryGetValue(peer, out var conn))
+            if (!_serverConnections.TryGetConnection(peer, out var conn))
                 return;
 
             var data = new ByteData(reader.RawData, reader.UserDataOffset, reader.UserDataSize);
@@ -279,7 +274,7 @@ namespace PurrNet.Transports
         public bool TryGetPeerMigrationEndpoint(Connection connection, out PeerMigrationEndpoint endpoint)
         {
             // Every peer listens on the configured port once it hosts.
-            if (_connectionToPeer.TryGetValue(connection, out var peer) && peer != null)
+            if (_serverConnections.TryGetPeer(connection, out var peer) && peer != null)
             {
                 endpoint = new PeerMigrationEndpoint(peer.Address.ToString(), _serverPort);
                 return true;
@@ -358,20 +353,8 @@ namespace PurrNet.Transports
 
         private void OnServerDisconnected(NetPeer peer, DisconnectInfo disconnectinfo)
         {
-            if (!_peerToConnection.TryGetValue(peer, out var conn))
+            if (!_serverConnections.TryRemove(peer, out var conn))
                 return;
-
-            for (int i = 0; i < _connections.Count; i++)
-            {
-                if (_connections[i] == conn)
-                {
-                    _peers.Remove(conn);
-                    _connectionToPeer.Remove(conn);
-                    _peerToConnection.Remove(peer);
-                    _connections.RemoveAt(i);
-                    break;
-                }
-            }
 
             var reason = disconnectinfo.Reason switch
             {
@@ -385,13 +368,7 @@ namespace PurrNet.Transports
 
         private void OnServerConnected(NetPeer peer)
         {
-            var conn = new Connection(_nextConnectionId++);
-
-            _peerToConnection[peer] = conn;
-            _connectionToPeer[conn] = peer;
-            _peers[conn] = PeerInfo.Generate(peer);
-
-            _connections.Add(conn);
+            var conn = _serverConnections.Add(peer);
             onConnected?.Invoke(conn, true);
         }
 
@@ -506,11 +483,7 @@ namespace PurrNet.Transports
                 listenerState = ConnectionState.Disconnected;
                 TriggerConnectionStateEvent(true);
 
-                _peerToConnection.Clear();
-                _connectionToPeer.Clear();
-                _peers.Clear();
-                _connections.Clear();
-                _nextConnectionId = 1;
+                _serverConnections.Clear();
             }
         }
 
@@ -534,7 +507,7 @@ namespace PurrNet.Transports
                 return;
 
             var deliveryMethod = ToDeliveryMethod(method);
-            _connectionToPeer.TryGetValue(target, out var peer);
+            _serverConnections.TryGetPeer(target, out var peer);
             peer?.Send(data.data, data.offset, data.length, deliveryMethod);
             RaiseDataSent(target, data, true);
         }
@@ -556,7 +529,7 @@ namespace PurrNet.Transports
                 if (listenerState is not ConnectionState.Connected)
                     return false;
 
-                if (_connectionToPeer.TryGetValue(conn, out var peer))
+                if (_serverConnections.TryGetPeer(conn, out var peer))
                     peer.FlushSends();
                 return true;
             }
@@ -570,7 +543,7 @@ namespace PurrNet.Transports
 
         public void CloseConnection(Connection conn)
         {
-            _connectionToPeer.TryGetValue(conn, out var peer);
+            _serverConnections.TryGetPeer(conn, out var peer);
             peer?.Disconnect();
         }
 
@@ -595,11 +568,7 @@ namespace PurrNet.Transports
             TriggerConnectionStateEvent(true);
             TriggerConnectionStateEvent(false);
 
-            _peerToConnection.Clear();
-            _connectionToPeer.Clear();
-            _peers.Clear();
-            _connections.Clear();
-            _nextConnectionId = 1;
+            _serverConnections.Clear();
         }
 
         public void WriteNet(NetLogLevel level, string str, params object[] args)

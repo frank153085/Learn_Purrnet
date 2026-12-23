@@ -106,15 +106,7 @@ namespace PurrNet.Transports
         private SimpleWebServer _server;
         private SimpleWebClient _client;
 
-        // SimpleWebTransport has no ping/pong frames, so send a 1 byte marker every timeout/3 seconds and filter it out on receive
-        private const byte HEART_BEAT_MARKER = 0xFF;
-        private static readonly ArraySegment<byte> _heartbeat = new ArraySegment<byte>(new byte[] { HEART_BEAT_MARKER });
-        private static bool IsHeartbeat(ArraySegment<byte> data) => data.Count == 1 && data.Array[data.Offset] == HEART_BEAT_MARKER;
-
-        private float _lastHeartbeatSent;
-        private float _lastClientReceive;
-        private bool _clientTimedOut;
-        private bool _clientDisconnectRequested;
+        [NonSerialized] private WebTransportHeartbeat _heartbeat;
         private readonly HashSet<int> _timedOutConnections = new HashSet<int>();
 
         public bool shouldClientSendKeepAlive => true;
@@ -154,8 +146,7 @@ namespace PurrNet.Transports
             _client.onDisconnect += OnClientDisconnected;
             _client.onData += OnClientReceivedData;
             _client.onError += OnClientError;
-            _clientTimedOut = false;
-            _clientDisconnectRequested = false;
+            _heartbeat.BeginClient();
         }
 
         private void CleanupClient()
@@ -214,8 +205,7 @@ namespace PurrNet.Transports
 
         private void OnClientReceivedData(ArraySegment<byte> data)
         {
-            _lastClientReceive = Time.realtimeSinceStartup;
-            if (IsHeartbeat(data)) return;
+            if (!_heartbeat.AcceptClientPayload(data)) return;
 
             var byteData = new ByteData(data.Array, data.Offset, data.Count);
             onDataReceived?.Invoke(new Connection(0), byteData, false);
@@ -227,8 +217,7 @@ namespace PurrNet.Transports
                 return;
 
             var wasConnected = clientState == ConnectionState.Connected;
-            var reason = _clientTimedOut ? DisconnectReason.Timeout : DisconnectReason.ClientRequest;
-            _clientTimedOut = false;
+            var reason = _heartbeat.ConsumeDisconnectReason();
 
             // A browser close callback can arrive long after a timeout. Detach this
             // client so it cannot disconnect a subsequent connection or deliver stale data.
@@ -249,8 +238,7 @@ namespace PurrNet.Transports
         {
             if (IsTimeout(exception))
             {
-                if (!_clientDisconnectRequested)
-                    _clientTimedOut = true;
+                _heartbeat.RecordSocketTimeout();
                 return;
             }
 
@@ -273,8 +261,7 @@ namespace PurrNet.Transports
 
         private void OnClientConnected()
         {
-            _lastClientReceive = Time.realtimeSinceStartup;
-            _clientTimedOut = false;
+            _heartbeat.ClientConnected();
 
             clientState = ConnectionState.Connected;
             TriggerConnectionStateEvent(false);
@@ -300,22 +287,16 @@ namespace PurrNet.Transports
 
         private void SendHeartbeatsIfDue()
         {
-            if (_timeoutInSeconds <= 0f) return;
+            if (!_heartbeat.TryBeginHeartbeat(_timeoutInSeconds)) return;
 
-            float now = Time.realtimeSinceStartup;
-            if (now - _lastHeartbeatSent < _timeoutInSeconds / 3f) return;
-            _lastHeartbeatSent = now;
-
-            if (clientState == ConnectionState.Connected && !_clientDisconnectRequested)
-            {
-                _client.Send(_heartbeat);
-            }
+            if (_heartbeat.CanSendFromClient(clientState))
+                _client.Send(WebTransportHeartbeat.packet);
 
             if (listenerState == ConnectionState.Connected)
             {
                 for (int i = 0; i < _connections.Count; i++)
                 {
-                    _server.SendOne(_connections[i].connectionId, _heartbeat);
+                    _server.SendOne(_connections[i].connectionId, WebTransportHeartbeat.packet);
                 }
             }
         }
@@ -324,15 +305,11 @@ namespace PurrNet.Transports
         // so the receive timeout is enforced manually on all platforms
         private void CheckClientTimeout()
         {
-            if (_timeoutInSeconds <= 0f || _clientDisconnectRequested || clientState != ConnectionState.Connected)
-                return;
-
-            if (Time.realtimeSinceStartup - _lastClientReceive <= _timeoutInSeconds)
+            if (!_heartbeat.TryTimeOutClient(clientState, _timeoutInSeconds))
                 return;
 
             // WebSocket.close() starts a handshake; an unreachable peer may not
             // finish it promptly. Complete the transport disconnect now.
-            _clientTimedOut = true;
             _client.Disconnect();
             OnClientDisconnected();
         }
@@ -372,7 +349,7 @@ namespace PurrNet.Transports
 
         private void OnServerReceivedData(int clientId, ArraySegment<byte> data)
         {
-            if (IsHeartbeat(data)) return;
+            if (WebTransportHeartbeat.IsHeartbeat(data)) return;
 
             var byteData = new ByteData(data.Array, data.Offset, data.Count);
             var conn = new Connection(clientId);
@@ -490,8 +467,7 @@ namespace PurrNet.Transports
             if (clientState is ConnectionState.Disconnecting or ConnectionState.Disconnected)
                 return;
 
-            _clientDisconnectRequested = true;
-            _clientTimedOut = false;
+            _heartbeat.RequestClientDisconnect();
             _client.Disconnect();
             TriggerConnectionStateEvent(false);
         }
@@ -516,7 +492,7 @@ namespace PurrNet.Transports
 
         public void SendToServer(ByteData data, Channel method = Channel.ReliableOrdered)
         {
-            if (clientState != ConnectionState.Connected || _clientDisconnectRequested)
+            if (!_heartbeat.CanSendFromClient(clientState))
                 return;
 
             _client.Send(new ArraySegment<byte>(data.data, data.offset, data.length));

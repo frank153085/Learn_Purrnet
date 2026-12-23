@@ -102,6 +102,35 @@ Windows Mono Player 每轮对 16 个键写入 128 次，5 组交替测量。单�
 
 4 个原型均已运行，采用 3 个，位流恢复原版。初始运行时 308/308，候选版 313/313（含阶段 1 新增的 5 项调度内部测试），均含独立预测发送探针。对照用例仅适配私有测试接入点。8,149 条签名一致。与初始播放器对齐重跑完整消息，20 组共 446,453 条，完整记录 240,822,844 字节，内容校验相同。详见本机 `r4OriginalShared.xml`、`r4DispatchFinal.xml` 和 `R4Evidence/r4RpcTrace`。
 
-## 阶段 3 传输基线
+## 阶段 3 传输
 
 **已有问题，暂不改变行为。** [ByteData.Duplicate()](../Assets/3rd/PurrNet/Runtime/Transports/Interface/ITransport.cs#L54) 复制长度时从数组第 0 字节开始，忽略非零 `offset`。UDP 回环测试最初用它保存回调数据，期望 `07 00` 时得到 `00 07`。测试已改为在回调内复制 `data.span`，以便独立检查传输层实际提供的字节。修复通用复制方法会影响其他调用方，留在本轮行为保持重构之外。
+
+### 阶段 3 综合结论
+
+采用三项组合。下表的字段按显式序列化及其余实例字段分别计数。三个协作者均为内嵌值类型，未为每条消息创建会话对象。签名对照仍为 8,149 条一致，含 240 个序列化字段和 170 个 RPC。
+
+| 宿主 | 成员行数 | 序列化 / 其余字段 | 状态归属和恢复时机 |
+| --- | ---: | --- | --- |
+| [UDPTransport](../Assets/3rd/PurrNet/Runtime/Transports/UDPServerConnections.cs) | 555 → 525 | 7 / 13 → 7 / 9 | 四个集合及编号交给 UDPServerConnections。连接前建索引，离开前移除。停服先通知再原地清空，两个清理入口复用 Clear，保留外部持有的集合。 |
+| [WebTransport](../Assets/3rd/PurrNet/Runtime/Transports/WebTransportHeartbeat.cs) | 457 → 435 | 11 / 11 → 11 / 8 | 两个时钟及两个关闭标记合并为两个时间戳和一个可空原因。超时仅消费一次，主动关闭一直阻止发送，建立新客户端时恢复。共享发包时钟跨客户端重建保留。 |
+| [PurrTransport](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.PipeSession.cs) | 1,688 → 1,650 | 12 / 20 → 12 / 19 | PipeSession 独占模式和认证 ID，统一读取小端 ID、校验长度和投递切片。被动断线保留 ID，主动关闭先清会话再关通道。状态回调可同步关闭并影响随后通知的 ID。 |
+
+**回归。** 与阶段 2 的 `4c5ed6b` 比较，加入 20 项用例后双方均 333/333，无跳过。分步 UDP、Web、Pipe 均通过当时的 331 项。品控发现初版测试只直接进入收包入口，后补两项从 ConnectAsPipe 启动并绑定本地 UDP 端口的模式切换测试，在两端版本重跑。覆盖以下路径。
+
+- [UDP 回环](../Assets/3rd/PurrNet/Tests/UDPTransportLifecycleTests.cs)在手动和线程模式分别连接三次，核对非零偏移、双向字节、事件内索引、重复关闭、重新监听后迟到的旧 Peer 和通道值。
+- [Web 回调](../Assets/3rd/PurrNet/Tests/WebTransportLifecycleTests.cs)通过实际 SimpleWeb 委托投递心跳、超时和关闭，在断线回调内重建客户端。没有建立真实的 WebSocket 网络会话。
+- [Pipe 认证](../Assets/3rd/PurrNet/Tests/PurrTransportPipeTests.cs)使用本地端口和注入的中继帧，覆盖短帧、拒绝、主动与被动断开、认证回调重入和原数组切片。没有连接外部中继或运行真实 WebRTC 协商、浏览器联调。
+- 对齐初始 `098fe5f` 播放器复验 20 组同步场景。正式 405,359 包、212,864,500 字节。含预热的完整记录 240,822,844 字节及逐观察者顺序一致。该对照验证上层同步输出，真实 UDP 收发由独立回环用例覆盖。
+
+**性能。** Windows Mono，每轮 256 次操作，预热 300 轮，采样 3,000 轮。分别交替测 5 组，Pipe 复测和集成对照各 7 组。表内为阶段 2 与阶段 3 最终版的每轮微秒数。各组校验和一致，线程分配计数均为零，该 Mono 计数器单独不足以证明零分配。
+
+| 负载 | 中位耗时 | P95 |
+| --- | ---: | ---: |
+| UDP 真实连接与缺失连接交替查询 MTU、往返时间及映射 | 11.4 → 11.4 | 12.1 → 12.4 |
+| Web 客户端收包及超时检查 | 17.4 → 18.0 | 17.9 → 18.2 |
+| Pipe 已认证数据帧解析与回调 | 4.0 → 3.9 | 4.0 → 3.9 |
+
+UDP 单项 P95 首测 +6.78%、复测 −4.96%。Web 单项中位 +2.87%、P95 +3.35%。Pipe 首测 +5.13% / +25%，原候选复测为 +2.5% / +7.5%。对收包入口请求内联后两项均为 −2.5%，采用内联版。原始记录在本机 `R4Evidence` 下的 `udpAB`、`udpAgain`、`webAB`、`pipeAB`、`pipeRepeated`、`pipeInline`、`transportInline` 和 `r4TransportTrace`。测试记录为 `r4TransportBaseFinal.xml` 和 `r4TransportFinal.xml`。
+
+**仍然较大的宿主。** PurrTransport 仍有 31 个字段。12 个是资源配置，另有双端通道、中继房间、NAT、WebRTC 及 Pipe 等已有独立组件。UDP 模式和中继端点由两端选路与 NAT 共用，在线名单由中继、直连和离线流程共同更新。再按发送端拆开会产生两份可写状态。暂保留统一路由与通知入口，后续若调整配置需单独复验 PurrDiction 场景和 Inspector。

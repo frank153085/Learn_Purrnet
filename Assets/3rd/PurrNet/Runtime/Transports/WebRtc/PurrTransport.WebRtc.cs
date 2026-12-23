@@ -39,7 +39,7 @@ namespace PurrNet.Transports
             set => _webRtcStunServer = value;
         }
 
-        private bool webRtcP2PAvailable => attemptDirectConnection && !_isPipeMode && !isPinging &&
+        private bool webRtcP2PAvailable => attemptDirectConnection && !isPipeMode && !isPinging &&
             (PurrWebClient.supportsPeerConnections || PurrWebRtcPeerProvider.nativeFactory != null);
 
         private WebRtcSessions _webRtc;

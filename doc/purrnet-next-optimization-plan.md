@@ -18,7 +18,7 @@
 
 ## 第四轮分阶段实施计划
 
-**阶段 0 至 2 已完成，阶段 3 进行中。** 已验证 6/22，采用 5，验证后保留原实现 1，待验证 16。见[第四轮验收记录](./purrnet-round4-validation.md)。下表是交付顺序。每个类的具体拆分点和对照场景见后文六组原型提案。
+**阶段 0 至 3 已完成，阶段 4 进行中。** 已验证 9/22，采用 8，验证后保留原实现 1，待验证 13。见[第四轮验收记录](./purrnet-round4-validation.md)。下表是交付顺序。每个类的具体拆分点和对照场景见后文六组原型提案。
 
 先用资源索引和统计计时验证组合能否减少跨类写入，再稳定底层编码、传输和管理器。这样排查对象回池或控制权交接时，可以分别核对消息、连接和身份状态。各阶段按表中顺序验证，回退只涉及出错的改动和依赖它的后续改动。
 
@@ -27,7 +27,7 @@
 | 0 建立对照 | 无生产代码改动 | 固定 `098fe5f`、Unity 版本、编译符号、资源副本和输入。重跑全套测试，保存逐观察者消息、事件顺序及性能波动。先复现下文三项回归用例。 | 测试或数据不能稳定复现时先修正对照，暂缓受影响的原型。 |
 | 1 资源与统计（2） | `NetworkAssets`、`StatisticsManager` 可并行 | 用重复 ID 和资源重载验证索引一致性。另测 Host 两种启动顺序、采样窗口和恢复计时。先评估运行时组合，再单独试验资源生成配置。 | 索引、生成配置和采样计时分开验证。配置失败可保留已通过的索引。 |
 | 2 编码与消息（4） | 先 `BitPacker`，再分两路验证 `DeltaModule` 和 `RPCBatch` → `RPCModule` | 用新旧读写器交叉读写相同输入。检查非对齐边界、槽位复用、批次重入和同帧发送。拆分后仍须经过真实批次，保留[本地嵌套投递断言](../Assets/3rd/PurrNet/Tests/RPCBatchDeliveryTests.cs#L150)。 | 游标、差量索引可分别撤回。批次布局若影响调度，先撤调度再撤布局。 |
-| 3 传输（3） | `UDPTransport`、`WebTransport` 分别验证，再做 `PurrTransport` | 用本地双端核对连接查询、重复关闭、超时与回调内重连。核对 [PurrTransport 使用的通道映射](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1622)、短帧和认证次序。复跑统计订阅。 | 按传输实现分别撤回。共用通道映射有差异时先恢复映射并重测依赖方。 |
+| 3 传输（3） | `UDPTransport`、`WebTransport` 分别验证，再做 `PurrTransport` | 用本地双端核对连接查询、重复关闭、超时与回调内重连。核对 [PurrTransport 使用的通道映射](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1621)、短帧和认证次序。复跑统计订阅。 | 按传输实现分别撤回。共用通道映射有差异时先恢复映射并重测依赖方。 |
 | 4 管理器与玩家（3） | `RawNetManager`、`NetworkManager` 分开验证，再做 `PlayersManager` | 区分两种管理器各自的订阅与 Tick 规则。覆盖离线换层、[监听失败后晋升](../Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs#L448)、旧连接迟到和凭据恢复。复跑阶段 1 的统计与阶段 2 的同帧发送。 | 分别恢复精简管理器绑定、完整管理器绑定或玩家索引。保留通过验证的传输实现。 |
 | 5 身份、退场与归属（3） | `NetworkIdentity` → `HierarchyV2` → `GlobalOwnershipModule`，串行 | 每步复跑回池、退场和异常重试。核对[授权和转移在首次回调前更新整批索引，移除按对象处理](../Assets/3rd/PurrNet/Tests/NetworkIdentityOwnershipTests.cs#L240)。核对生成后的模块编号、空槽和派生回调。 | 身份状态、退场通知和待处理归属请求分别留存对照点。联动异常按依赖逆序撤回。 |
 | 6 变换同步（3） | `NTUnreliableSendStream` → `NetworkTransformModule` → `NetworkTransform`，串行 | 每步核对[双端退场、晋升和迟到确认](../Assets/3rd/PurrNet/Tests/NetworkTransformRegistrationTests.cs#L42)。再验证交接、丢包修复、样本归还和逐观察者消息。最后单独验证组件分组配置。 | 配置与运行时交接分开验证。槽位、数组和确认窗口若互相依赖，按相反顺序恢复到最近通过点。 |
@@ -83,7 +83,7 @@
 
 ## 22 个类的原型设计提案
 
-下列六组按业务关联划分，便于追踪跨类写入。每行是一项待验证的设计提案。成员行数按合并全部 partial 后的直接成员统计，实例字段数包含显式序列化字段。
+下列六组按业务关联划分，便于追踪跨类写入。表内为原始提案和基线规模，采纳情况见[逐阶段验收记录](./purrnet-round4-validation.md)。成员行数按合并全部 partial 后的直接成员统计，实例字段数包含显式序列化字段。
 
 ### 对象退出与所有权
 
@@ -126,9 +126,9 @@
 | [NetworkManager](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L345) | 1,814 / 35 | 集中管理传输层的四个事件绑定、解绑和外部更新回调。 | 核对初始化前赋值、离线换层、旧订阅解除、保留客户端和晋升限制。 |
 | [RawNetManager](../Assets/3rd/PurrNet/Runtime/Managers/RawNetManager.cs#L390) | 398 / 20 | 按端组合 Tick、广播绑定和清理标志，保持原有订阅语义。 | 核对重复订阅、单次退订、双端 Tick、Host 网络推进次数与清理顺序。 |
 | [PlayersManager](../Assets/3rd/PurrNet/Runtime/CoreModules/Players/PlayersManager.cs#L120) | 629 / 20 | 将重连凭据的四张双向映射交给同一索引管理，在线名单独立维护。 | 比较重连恢复、转服、旧连接迟到和玩家 ID 复用。 |
-| [PurrTransport](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1126) | 1,688 / 32 | 组合 Pipe 模式、认证 ID 与帧解析，复用已有的会话与中继组件。 | 检查短帧、认证完成通知、主动关闭和被动断开。真实 WebRTC 协商单列结果。 |
-| [UDPTransport](../Assets/3rd/PurrNet/Runtime/Transports/UDPTransport.cs#L359) | 555 / 20 | 统一管理服务端连接列表、Peer 双向索引和编号。 | 比较连接和断线回调内查询、迟到事件、重新监听与两种更新方式。 |
-| [WebTransport](../Assets/3rd/PurrNet/Runtime/Transports/WebTransport.cs#L293) | 457 / 22 | 组合客户端收包计时、超时和主动关闭状态，两端共用心跳时钟。 | 检查心跳仅续期、主动关闭与超时同时发生、回调内重连和断线原因消费。 |
+| [PurrTransport](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1768) | 1,688 / 32 | 组合 Pipe 模式、认证 ID 与帧解析，复用已有的会话与中继组件。 | 检查短帧、认证完成通知、主动关闭和被动断开。真实 WebRTC 协商单列结果。 |
+| [UDPTransport](../Assets/3rd/PurrNet/Runtime/Transports/UDPTransport.cs#L354) | 555 / 20 | 统一管理服务端连接列表、Peer 双向索引和编号。 | 比较连接和断线回调内查询、迟到事件、重新监听与两种更新方式。 |
+| [WebTransport](../Assets/3rd/PurrNet/Runtime/Transports/WebTransport.cs#L214) | 457 / 22 | 组合客户端收包计时、超时和主动关闭状态，两端共用心跳时钟。 | 检查心跳仅续期、主动关闭与超时同时发生、回调内重连和断线原因消费。 |
 
 ### 资源与统计
 
