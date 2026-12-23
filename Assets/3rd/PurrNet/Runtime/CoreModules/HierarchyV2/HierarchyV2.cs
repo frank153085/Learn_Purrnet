@@ -231,9 +231,9 @@ namespace PurrNet.Modules
                 if (identity is null)
                     continue;
 
-                var prevOwner = identity.internalOwnerServer;
+                var prevOwner = identity.GetOwner(true);
                 identity.SetIdentity(_manager, this, _sceneId, _asServer, false);
-                identity.internalOwnerServer = prevOwner;
+                identity.SetOwnerForRole(true, prevOwner);
                 identity.TriggerEarlySpawnEvent(true);
 
                 if (prevOwner.HasValue)

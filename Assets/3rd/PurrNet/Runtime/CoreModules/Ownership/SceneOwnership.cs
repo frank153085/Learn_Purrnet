@@ -29,8 +29,8 @@ namespace PurrNet.Modules
                 {
                     if (hierarchy.TryGetIdentity(id, out var identity))
                     {
-                        identity.internalOwnerServer = owner;
-                        identity.internalOwnerClient = null;
+                        identity.SetOwnerForRole(true, owner);
+                        identity.SetOwnerForRole(false, null);
                         identity.RecacheHasConnectedOwner();
                     }
                 }
@@ -86,9 +86,7 @@ namespace PurrNet.Modules
             }
             else ownedIds.Add(identity.id.Value);
 
-            if (_asServer)
-                identity.internalOwnerServer = player;
-            else identity.internalOwnerClient = player;
+            identity.SetOwnerForRole(_asServer, player);
 
             return true;
         }
@@ -105,9 +103,7 @@ namespace PurrNet.Modules
                         _playerOwnedIds.Remove(oldOwner);
                 }
 
-                if (_asServer)
-                    identity.internalOwnerServer = null;
-                else identity.internalOwnerClient = null;
+                identity.SetOwnerForRole(_asServer, null);
                 return true;
             }
 

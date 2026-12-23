@@ -257,7 +257,7 @@ namespace PurrNet.Tests
                 yield return WaitFor(() => received == 1, "unauthorized request");
                 Assert.AreSame(original, child.parent);
 
-                child.internalOwnerServer = _manager.localPlayer;
+                child.SetOwnerForRole(true, _manager.localPlayer);
                 LogAssert.Expect(LogType.Error, new Regex("Parent .* not found"));
                 packet.newParentId = new NetworkID(99999);
                 client.SendToServer(packet);

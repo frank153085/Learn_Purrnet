@@ -380,8 +380,8 @@ namespace PurrNet
             _cachedHasConnectedOwner = ComputeHasConnectedOwner();
         }
 
-        internal PlayerID? internalOwnerServer;
-        internal PlayerID? internalOwnerClient;
+        private PlayerID? internalOwnerServer;
+        private PlayerID? internalOwnerClient;
 
         private bool _isSpawnedClient;
         private bool _isSpawnedServer;
@@ -556,6 +556,14 @@ namespace PurrNet
         internal void ServerTick() => _subscriptions.ServerTick(this);
 
         internal PlayerID? GetOwner(bool asServer) => asServer ? internalOwnerServer : internalOwnerClient;
+
+        // Ownership batches update every identity before refreshing caches and notifying observers.
+        internal void SetOwnerForRole(bool asServer, PlayerID? value)
+        {
+            if (asServer)
+                internalOwnerServer = value;
+            else internalOwnerClient = value;
+        }
 
         internal bool HasOwner(bool asServer) => GetOwner(asServer).HasValue;
 
