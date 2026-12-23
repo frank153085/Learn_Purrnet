@@ -44,7 +44,7 @@ namespace PurrNet
             _rotationTolerance = null;
         }
 
-        [Header("What to Sync")]
+        [Header("Sync Channels")]
         [Tooltip("Whether to sync the position of the transform. And if so, in what space.")]
         [SerializeField, PurrLock]
         private SyncMode _syncPosition = SyncMode.Local;
@@ -61,7 +61,7 @@ namespace PurrNet
         [SerializeField, PurrLock]
         private bool _syncParent = true;
 
-        [Header("How to Sync")]
+        [Header("Interpolation")]
         [Tooltip("What to interpolate when syncing the transform.")]
         [SerializeField, PurrLock]
         private TransformSyncMode _interpolateSettings =
@@ -75,7 +75,7 @@ namespace PurrNet
         [SerializeField]
         private bool _characterControllerPatch;
 #endif
-        [Header("When to Sync")]
+        [Header("Authority and Timing")]
         [FormerlySerializedAs("_clientAuth")]
         [Tooltip(
             "If true, the client can send transform data to the server. If false, the client can't send transform data to the server.")]
@@ -95,23 +95,7 @@ namespace PurrNet
 
         private bool _adaptiveDebugDump;
 
-        private NetworkTransformSyncStrategy _customStrategy;
-        private NetworkTransformSyncStrategy _activeStrategy;
-        private bool _hasStrategy;
-
-        private static readonly NetworkTransformDefaultStrategy[] _defaultStrategies = CreateDefaultStrategies();
-
-        private static NetworkTransformDefaultStrategy[] CreateDefaultStrategies()
-        {
-            var strategies = new NetworkTransformDefaultStrategy[4];
-            for (int i = 0; i < strategies.Length; i++)
-            {
-                strategies[i] = new NetworkTransformDefaultStrategy();
-                strategies[i].ApplyLevel((AdaptiveSyncLevel)(i + 1));
-            }
-
-            return strategies;
-        }
+        [NonSerialized] private NetworkTransformStrategyState _strategy = NetworkTransformStrategyState.Create();
 
         /// <summary>
         /// Whether to sync the parent of the transform. Only works if the parent is a NetworkIdentity.
@@ -170,9 +154,9 @@ namespace PurrNet
         /// <summary>
         /// Whether adaptive reduced-rate syncing is active.
         /// </summary>
-        public bool hasSyncStrategy => _hasStrategy;
+        public bool hasSyncStrategy => _strategy.active != null;
 
-        internal NetworkTransformSyncStrategy activeStrategy => _activeStrategy;
+        internal NetworkTransformSyncStrategy activeStrategy => _strategy.active;
 
         /// <summary>
         /// Whether adaptive reduced-rate syncing is enabled. Setting true selects
@@ -268,7 +252,7 @@ namespace PurrNet
         /// </summary>
         public void SetSyncStrategy(NetworkTransformSyncStrategy strategy)
         {
-            _customStrategy = strategy;
+            _strategy.custom = strategy;
             ApplyStrategySettings();
         }
 
@@ -276,31 +260,13 @@ namespace PurrNet
         {
             _resting = false;
             _playback.Wake();
-            _activeStrategy = _adaptiveSynchronization == AdaptiveSyncLevel.Off
-                ? null
-                : _customStrategy ?? _defaultStrategies[Mathf.Clamp((int)_adaptiveSynchronization, 1, 4) - 1];
-            _hasStrategy = _activeStrategy != null;
+            _strategy.Select(_adaptiveSynchronization);
 
             var nm = networkManager;
             if (!nm || nm.tickModule == null)
                 return;
 
-            int minSize;
-            int maxSize;
-
-            if (_hasStrategy)
-            {
-                minSize = 1;
-                maxSize = 2;
-                _adaptiveSpacing = Mathf.Clamp(
-                    Mathf.RoundToInt(nm.tickModule.tickRate * _activeStrategy!.maxSendInterval), 2,
-                    NetworkTransformCaptureHistory.Capacity - 2);
-            }
-            else
-            {
-                minSize = _minBufferSize;
-                maxSize = Mathf.CeilToInt(nm.tickModule.tickRate * 0.15f) * 2;
-            }
+            _strategy.ResolveBufferSizes(nm.tickModule.tickRate, _minBufferSize, out int minSize, out int maxSize);
 
             if (_position != null)
             {
@@ -598,9 +564,7 @@ namespace PurrNet
             ntModule.Unregister(this);
         }
 
-        private int _adaptiveSpacing = 2;
-
-        internal int adaptiveSendSpacing => _adaptiveSpacing;
+        internal int adaptiveSendSpacing => _strategy.spacing;
 
         protected override void OnSpawned()
         {
@@ -770,7 +734,7 @@ namespace PurrNet
             if (!_receive.AdoptGeneration(gen))
                 return;
 
-            if (_hasStrategy && !_cachedIsController && _receive.hasLivePose)
+            if (hasSyncStrategy && !_cachedIsController && _receive.hasLivePose)
             {
                 // Teleporting to the new owner's render-delayed pose would bake a rewind into
                 // the relayed stream; keep rendering from the current pose instead. The stream
@@ -1103,7 +1067,7 @@ namespace PurrNet
 
         [NonSerialized] private NetworkTransformPlayback _playback;
 
-        internal bool needsAdaptiveRender => _hasStrategy && !_cachedIsController && _playback.needsRender;
+        internal bool needsAdaptiveRender => hasSyncStrategy && !_cachedIsController && _playback.needsRender;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetAdaptiveAnchor(in NetworkTransformState state, in NetworkTransformVelocity velocity)
@@ -1164,7 +1128,7 @@ namespace PurrNet
         internal bool TryTickAdaptiveRender(uint localTick, ushort vouchedTick, bool hasVouched,
             out NetworkTransformState state)
         {
-            if (!_hasStrategy || _cachedIsController)
+            if (!hasSyncStrategy || _cachedIsController)
             {
                 state = default;
                 return false;
@@ -1320,7 +1284,7 @@ namespace PurrNet
         internal bool IsChordInterpolable(in NetworkTransformState from, ushort fromTick, ushort currentTick,
             in NetworkTransformState current)
         {
-            return _captureHistory.IsChordInterpolable(from, fromTick, currentTick, current, _activeStrategy);
+            return _captureHistory.IsChordInterpolable(from, fromTick, currentTick, current, activeStrategy);
         }
 
         internal void CaptureUnreliableState()
@@ -1723,7 +1687,7 @@ namespace PurrNet
             };
 
             int gap = 0;
-            var velocity = _hasStrategy && !isAbsolute
+            var velocity = hasSyncStrategy && !isAbsolute
                 ? _receive.DeriveVelocity(state, senderTick, _playback.senderTick, out gap)
                 : default;
 
@@ -1731,7 +1695,7 @@ namespace PurrNet
             bool hadLivePose = _receive.hasLivePose;
             _receive.Commit(state, packetOrder);
 
-            if (_hasStrategy)
+            if (hasSyncStrategy)
             {
                 if (isAbsolute)
                 {
