@@ -2,12 +2,11 @@ using System.Collections.Generic;
 using PurrNet.Transports;
 using UnityEditor;
 using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace PurrNet.Editor
 {
     [CustomEditor(typeof(NetworkManager), true)]
-    public class NetworkManagerInspector : OptionalInspector
+    public partial class NetworkManagerInspector : OptionalInspector
     {
         private static readonly string[] _editorAttributesExcludedProperties =
         {
@@ -20,22 +19,9 @@ namespace PurrNet.Editor
         protected override string[] editorAttributesExcludedProperties => _editorAttributesExcludedProperties;
 
         private SerializedProperty _scriptProp;
-        private SerializedProperty _startServerFlags;
-        private SerializedProperty _startClientFlags;
-        private SerializedProperty _stopPlayingOnDisconnect;
-        private SerializedProperty _cookieScope;
-        private SerializedProperty _dontDestroyOnLoad;
-        private SerializedProperty _networkPrefabs;
-        private SerializedProperty _addressableNetworkPrefabs;
-        private SerializedProperty _networkAssets;
-        private SerializedProperty _networkRules;
-        private SerializedProperty _authenticator;
-        private SerializedProperty _transport;
-        private SerializedProperty _tickRate;
-        private SerializedProperty _maxTicksPerFrame;
-        private SerializedProperty _visibilityRules;
-        private SerializedProperty _mtuExceededBehaviour;
-        private SerializedProperty _patchLingeringProcessBug;
+        private StartupFields _startup;
+        private ConnectionFields _connection;
+        private RuntimeFields _runtime;
 
         private bool _showStatusFoldout = true;
         private bool _showPlayersFoldout;
@@ -52,22 +38,9 @@ namespace PurrNet.Editor
         private void OnEnable()
         {
             _scriptProp = serializedObject.FindProperty("m_Script");
-            _startServerFlags = serializedObject.FindProperty("_startServerFlags");
-            _startClientFlags = serializedObject.FindProperty("_startClientFlags");
-            _stopPlayingOnDisconnect = serializedObject.FindProperty("_stopPlayingOnDisconnect");
-            _cookieScope = serializedObject.FindProperty("_cookieScope");
-            _dontDestroyOnLoad = serializedObject.FindProperty("_dontDestroyOnLoad");
-            _networkPrefabs = serializedObject.FindProperty("_networkPrefabs");
-            _addressableNetworkPrefabs = serializedObject.FindProperty("_addressableNetworkPrefabs");
-            _networkAssets = serializedObject.FindProperty("_networkAssets");
-            _networkRules = serializedObject.FindProperty("_networkRules");
-            _transport = serializedObject.FindProperty("_transport");
-            _tickRate = serializedObject.FindProperty("_tickRate");
-            _maxTicksPerFrame = serializedObject.FindProperty("_maxTicksPerFrame");
-            _visibilityRules = serializedObject.FindProperty("_visibilityRules");
-            _mtuExceededBehaviour = serializedObject.FindProperty("_mtuExceededBehaviour");
-            _patchLingeringProcessBug = serializedObject.FindProperty("_patchLingeringProcessBug");
-            _authenticator = serializedObject.FindProperty("_authenticator");
+            _startup = new StartupFields(serializedObject);
+            _connection = new ConnectionFields(serializedObject);
+            _runtime = new RuntimeFields(serializedObject);
 
             _networkManager = (NetworkManager)target;
 
@@ -132,7 +105,7 @@ namespace PurrNet.Editor
 
             if (_networkManager.networkRules == null)
             {
-                DrawInitialSetup();
+                _connection.DrawInitialSetup();
                 return;
             }
 
@@ -142,24 +115,17 @@ namespace PurrNet.Editor
 
             if (Application.isPlaying)
                 RenderStartStopButtons(_networkManager);
-            DrawConfigurationSection();
 
-            DrawRuntimeSettings();
+            _startup.Draw();
+            _connection.Draw(_networkManager);
+            _runtime.Draw(_networkManager);
+
+            if (Application.isPlaying)
+                _showStatusFoldout = EditorGUILayout.Foldout(_showStatusFoldout, "Status");
 
             if (_showStatusFoldout)
                 DrawStatusFoldout();
 
-            serializedObject.ApplyModifiedProperties();
-        }
-
-        private void DrawInitialSetup()
-        {
-            GUILayout.Label("Network Rules", EditorStyles.boldLabel, GUILayout.ExpandWidth(true));
-            const string description = "Set the network rules of your network manager. This can be changed later. ";
-            GUILayout.Label(description, new GUIStyle(GUI.skin.label) { wordWrap = true });
-            GUILayout.Space(10);
-            GUI.backgroundColor = Color.yellow;
-            EditorGUILayout.PropertyField(_networkRules, new GUIContent("Network Rules"));
             serializedObject.ApplyModifiedProperties();
         }
 
@@ -188,115 +154,6 @@ namespace PurrNet.Editor
                 new GUIStyle(GUI.skin.label) { richText = true });
             GUILayout.EndVertical();
         }
-
-        private void DrawConfigurationSection()
-        {
-            EditorGUILayout.PropertyField(_startServerFlags);
-            EditorGUILayout.PropertyField(_startClientFlags);
-
-            if (NetworkManager.areFlagsDisabled)
-            {
-                EditorGUILayout.HelpBox(
-                    "Auto start flags are globally disabled via NetworkManager.DisableFlags(). " +
-                    "The server/client will NOT auto start until a matching number of EnableFlags() calls are made.",
-                    MessageType.Warning);
-            }
-            EditorGUILayout.PropertyField(_cookieScope);
-
-            bool isRunning = _networkManager && (_networkManager.isClient || _networkManager.isServer);
-            GUI.enabled = !isRunning;
-
-            EditorGUILayout.PropertyField(_dontDestroyOnLoad);
-            EditorGUILayout.PropertyField(_transport);
-            DrawNetworkPrefabs();
-            if(_addressableNetworkPrefabs != null)
-                DrawAddressableNetworkPrefabs();
-            DrawNetworkAssets();
-            EditorGUILayout.PropertyField(_networkRules);
-            EditorGUILayout.PropertyField(_visibilityRules);
-            EditorGUILayout.PropertyField(_authenticator);
-
-            GUI.enabled = true;
-        }
-
-        private void DrawRuntimeSettings()
-        {
-            bool isDisconnected = _networkManager.serverState == ConnectionState.Disconnected &&
-                                  _networkManager.clientState == ConnectionState.Disconnected;
-
-            GUI.enabled = isDisconnected;
-            RenderTickSlider();
-            EditorGUILayout.PropertyField(_maxTicksPerFrame);
-            EditorGUILayout.PropertyField(_mtuExceededBehaviour, new GUIContent("MTU Exceeded Behaviour"));
-            EditorGUILayout.PropertyField(_stopPlayingOnDisconnect);
-            EditorGUILayout.PropertyField(_patchLingeringProcessBug);
-            GUI.enabled = true;
-
-            if (Application.isPlaying)
-                _showStatusFoldout = EditorGUILayout.Foldout(_showStatusFoldout, "Status");
-        }
-
-        private void DrawNetworkPrefabs()
-        {
-            EditorGUILayout.BeginHorizontal();
-            Color originalBgColor = GUI.backgroundColor;
-
-            if (_networkPrefabs.objectReferenceValue == null)
-                GUI.backgroundColor = Color.yellow;
-
-            EditorGUILayout.PropertyField(_networkPrefabs);
-            GUI.backgroundColor = originalBgColor;
-
-            if (_networkPrefabs.objectReferenceValue == null)
-            {
-                if (GUILayout.Button("New", GUILayout.Width(50)))
-                    CreateNewNetworkPrefabs();
-            }
-
-            EditorGUILayout.EndHorizontal();
-        }
-
-        private void DrawNetworkAssets()
-        {
-            EditorGUILayout.BeginHorizontal();
-            Color originalBgColor = GUI.backgroundColor;
-
-            EditorGUILayout.PropertyField(_networkAssets);
-            GUI.backgroundColor = originalBgColor;
-
-            if (_networkAssets.objectReferenceValue == null)
-            {
-                if (GUILayout.Button("New", GUILayout.Width(50)))
-                    CreateNewNetworkAssets();
-            }
-
-            EditorGUILayout.EndHorizontal();
-        }
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-        private void DrawAddressableNetworkPrefabs()
-        {
-            EditorGUILayout.BeginHorizontal();
-            Color originalBgColor = GUI.backgroundColor;
-
-            EditorGUILayout.PropertyField(_addressableNetworkPrefabs);
-            GUI.backgroundColor = originalBgColor;
-
-            if (_addressableNetworkPrefabs.objectReferenceValue == null)
-            {
-                if (GUILayout.Button("New", GUILayout.Width(50)))
-                    CreateNewAddressableNetworkPrefabs();
-            }
-
-            EditorGUILayout.EndHorizontal();
-        }
-#else
-        private void DrawAddressableNetworkPrefabs()
-        {
-            EditorGUILayout.PropertyField(_addressableNetworkPrefabs);
-        }
-#endif
-
 
         private void DrawStatusFoldout()
         {
@@ -389,12 +246,6 @@ namespace PurrNet.Editor
                 EditorGUILayout.LabelField($"- {scene.name}; ID: {sceneId}; Loaded: {loaded})");
                 EditorGUI.indentLevel--;
             }
-        }
-
-        private void RenderTickSlider()
-        {
-            EditorGUI.BeginChangeCheck();
-            EditorGUILayout.IntSlider(_tickRate, 1, 128, new GUIContent("Tick Rate"));
         }
 
         private static bool InConsensus(INetworkManager manager) =>
@@ -501,79 +352,5 @@ namespace PurrNet.Editor
                     break;
             }
         }
-
-        private void CreateNewNetworkPrefabs()
-        {
-            string folderPath = "Assets";
-            Object prefabsFolder = null;
-            string[] prefabsFolders = AssetDatabase.FindAssets("t:Folder Prefabs");
-
-            foreach (string guid in prefabsFolders)
-            {
-                string path = AssetDatabase.GUIDToAssetPath(guid);
-                if ((path.ToLower().EndsWith("/prefabs") || path.ToLower().EndsWith("/_prefabs")) &&
-                    path.Split('/').Length == 2)
-                {
-                    folderPath = path;
-                    prefabsFolder = AssetDatabase.LoadAssetAtPath<Object>(path);
-                    break;
-                }
-            }
-
-            var networkPrefabs = ScriptableObject.CreateInstance<NetworkPrefabs>();
-
-            if (prefabsFolder != null)
-            {
-                networkPrefabs.folder = prefabsFolder;
-            }
-
-            string assetPath = $"{folderPath}/NetworkPrefabs.asset";
-            assetPath = AssetDatabase.GenerateUniqueAssetPath(assetPath);
-
-            AssetDatabase.CreateAsset(networkPrefabs, assetPath);
-            AssetDatabase.SaveAssets();
-
-            _networkPrefabs.objectReferenceValue = networkPrefabs;
-            serializedObject.ApplyModifiedProperties();
-
-            EditorGUIUtility.PingObject(networkPrefabs);
-        }
-
-        private void CreateNewNetworkAssets()
-        {
-            string folderPath = "Assets";
-
-            var networkAssets = ScriptableObject.CreateInstance<NetworkAssets>();
-
-            string assetPath = $"{folderPath}/NetworkAssets.asset";
-            assetPath = AssetDatabase.GenerateUniqueAssetPath(assetPath);
-
-            AssetDatabase.CreateAsset(networkAssets, assetPath);
-            AssetDatabase.SaveAssets();
-
-            _networkAssets.objectReferenceValue = networkAssets;
-            serializedObject.ApplyModifiedProperties();
-
-            EditorGUIUtility.PingObject(networkAssets);
-        }
-
-#if ADDRESSABLES_PURRNET_SUPPORT
-        private void CreateNewAddressableNetworkPrefabs()
-        {
-            string folderPath = "Assets";
-
-            var addressableNetworkPrefabs = ScriptableObject.CreateInstance<AddressableNetworkPrefabs>();
-            string assetPath = $"{folderPath}/AddressableNetworkPrefabs.asset";
-            assetPath = AssetDatabase.GenerateUniqueAssetPath(assetPath);
-
-            AssetDatabase.CreateAsset(addressableNetworkPrefabs, assetPath);
-            AssetDatabase.SaveAssets();
-
-            _addressableNetworkPrefabs.objectReferenceValue = addressableNetworkPrefabs;
-            serializedObject.ApplyModifiedProperties();
-
-            EditorGUIUtility.PingObject(addressableNetworkPrefabs);
-        }
-#endif
     }
 }
