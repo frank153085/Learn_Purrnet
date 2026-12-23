@@ -137,7 +137,7 @@ namespace PurrNet
                     $"{GetNetworkContext(_target.parent ? _target.parent.GetComponent<NetworkIdentity>() : null, _parentBinding.soft != null)}\n" +
                     $"target sync: pos={_target.position} rot={_target.rotation} velocity={_target.linearVelocity} angularVelocity={_target.angularVelocity}\n" +
                     $"target world: pos={worldTargetPosition} rot={worldTargetRotation} velocity={worldTargetLinearVelocity} angularVelocity={worldTargetAngularVelocity}\n" +
-                    $"buffer={_snapshots.count}/{RigidbodySnapshotBuffer.Capacity} sample={_diagnostics.FormatMode()} latestRaw={_diagnostics.rawPosition}\n" +
+                    $"buffer={_playback.count}/{RigidbodySnapshotBuffer.Capacity} sample={_playback.diagnostics.FormatMode()} latestRaw={_playback.diagnostics.rawPosition}\n" +
                     GetCurrentRigidbodyState(), this);
             }
 
@@ -158,7 +158,7 @@ namespace PurrNet
             _target.angularVelocity = ReadAngularVelocity(parent);
             _target.parent = parent;
             _target.positionFrame = GetPositionFrame(parent);
-            _diagnostics.Reject(_target.position, parent, _target.positionFrame);
+            _playback.diagnostics.Reject(_target.position, parent, _target.positionFrame);
             _correction.lastReason = "Invalid state rejected";
         }
 

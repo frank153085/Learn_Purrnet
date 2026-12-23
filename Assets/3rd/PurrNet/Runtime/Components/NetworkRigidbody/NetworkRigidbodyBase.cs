@@ -281,12 +281,11 @@ namespace PurrNet
         private const float SETTLE_SERVO_ENGAGE_SPEED = 0.75f;
         private const float SETTLE_SERVO_ENGAGE_ANGULAR = 3f;
         private const float SETTLE_SERVO_ROTATION_EPSILON = 0.25f;
-        [NonSerialized] private RigidbodySnapshotBuffer _snapshots = RigidbodySnapshotBuffer.Create();
+        [NonSerialized] private RigidbodyPlayback _playback = RigidbodyPlayback.Create();
         [NonSerialized] private RigidbodySyncTarget _target = RigidbodySyncTarget.Create();
         [NonSerialized] private RigidbodySendState _send = RigidbodySendState.Create();
         [NonSerialized] private RigidbodyCorrectionState _correction = RigidbodyCorrectionState.Create();
         [NonSerialized] private RigidbodyParentBinding _parentBinding;
-        [NonSerialized] private RigidbodySampleDiagnostics _diagnostics = RigidbodySampleDiagnostics.Empty;
 
         // The generated serializer uses this nested type's full name.
         internal enum BufferSampleModeKind : byte
@@ -348,7 +347,7 @@ namespace PurrNet
             _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
             _send.wasSettled = IsSettledForSync();
 
-            _diagnostics.RecordRaw(pos, parentTrs, _target.positionFrame);
+            _playback.diagnostics.RecordRaw(pos, parentTrs, _target.positionFrame);
             ClearBuffer();
 
             EnsureSettingsInstance();
@@ -509,7 +508,7 @@ namespace PurrNet
             _target.Set(pos, rot, linVel, angVel, parentTrs, wireFrame);
             _send.SetBaseline(pos, rot, linVel, angVel, parentTrs);
 
-            _diagnostics.RecordRaw(pos, parentTrs, wireFrame);
+            _playback.diagnostics.RecordRaw(pos, parentTrs, wireFrame);
             ClearBuffer();
 
             if (!isActiveAndEnabled)
@@ -643,19 +642,7 @@ namespace PurrNet
             if (_correction.hasPendingTeleport)
                 return;
 
-            SampleBuffer();
-            _diagnostics.prePredictionTarget = _target.position;
-
-            if (_predictionFactor > 0f)
-            {
-                float compensation = interpolationDelay * _predictionFactor;
-                _target.position += ToD3(_target.linearVelocity * compensation);
-                _diagnostics.predictionOffset = compensation;
-            }
-            else
-            {
-                _diagnostics.predictionOffset = 0f;
-            }
+            SnapshotSampler.Tick(this);
         }
 
         private void FixedUpdate()
@@ -1059,11 +1046,7 @@ namespace PurrNet
 
         #region Snapshot Buffer
 
-        private void ClearBuffer()
-        {
-            _snapshots.Clear();
-            _correction.ResetTimers();
-        }
+        private void ClearBuffer() => _playback.Clear(ref _correction);
 
         private void PushSnapshot(RigidbodyStateData data, bool orderAlreadyAccepted = false)
         {
@@ -1078,222 +1061,7 @@ namespace PurrNet
 
             ApplyReceivedSoftParent(data.parent, data.isSoftParent);
 
-            var now = clockNow;
-            if (_snapshots.count > 0 && _snapshots.StartsNewTimeline(data.time, now, interpolationDelay))
-                ClearBuffer();
-
-            var snapshotTime = _snapshots.MapToLocalTimeline(data.time, now);
-            var syncPos = ExtractSyncPosition(data.positionFrame, data.position, data.absolutePosition);
-            _snapshots.Push(new TimestampedSnapshot
-            {
-                time = snapshotTime,
-                position = syncPos,
-                positionFrame = data.positionFrame,
-                rotation = data.rotation,
-                linearVelocity = data.linearVelocity,
-                angularVelocity = data.angularVelocity,
-                parent = parentTrs
-            });
-
-            _diagnostics.RecordRaw(syncPos, parentTrs, data.positionFrame);
-        }
-
-        private void DiscardUnavailableSnapshots()
-        {
-            // A Transform can become Unity-null after its snapshot was accepted. Drop the
-            // unusable history, keeping any later states that already use a resolved frame.
-            for (int i = _snapshots.count - 1; i >= 0; i--)
-            {
-                ref readonly var snapshot = ref _snapshots[i];
-                if (IsPositionFrameAvailable(snapshot.positionFrame, snapshot.parent))
-                    continue;
-
-                _snapshots.DiscardThrough(i);
-                if (_snapshots.count == 0)
-                    _correction.ResetTimers();
-                _diagnostics.WaitForFrame();
-                break;
-            }
-        }
-
-        private void SampleBuffer()
-        {
-            DiscardUnavailableSnapshots();
-
-            if (_snapshots.count == 0)
-                return;
-
-            if (_snapshots.count == 1)
-            {
-                _target.Adopt(_snapshots[0]);
-                _diagnostics.UseSingle();
-                return;
-            }
-
-            double renderTime = clockNow - interpolationDelay;
-
-            ref readonly var oldest = ref _snapshots[0];
-            ref readonly var newest = ref _snapshots[_snapshots.count - 1];
-
-            if (renderTime <= oldest.time)
-            {
-                _target.Adopt(oldest);
-                _diagnostics.ClampToOldest();
-                return;
-            }
-
-            if (renderTime >= newest.time)
-            {
-                float overshoot = (float)(renderTime - newest.time);
-                float maxExtrapolation = Mathf.Max(0f, _maxExtrapolationDuration);
-                float extrapolationTime = Mathf.Min(overshoot, maxExtrapolation);
-                bool clamped = overshoot > maxExtrapolation;
-
-                _target.position = newest.position + ToD3(newest.linearVelocity * extrapolationTime);
-                _target.rotation = IntegrateRotation(newest.rotation, GetExtrapolationAngularVelocity(newest), extrapolationTime);
-                _target.linearVelocity = clamped ? Vector3.zero : newest.linearVelocity;
-                _target.angularVelocity = clamped ? Vector3.zero : newest.angularVelocity;
-                _target.parent = newest.parent;
-                _target.positionFrame = newest.positionFrame;
-                _diagnostics.RecordExtrapolation(clamped, overshoot, extrapolationTime);
-                return;
-            }
-
-            for (int i = 0; i < _snapshots.count - 1; i++)
-            {
-                if (renderTime >= _snapshots[i].time && renderTime <= _snapshots[i + 1].time)
-                {
-                    // Keep the chosen pair stable across calls to a user position transform.
-                    var a = _snapshots[i];
-                    var b = _snapshots[i + 1];
-                    float span = (float)(b.time - a.time);
-                    if (span < 0.0001f)
-                    {
-                        _target.Adopt(b);
-                        return;
-                    }
-
-                    float t = (float)(renderTime - a.time) / span;
-                    HermiteInterpolate(a, b, span, t);
-                    _diagnostics.RecordInterpolation(a.parent == b.parent, t);
-                    return;
-                }
-            }
-
-            _target.Adopt(newest);
-        }
-
-        /// <summary>
-        /// Angular velocity to extrapolate the newest snapshot with. Bodies rotated kinematically
-        /// (MoveRotation, direct rotation writes) report a zero angular velocity, so the rotation
-        /// derivative is recovered from the snapshot stream instead of stalling until the next packet.
-        /// </summary>
-        private Vector3 GetExtrapolationAngularVelocity(TimestampedSnapshot newest)
-        {
-            if (newest.angularVelocity.sqrMagnitude > 1e-6f)
-                return newest.angularVelocity;
-
-            if (_snapshots.count < 2)
-                return Vector3.zero;
-
-            ref readonly var previous = ref _snapshots[_snapshots.count - 2];
-            if (previous.parent != newest.parent || previous.positionFrame != newest.positionFrame)
-                return Vector3.zero;
-
-            float span = (float)(newest.time - previous.time);
-            if (span < 0.0001f)
-                return Vector3.zero;
-
-            return GetRotationDerivative(previous.rotation, newest.rotation, span);
-        }
-
-        /// <summary>
-        /// Target angular velocity for the correction spring's feedforward term. Kinematically
-        /// rotated bodies report zero, which would leave the spring chasing a moving target on
-        /// the proportional term alone, so it falls back to the snapshot pair's rotation derivative.
-        /// </summary>
-        private static Vector3 ResolveInterpolatedAngularVelocity(TimestampedSnapshot a, TimestampedSnapshot b, float dt, float t)
-        {
-            var lerped = Vector3.Lerp(a.angularVelocity, b.angularVelocity, t);
-            if (lerped.sqrMagnitude > 1e-6f || dt < 0.0001f)
-                return lerped;
-
-            return GetRotationDerivative(a.rotation, b.rotation, dt);
-        }
-
-        private static Vector3 GetRotationDerivative(Quaternion from, Quaternion to, float dt)
-        {
-            var delta = to * Quaternion.Inverse(from);
-            delta.ToAngleAxis(out float angle, out Vector3 axis);
-
-            if (float.IsNaN(axis.x) || axis.sqrMagnitude < 0.001f)
-                return Vector3.zero;
-
-            if (angle > 180f)
-                angle -= 360f;
-
-            return axis * (angle * Mathf.Deg2Rad / dt);
-        }
-
-        private static Quaternion IntegrateRotation(Quaternion rotation, Vector3 angularVelocity, float time)
-        {
-            if (time <= 0f)
-                return rotation;
-
-            float magnitude = angularVelocity.magnitude;
-            if (magnitude < 1e-5f)
-                return rotation;
-
-            return Quaternion.AngleAxis(magnitude * time * Mathf.Rad2Deg, angularVelocity / magnitude) * rotation;
-        }
-
-        private void HermiteInterpolate(TimestampedSnapshot a, TimestampedSnapshot b, float dt, float t)
-        {
-            float t2 = t * t;
-            float t3 = t2 * t;
-
-            float h00 = 2f * t3 - 3f * t2 + 1f;
-            float h10 = t3 - 2f * t2 + t;
-            float h01 = -2f * t3 + 3f * t2;
-            float h11 = t3 - t2;
-
-            if (a.parent == b.parent && a.positionFrame == b.positionFrame)
-            {
-                _target.position = h00 * a.position
-                                 + ToD3(a.linearVelocity * (h10 * dt))
-                                 + h01 * b.position
-                                 + ToD3(b.linearVelocity * (h11 * dt));
-
-                _target.linearVelocity = Vector3.Lerp(a.linearVelocity, b.linearVelocity, t);
-                _target.rotation = Quaternion.Slerp(a.rotation, b.rotation, t);
-                _target.angularVelocity = ResolveInterpolatedAngularVelocity(a, b, dt, t);
-                _target.parent = a.parent;
-                _target.positionFrame = a.positionFrame;
-            }
-            else
-            {
-                if (!TryToWorldPosition(a.position, a.parent, a.positionFrame, out var aWorldPos) ||
-                    !TryToWorldPosition(b.position, b.parent, b.positionFrame, out var bWorldPos))
-                    return;
-                Vector3 aWorldLinVel = ToWorldLinearVelocity(a.linearVelocity, a.parent, aWorldPos);
-                Vector3 bWorldLinVel = ToWorldLinearVelocity(b.linearVelocity, b.parent, bWorldPos);
-                Quaternion aWorldRot = ToWorldRotation(a.rotation, a.parent);
-                Quaternion bWorldRot = ToWorldRotation(b.rotation, b.parent);
-                Vector3 aWorldAngVel = ToWorldAngularVelocity(a.angularVelocity, a.parent);
-                Vector3 bWorldAngVel = ToWorldAngularVelocity(b.angularVelocity, b.parent);
-
-                Vector3 worldResult = h00 * aWorldPos
-                                    + aWorldLinVel * (h10 * dt)
-                                    + h01 * bWorldPos
-                                    + bWorldLinVel * (h11 * dt);
-                _target.position = WorldToSyncNoParent(worldResult);
-
-                _target.linearVelocity = Vector3.Lerp(aWorldLinVel, bWorldLinVel, t);
-                _target.rotation = Quaternion.Slerp(aWorldRot, bWorldRot, t);
-                _target.angularVelocity = Vector3.Lerp(aWorldAngVel, bWorldAngVel, t);
-                _target.parent = null;
-                _target.positionFrame = GetPositionFrame(null);
-            }
+            _playback.Push(this, ref _correction, in data, parentTrs, clockNow);
         }
 
         #endregion
@@ -1428,7 +1196,7 @@ namespace PurrNet
         /// configured value is floored at one send interval, since below that the render time is
         /// past the newest snapshot on every frame and the receiver can only ever extrapolate.
         /// </summary>
-        private float interpolationDelay
+        internal float interpolationDelay
         {
             get
             {
@@ -1582,7 +1350,7 @@ namespace PurrNet
             return IsPositionFrameAvailable(frame, parent);
         }
 
-        private static bool IsPositionFrameAvailable(RigidbodyPositionFrame frame, Transform parent)
+        internal static bool IsPositionFrameAvailable(RigidbodyPositionFrame frame, Transform parent)
         {
             return frame == RigidbodyPositionFrame.ParentLocal ? parent :
                 frame == RigidbodyPositionFrame.Absolute || frame == RigidbodyPositionFrame.World;

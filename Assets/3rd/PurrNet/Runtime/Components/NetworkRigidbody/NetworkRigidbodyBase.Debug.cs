@@ -27,8 +27,8 @@ namespace PurrNet
                 Quaternion worldTargetRot = ToWorldRotation(_target.rotation, _target.parent);
 
                 Gizmos.color = new Color(1f, 1f, 1f, 0.3f);
-                if (TryToWorldPosition(_diagnostics.rawPosition, _diagnostics.rawParent,
-                        _diagnostics.rawFrame, out var rawPosition))
+                if (TryToWorldPosition(_playback.diagnostics.rawPosition, _playback.diagnostics.rawParent,
+                        _playback.diagnostics.rawFrame, out var rawPosition))
                     Gizmos.DrawWireSphere(rawPosition, 0.1f);
 
                 Gizmos.color = Color.red;
@@ -49,7 +49,7 @@ namespace PurrNet
             if (!hasBody || !isSpawned || IsController(_ownerAuth))
                 return;
 
-            if (!TryToWorldPosition(_diagnostics.prePredictionTarget, _target.parent, _target.positionFrame,
+            if (!TryToWorldPosition(_playback.diagnostics.prePredictionTarget, _target.parent, _target.positionFrame,
                     out var worldPrePred) ||
                 !TryToWorldPosition(_target.position, _target.parent, _target.positionFrame, out var worldTargetPos))
                 return;
@@ -101,9 +101,7 @@ namespace PurrNet
             float rotError = targetAvailable ? Quaternion.Angle(bodyRotation, NormalizeQuaternion(ToWorldRotation(_target.rotation, _target.parent))) : 0f;
             float velocityMagnitude = GetLinearVelocity().magnitude;
 
-            double bufferSpan = 0;
-            if (_snapshots.count >= 2)
-                bufferSpan = _snapshots[_snapshots.count - 1].time - _snapshots[0].time;
+            double bufferSpan = _playback.span;
 
             float ratio = 0f;
             if (!amIController)
@@ -130,12 +128,12 @@ namespace PurrNet
                           $"Velocity: {velocityMagnitude:F2}\n" +
                           $"Correcting: {(amIController ? "-" : _correction.lastReason)}\n" +
                           $"---\n" +
-                          $"Buffer: {_snapshots.count}/{RigidbodySnapshotBuffer.Capacity}\n" +
-                          $"Sample: {_diagnostics.FormatMode()}\n" +
+                          $"Buffer: {_playback.count}/{RigidbodySnapshotBuffer.Capacity}\n" +
+                          $"Sample: {_playback.diagnostics.FormatMode()}\n" +
                           $"Span: {bufferSpan:F3}s\n" +
                           $"Delay: {interpolationDelay:F3}s\n" +
                           $"Predict: {_predictionFactor:F2}\n" +
-                          $"PredOffset: {_diagnostics.predictionOffset:F3}m";
+                          $"PredOffset: {_playback.diagnostics.predictionOffset:F3}m";
 
             GUIStyle style = new GUIStyle(GUI.skin.label)
             {
