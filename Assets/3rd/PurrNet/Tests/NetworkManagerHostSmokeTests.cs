@@ -399,6 +399,62 @@ namespace PurrNet.Tests
             Assert.That(manager.GetModule<PlayersManager>(false), Is.Not.SameAs(oldClient));
         }
 
+        [UnityTest]
+        public IEnumerator TickSettingsValidateRangeBeforeRunningStateAndUnlockAfterShutdown()
+        {
+            manager.tickRate = 37;
+            manager.maxTicksPerFrame = 3;
+            manager.StartHost();
+            yield return WaitForHost("tick settings");
+            Assert.AreEqual(37, manager.GetModule<TickManager>(true).tickRate);
+            Assert.AreEqual(37, manager.GetModule<TickManager>(false).tickRate);
+
+            LogAssert.Expect(LogType.Error, "[NetworkManager] Failed to update tick rate since it must be greater than zero.");
+            manager.tickRate = 0;
+            LogAssert.Expect(LogType.Error, "[NetworkManager] Failed to update max ticks per frame since it must be greater than zero.");
+            manager.maxTicksPerFrame = -1;
+            LogAssert.Expect(LogType.Error, "[NetworkManager] Failed to update tick rate since a tick manager is already running.");
+            manager.tickRate = 60;
+            LogAssert.Expect(LogType.Error, "[NetworkManager] Failed to update max ticks per frame since a tick manager is already running.");
+            manager.maxTicksPerFrame = 2;
+            Assert.AreEqual(37, manager.tickRate);
+            Assert.AreEqual(3, manager.maxTicksPerFrame);
+
+            manager.StopClient();
+            manager.StopServer();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected &&
+                manager.serverState == ConnectionState.Disconnected, "release tick settings");
+            manager.tickRate = 1;
+            manager.maxTicksPerFrame = 1;
+            Assert.AreEqual(1, manager.tickRate);
+            Assert.AreEqual(1, manager.maxTicksPerFrame);
+        }
+
+        [UnityTest]
+        public IEnumerator UnboundIdentityUsesSuppliedManagerOnlyWhenSpawnHasNoOverride()
+        {
+            var go = new GameObject("Unbound identity");
+            go.SetActive(false);
+            try
+            {
+                var identity = go.AddComponent<NetworkIdentity>();
+                Assert.IsTrue(identity.HasSpawnAuthority(manager, true));
+                Assert.IsFalse(identity.HasDespawnAuthority(default, true));
+                Assert.Throws<NullReferenceException>(() => identity.HasSpawnAuthority(null, true));
+
+                identity.SetNetworkRules(_rules);
+                Assert.IsTrue(identity.HasSpawnAuthority(null, true));
+                Assert.IsTrue(identity.HasDespawnAuthority(default, true));
+                identity.SetNetworkRules(null);
+                Assert.IsFalse(identity.HasDespawnAuthority(default, true));
+            }
+            finally
+            {
+                Object.Destroy(go);
+            }
+            yield break;
+        }
+
         private static IEnumerator WaitFor(NetworkManager manager, Func<bool> done, string phase)
         {
             double deadline = Time.realtimeSinceStartupAsDouble + 10;
