@@ -30,6 +30,7 @@ namespace PurrNet.Modules
         readonly GlobalOwnershipModule _ownership;
         readonly NetworkManager _manager;
 
+        private readonly RPCReplayBuffer _replay = RPCReplayBuffer.Create();
         private RPCBatch _unionBatch;
         private RPCBatch _immediateBatch;
         private bool _immediateContentFlushed;
@@ -180,7 +181,7 @@ namespace PurrNet.Modules
 
         private void OnObserverAdded(PlayerID player, SceneID scene, NetworkID id)
         {
-            if (_bufferedRpcsDatas.Count == 0 && _bufferedChildRpcsDatas.Count == 0)
+            if (!_replay.hasIdentityCalls)
                 return;
 
             if (!_hierarchyModule.TryGetIdentity(scene, id, out var identity))
@@ -196,52 +197,10 @@ namespace PurrNet.Modules
             if (!identity.id.HasValue)
                 return;
 
-            var key = (identity.sceneId, identity.id.Value);
-            ClearBufferedRPCs(_bufferedRpcsKeys, _bufferedRpcsDatas, key);
-            ClearBufferedRPCs(_bufferedChildRpcsKeys, _bufferedChildRpcsDatas, key);
+            _replay.Remove(identity.sceneId, identity.id.Value);
         }
 
-        // Clean up buffered RPCs when a scene is unloaded
-        private void OnSceneUnloaded(SceneID scene, bool asServer)
-        {
-            ClearBufferedRPCs(_bufferedRpcsKeys, _bufferedRpcsDatas, scene);
-            ClearBufferedRPCs(_bufferedChildRpcsKeys, _bufferedChildRpcsDatas, scene);
-        }
-
-        private static void ClearBufferedRPCs<T>(
-            Dictionary<RPC_ID, RPC_DATA_BASE<T>> keys,
-            Dictionary<(SceneID scene, NetworkID id), List<RPC_DATA_BASE<T>>> datas,
-            (SceneID scene, NetworkID id) identity)
-        {
-            if (!datas.Remove(identity, out var bucket))
-                return;
-
-            for (int i = 0; i < bucket.Count; i++)
-            {
-                var data = bucket[i];
-                data.stream.Dispose();
-                keys.Remove(data.rpcid);
-            }
-        }
-
-        private static void ClearBufferedRPCs<T>(
-            Dictionary<RPC_ID, RPC_DATA_BASE<T>> keys,
-            Dictionary<(SceneID scene, NetworkID id), List<RPC_DATA_BASE<T>>> datas,
-            SceneID scene)
-        {
-            var identities = ListPool<(SceneID scene, NetworkID id)>.Instantiate();
-
-            foreach (var identity in datas.Keys)
-            {
-                if (identity.scene == scene)
-                    identities.Add(identity);
-            }
-
-            for (int i = 0; i < identities.Count; i++)
-                ClearBufferedRPCs(keys, datas, identities[i]);
-
-            ListPool<(SceneID scene, NetworkID id)>.Destroy(identities);
-        }
+        private void OnSceneUnloaded(SceneID scene, bool asServer) => _replay.RemoveScene(scene);
 
         private void OnPlayerJoined(PlayerID player, bool isReconnect, bool asServer)
         {
@@ -596,7 +555,7 @@ namespace PurrNet.Modules
         private void SendAnyChildRPCs(PlayerID player, NetworkIdentity identity)
         {
             if (!identity.id.HasValue ||
-                !_bufferedChildRpcsDatas.TryGetValue((identity.sceneId, identity.id.Value), out var bucket))
+                !_replay.TryGetChildren(identity.sceneId, identity.id.Value, out var bucket))
                 return;
 
             for (int i = 0; i < bucket.Count; i++)
@@ -638,7 +597,7 @@ namespace PurrNet.Modules
         private void SendAnyInstanceRPCs(PlayerID player, NetworkIdentity identity)
         {
             if (!identity.id.HasValue ||
-                !_bufferedRpcsDatas.TryGetValue((identity.sceneId, identity.id.Value), out var bucket))
+                !_replay.TryGetInstances(identity.sceneId, identity.id.Value, out var bucket))
                 return;
 
             for (int i = 0; i < bucket.Count; i++)
@@ -673,9 +632,9 @@ namespace PurrNet.Modules
 
         private void SendAnyStaticRPCs(PlayerID player)
         {
-            for (int i = 0; i < _bufferedStaticRpcsDatas.Count; i++)
+            for (int i = 0; i < _replay.staticCount; i++)
             {
-                var data = _bufferedStaticRpcsDatas[i];
+                var data = _replay.GetStatic(i);
 
                 switch (data.sig.type)
                 {
@@ -706,185 +665,40 @@ namespace PurrNet.Modules
         [UsedByIL]
         public static void FreeStream(BitPacker stream) => stream.Dispose();
 
-        readonly Dictionary<RPC_ID, RPC_DATA_BASE<NetworkIdentityRPCHeader>> _bufferedRpcsKeys = new ();
-        readonly Dictionary<RPC_ID, RPC_DATA_BASE<StaticRPCHeader>> _bufferedStaticRpcsKeys = new ();
-        readonly Dictionary<RPC_ID, RPC_DATA_BASE<NetworkModuleRPCHeader>> _bufferedChildRpcsKeys = new ();
+        private static readonly ProfilerMarker _bufferRPCMarker = new ProfilerMarker("RPCModule.AppendToBufferedRPCs");
 
-        readonly Dictionary<(SceneID scene, NetworkID id), List<RPC_DATA_BASE<NetworkIdentityRPCHeader>>> _bufferedRpcsDatas = new ();
-        readonly List<RPC_DATA_BASE<StaticRPCHeader>> _bufferedStaticRpcsDatas = new ();
-        readonly Dictionary<(SceneID scene, NetworkID id), List<RPC_DATA_BASE<NetworkModuleRPCHeader>>> _bufferedChildRpcsDatas = new ();
-
-        static readonly ProfilerMarker _bufferRPCMarker = new ProfilerMarker($"RPCModule.AppendToBufferedRPCs");
-
-        private static bool IsMultiTargetTargetRpc(in RPCSignature signature)
+        private bool BeginBuffering(in RPCSignature signature)
         {
-            return signature.type == RPCType.TargetRPC && !signature.targetPlayer.HasValue
-                && (signature.targetPlayerList != null || signature.targetPlayerEnumerable != null);
-        }
+            // Send deferred spawns before changing the replay buffer, even for unbuffered RPCs.
+            if (_manager && _manager.isServer)
+                _manager.BeforeServerRpc();
 
-        private static RPCSignature WithSingleTarget(RPCSignature signature, PlayerID target)
-        {
-            signature.targetPlayer = target;
-            signature.targetPlayerList = null;
-            signature.targetPlayerEnumerable = null;
-            return signature;
+            if (!signature.bufferLast)
+                return false;
+
+            _bufferRPCMarker.Begin();
+            return true;
         }
 
         private void AppendToBufferedRPCs(StaticRPCPacket packet, RPCSignature signature)
         {
-            // Spawns deferred to the tick's batch replay buffered RPCs when sent; send them first.
-            if (_manager && _manager.isServer)
-                _manager.BeforeServerRpc();
-
-            if (!signature.bufferLast) return;
-            _bufferRPCMarker.Begin();
-
-            if (IsMultiTargetTargetRpc(signature))
-            {
-                using var targets = signature.GetTargets();
-                for (int i = 0; i < targets.Count; i++)
-                {
-                    var target = targets[i];
-                    AppendToBufferedRPCs(_bufferedStaticRpcsKeys,
-                        _bufferedStaticRpcsDatas,
-                        packet.header,
-                        new RPC_ID(packet, target),
-                        packet.data,
-                        WithSingleTarget(signature, target));
-                }
-            }
-            else
-            {
-                var target = signature.type == RPCType.TargetRPC && signature.targetPlayer.HasValue
-                    ? signature.targetPlayer.Value : default;
-                AppendToBufferedRPCs(_bufferedStaticRpcsKeys,
-                    _bufferedStaticRpcsDatas,
-                    packet.header,
-                    new RPC_ID(packet, target),
-                    packet.data,
-                    signature);
-            }
-
+            if (!BeginBuffering(signature)) return;
+            _replay.Append(packet, signature);
             _bufferRPCMarker.End();
         }
 
         public void AppendToBufferedRPCs(ChildRPCPacket packet, RPCSignature signature)
         {
-            // Spawns deferred to the tick's batch replay buffered RPCs when sent; send them first.
-            if (_manager && _manager.isServer)
-                _manager.BeforeServerRpc();
-
-            if (!signature.bufferLast) return;
-            _bufferRPCMarker.Begin();
-
-            if (IsMultiTargetTargetRpc(signature))
-            {
-                using var targets = signature.GetTargets();
-                for (int i = 0; i < targets.Count; i++)
-                {
-                    var target = targets[i];
-                    AppendToBufferedRPCs(_bufferedChildRpcsKeys,
-                        GetBufferedRPCs(_bufferedChildRpcsDatas, packet.header.sceneId, packet.header.networkId),
-                        packet.header,
-                        new RPC_ID(packet, target),
-                        packet.data,
-                        WithSingleTarget(signature, target));
-                }
-            }
-            else
-            {
-                var target = signature.type == RPCType.TargetRPC && signature.targetPlayer.HasValue
-                    ? signature.targetPlayer.Value : default;
-                AppendToBufferedRPCs(_bufferedChildRpcsKeys,
-                    GetBufferedRPCs(_bufferedChildRpcsDatas, packet.header.sceneId, packet.header.networkId),
-                    packet.header,
-                    new RPC_ID(packet, target),
-                    packet.data,
-                    signature);
-            }
-
+            if (!BeginBuffering(signature)) return;
+            _replay.Append(packet, signature);
             _bufferRPCMarker.End();
         }
 
         public void AppendToBufferedRPCs(RPCPacket packet, RPCSignature signature)
         {
-            // Spawns deferred to the tick's batch replay buffered RPCs when sent; send them first.
-            if (_manager && _manager.isServer)
-                _manager.BeforeServerRpc();
-
-            if (!signature.bufferLast) return;
-            _bufferRPCMarker.Begin();
-
-            if (IsMultiTargetTargetRpc(signature))
-            {
-                using var targets = signature.GetTargets();
-                for (int i = 0; i < targets.Count; i++)
-                {
-                    var target = targets[i];
-                    AppendToBufferedRPCs(_bufferedRpcsKeys,
-                        GetBufferedRPCs(_bufferedRpcsDatas, packet.header.sceneId, packet.header.networkId),
-                        packet.header,
-                        new RPC_ID(packet, target),
-                        packet.data,
-                        WithSingleTarget(signature, target));
-                }
-            }
-            else
-            {
-                var target = signature.type == RPCType.TargetRPC && signature.targetPlayer.HasValue
-                    ? signature.targetPlayer.Value : default;
-                AppendToBufferedRPCs(_bufferedRpcsKeys,
-                    GetBufferedRPCs(_bufferedRpcsDatas, packet.header.sceneId, packet.header.networkId),
-                    packet.header,
-                    new RPC_ID(packet, target),
-                    packet.data,
-                    signature);
-            }
-
+            if (!BeginBuffering(signature)) return;
+            _replay.Append(packet, signature);
             _bufferRPCMarker.End();
-        }
-
-        private static List<RPC_DATA_BASE<T>> GetBufferedRPCs<T>(
-            Dictionary<(SceneID scene, NetworkID id), List<RPC_DATA_BASE<T>>> datas,
-            SceneID scene,
-            NetworkID id)
-        {
-            if (!datas.TryGetValue((scene, id), out var bucket))
-                datas.Add((scene, id), bucket = new List<RPC_DATA_BASE<T>>());
-            return bucket;
-        }
-
-        private static void AppendToBufferedRPCs<T>(
-            Dictionary<RPC_ID, RPC_DATA_BASE<T>> keys,
-            List<RPC_DATA_BASE<T>> datas,
-            T header,
-            RPC_ID rpcid,
-            BitData bitData,
-            in RPCSignature signature)
-        {
-            if (!signature.bufferLast) return;
-
-            if (keys.TryGetValue(rpcid, out var data))
-            {
-                data.stream.ResetPosition();
-                data.stream.WriteBitDataWithoutConsumingIt(bitData);
-            }
-            else
-            {
-                var newStream = AllocStream(false);
-                newStream.WriteBitDataWithoutConsumingIt(bitData);
-
-                var newdata = new RPC_DATA_BASE<T>
-                {
-                    rpcid = rpcid,
-                    header = header,
-                    sig = signature,
-                    stream = newStream
-                };
-
-                keys.Add(rpcid, newdata);
-                datas.Add(newdata);
-            }
         }
 
         [UsedByIL]

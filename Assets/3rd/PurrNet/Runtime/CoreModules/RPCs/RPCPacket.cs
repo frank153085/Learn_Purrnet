@@ -62,6 +62,12 @@ namespace PurrNet
         private readonly Size childId;
         private readonly PlayerID targetPlayer;
 
+        public RPC_ID(in RPC_ID source, PlayerID targetPlayer)
+        {
+            this = source;
+            this.targetPlayer = targetPlayer;
+        }
+
         public RPC_ID(RPCPacket packet, PlayerID targetPlayer = default)
         {
             sceneId = packet.header.sceneId;
