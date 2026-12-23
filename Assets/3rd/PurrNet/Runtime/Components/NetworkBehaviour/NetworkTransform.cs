@@ -102,19 +102,7 @@ namespace PurrNet
         /// </summary>
         public bool syncParent => _syncParent;
 
-        public int ticksBehind
-        {
-            get
-            {
-                if (syncPosition)
-                    return _position.bufferSize;
-                if (syncRotation)
-                    return _rotation.bufferSize;
-                if (syncScale)
-                    return _scale.bufferSize;
-                return 0;
-            }
-        }
+        public int ticksBehind => _buffers.TicksBehind(this);
 
         /// <summary>
         /// Whether to sync the position of the transform.
@@ -268,35 +256,10 @@ namespace PurrNet
 
             _strategy.ResolveBufferSizes(nm.tickModule.tickRate, _minBufferSize, out int minSize, out int maxSize);
 
-            if (_position != null)
-            {
-                _position.minBufferSize = minSize;
-                _position.maxBufferSize = maxSize;
-            }
-
-            if (_rotation != null)
-            {
-                _rotation.minBufferSize = minSize;
-                _rotation.maxBufferSize = maxSize;
-            }
-
-            if (_scale != null)
-            {
-                _scale.minBufferSize = minSize;
-                _scale.maxBufferSize = maxSize;
-            }
+            _buffers.SetLimits(minSize, maxSize);
         }
 
-        Interpolated<Vector3WithParent> _position;
-        Interpolated<QuaternionWithParent> _rotation;
-        Interpolated<ScaleWithParent> _scale;
-
-        static readonly LerpFunction<Vector3WithParent> _positionLerp = Vector3WithParent.Lerp;
-        static readonly LerpFunction<Vector3WithParent> _positionNoLerp = Vector3WithParent.NoLerp;
-        static readonly LerpFunction<QuaternionWithParent> _rotationLerp = QuaternionWithParent.Lerp;
-        static readonly LerpFunction<QuaternionWithParent> _rotationNoLerp = QuaternionWithParent.NoLerp;
-        static readonly LerpFunction<ScaleWithParent> _scaleLerp = ScaleWithParent.Lerp;
-        static readonly LerpFunction<ScaleWithParent> _scaleNoLerp = ScaleWithParent.NoLerp;
+        [NonSerialized] private InterpolationBuffers _buffers;
 
         public Vector3 latestReadPosition
         {
@@ -395,37 +358,7 @@ namespace PurrNet
 
             var data = GetCurrentTransformData();
 
-            if (syncPosition)
-            {
-                var currentPos = MakePositionSample(p, data);
-                var lerp = interpolatePosition ? _positionLerp : _positionNoLerp;
-
-                if (_position == null)
-                    _position = new Interpolated<Vector3WithParent>(lerp, sendDelta, currentPos, _maxBufferSize, _minBufferSize);
-                else _position.Reset(lerp, sendDelta, currentPos, _maxBufferSize, _minBufferSize);
-            }
-
-            if (syncRotation)
-            {
-                var currentRot = _syncRotation == SyncMode.World ?
-                    new QuaternionWithParent(p, false, _trs.rotation) :
-                    new QuaternionWithParent(p, true, _trs.localRotation);
-                var lerp = interpolateRotation ? _rotationLerp : _rotationNoLerp;
-
-                if (_rotation == null)
-                    _rotation = new Interpolated<QuaternionWithParent>(lerp, sendDelta, currentRot, _maxBufferSize, _minBufferSize);
-                else _rotation.Reset(lerp, sendDelta, currentRot, _maxBufferSize, _minBufferSize);
-            }
-
-            if (syncScale)
-            {
-                var currentScale = new ScaleWithParent(p, _trs.localScale);
-                var lerp = interpolateScale ? _scaleLerp : _scaleNoLerp;
-
-                if (_scale == null)
-                    _scale = new Interpolated<ScaleWithParent>(lerp, sendDelta, currentScale, _maxBufferSize, _minBufferSize);
-                else _scale.Reset(lerp, sendDelta, currentScale, _maxBufferSize, _minBufferSize);
-            }
+            _buffers.Reset(this, p, sendDelta, data);
 
             _send.current.data = data;
             _send.latest.data = data;
@@ -438,7 +371,7 @@ namespace PurrNet
             CaptureUnreliableState();
         }
 
-        private Vector3WithParent MakePositionSample(Transform p, NetworkTransformData data)
+        private Vector3WithParent MakePositionSample(Transform p, in NetworkTransformData data)
         {
             if (data.absolutePosition.HasValue)
             {
@@ -708,19 +641,7 @@ namespace PurrNet
             _resting = false;
             _playback.ClearSmoothing();
 
-            var p = _trs.parent;
-            if (syncPosition && targetPos.HasValue)
-            {
-                if (_useAbsoluteFrame)
-                    _position.Teleport(new Vector3WithParent(this, positionTransform,
-                        positionTransform.ToAbsolute(this, targetPos.Value)));
-                else
-                    _position.Teleport(new Vector3WithParent(p, _syncPosition == SyncMode.Local, targetPos.Value));
-            }
-            if (syncRotation && targetRot.HasValue)
-                _rotation.Teleport(new QuaternionWithParent(p, _syncRotation == SyncMode.Local, targetRot.Value));
-            if (syncScale && targetScale.HasValue)
-                _scale.Teleport(new ScaleWithParent(p, targetScale.Value));
+            _buffers.SnapTargets(this, targetPos, targetRot, targetScale);
         }
 
         [ServerRpc]
@@ -886,9 +807,7 @@ namespace PurrNet
             if (TryResolvePositionTransform(out _))
                 return false;
 
-            return (!syncPosition || _position.bufferSize == 0) &&
-                   (!syncRotation || _rotation.bufferSize == 0) &&
-                   (!syncScale || _scale.bufferSize == 0);
+            return _buffers.IsSettled(this);
         }
 
         private void ApplyLerpedPosition() => _observerPose.Apply(this);
@@ -1001,16 +920,7 @@ namespace PurrNet
         private void TeleportToData(NetworkTransformData data)
         {
             _resting = false;
-            var p = _trs.parent;
-
-            if (syncPosition)
-                _position.Teleport(MakePositionSample(p, data));
-
-            if (syncRotation)
-                _rotation.Teleport(new QuaternionWithParent(p, _syncRotation == SyncMode.Local, data.rotation));
-
-            if (syncScale)
-                _scale.Teleport(new ScaleWithParent(p, data.scale));
+            _buffers.Apply(this, _trs.parent, data, teleport: true);
         }
 
         [NonSerialized] private NetworkTransformReceiveState _receive;
@@ -1209,29 +1119,13 @@ namespace PurrNet
         private void TeleportBuffers(in NetworkTransformState state, Transform p)
         {
             _resting = false;
-
-            if (syncPosition)
-                _position.Teleport(MakePositionSample(p, state.data));
-
-            if (syncRotation)
-                _rotation.Teleport(new QuaternionWithParent(p, _syncRotation == SyncMode.Local, state.data.rotation));
-
-            if (syncScale)
-                _scale.Teleport(new ScaleWithParent(p, state.data.scale));
+            _buffers.Apply(this, p, state.data, teleport: true);
         }
 
         private void AddStateToBuffers(in NetworkTransformState state, Transform p)
         {
             _resting = false;
-
-            if (syncPosition)
-                _position.Add(MakePositionSample(p, state.data));
-
-            if (syncRotation)
-                _rotation.Add(new QuaternionWithParent(p, _syncRotation == SyncMode.Local, state.data.rotation));
-
-            if (syncScale)
-                _scale.Add(new ScaleWithParent(p, state.data.scale));
+            _buffers.Apply(this, p, state.data, teleport: false);
         }
 
         internal void ResetUnreliableStream()
@@ -1364,16 +1258,7 @@ namespace PurrNet
         private void TeleportToState(in NetworkTransformState state)
         {
             _resting = false;
-            var p = ResolveFrameParent(state);
-
-            if (syncPosition)
-                _position.Teleport(MakePositionSample(p, state.data));
-
-            if (syncRotation)
-                _rotation.Teleport(new QuaternionWithParent(p, _syncRotation == SyncMode.Local, state.data.rotation));
-
-            if (syncScale)
-                _scale.Teleport(new ScaleWithParent(p, state.data.scale));
+            _buffers.Apply(this, ResolveFrameParent(state), state.data, teleport: true);
         }
 
         internal bool CanDeltaAgainst(in NetworkTransformState baseline)

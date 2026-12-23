@@ -186,7 +186,7 @@ namespace PurrNet
 
                 if (nt.syncPosition)
                 {
-                    var positionSample = nt._position.Advance(Time.unscaledDeltaTime);
+                    var positionSample = nt._buffers.AdvancePosition(Time.unscaledDeltaTime);
                     worldPos = positionSample.position;
 #if UNITY_PHYSICS_3D
                     if (hasRigidbody)
@@ -206,7 +206,7 @@ namespace PurrNet
 
                 if (nt.syncRotation)
                 {
-                    worldRot = nt._rotation.Advance(Time.unscaledDeltaTime).rotation;
+                    worldRot = nt._buffers.AdvanceRotation(Time.unscaledDeltaTime).rotation;
 #if UNITY_PHYSICS_3D
                     if (hasRigidbody)
                         SetRotation(_rb, worldRot, rotationTolerance);
@@ -235,7 +235,7 @@ namespace PurrNet
 
                 if (nt.syncScale)
                 {
-                    var worldScale = nt._scale.Advance(Time.unscaledDeltaTime).scale;
+                    var worldScale = nt._buffers.AdvanceScale(Time.unscaledDeltaTime).scale;
                     var parentTrs = nt._trs.parent;
                     var ls = parentTrs ? parentTrs.GetLocalScale(worldScale) : worldScale;
                     if (!nt._trs.localScale.Equals(ls))

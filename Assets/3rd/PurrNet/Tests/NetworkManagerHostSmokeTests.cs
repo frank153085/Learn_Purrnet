@@ -68,6 +68,49 @@ namespace PurrNet.Tests
                 manager.scenePlayersModule.IsPlayerLoadedInScene(manager.localPlayer, scene), phase);
 
         [UnityTest]
+        public IEnumerator SpawnedTransformKeepsQueuedSamplesAcrossStrategyChanges()
+        {
+            manager.tickRate = 60;
+            manager.StartHost();
+            yield return WaitForHost("transform spawn");
+            Assert.IsTrue(manager.TryGetSceneID(_host.scene, out var scene));
+            Assert.IsTrue(manager.GetModule<HierarchyFactory>(true).TryGetHierarchy(scene, out var hierarchy));
+
+            var go = new GameObject("Buffered transform");
+            go.SetActive(false);
+            var nt = go.AddComponent<NetworkTransform>();
+            try
+            {
+                nt.PreparePrefabInfo(7, 0, false, false);
+                nt.SetSyncStrategy(new NetworkTransformSyncStrategy { maxSendInterval = 0.3f });
+                hierarchy.ManualEarlySpawn(nt, new NetworkID(701));
+                hierarchy.ManualFinalizeSpawn(nt);
+                Assert.AreEqual(18, nt.adaptiveSendSpacing);
+
+                nt.ApplyAdaptiveSample(nt.capturedState, null);
+                Assert.AreEqual(1, nt.ticksBehind);
+                nt.adaptiveSync = false;
+                Assert.AreEqual(18, nt.adaptiveSendSpacing);
+                Assert.AreEqual(1, nt.ticksBehind);
+                nt.adaptiveSync = true;
+                Assert.AreEqual(1, nt.ticksBehind);
+
+                nt.ClearInterpolation(Vector3.zero, Quaternion.identity, Vector3.one);
+                Assert.AreEqual(0, nt.ticksBehind);
+                nt.SetSyncStrategy(new NetworkTransformSyncStrategy { maxSendInterval = 0f });
+                Assert.AreEqual(2, nt.adaptiveSendSpacing);
+                nt.SetSyncStrategy(new NetworkTransformSyncStrategy { maxSendInterval = 1f });
+                Assert.AreEqual(NetworkTransformCaptureHistory.Capacity - 2, nt.adaptiveSendSpacing);
+            }
+            finally
+            {
+                if (nt.isSpawned)
+                    hierarchy.ManualDespawn(nt);
+                Object.Destroy(go);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator LocalHostRebindsBothRolesAfterRestart()
         {
             int ids = 0;
