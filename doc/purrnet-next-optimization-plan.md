@@ -18,21 +18,21 @@
 
 ## 第四轮分阶段实施计划
 
-**阶段 0 至 7 已完成，阶段 8 组合复验中。** 已验证 22/22，采用 20，保留原实现 2。已单独修复 ByteData.Duplicate 切片偏移。见[第四轮验收记录](./purrnet-round4-validation.md)。
+**阶段 0 至 8 已完成本地验收。** 逐类验证 22/22，采用 20，BitPacker 与 HierarchyV2 保留原实现。ByteData.Duplicate 的切片偏移已单独修复。见[组合复验与未测范围](./purrnet-round4-validation.md#阶段-8-组合复验)、[分组配置路径](./purrnet-round4-validation.md#配置路径对照)和[逐类结果](./purrnet-round4-validation.md#22-个目标类的最终复查)。
 
 先用资源索引和统计计时验证组合能否减少跨类写入，再稳定底层编码、传输和管理器。这样排查对象回池或控制权交接时，可以分别核对消息、连接和身份状态。各阶段按表中顺序验证，回退只涉及出错的改动和依赖它的后续改动。
 
 | 阶段 | 原型与实施顺序 | 交付结果与关键验收 | 可独立回退的范围 |
 | --- | --- | --- | --- |
-| 0 建立对照 | 无生产代码改动 | 固定 `098fe5f`、Unity 版本、编译符号、资源副本和输入。重跑全套测试，保存逐观察者消息、事件顺序及性能波动。先复现下文三项回归用例。 | 测试或数据不能稳定复现时先修正对照，暂缓受影响的原型。 |
-| 1 资源与统计（2） | `NetworkAssets`、`StatisticsManager` 可并行 | 用重复 ID 和资源重载验证索引一致性。另测 Host 两种启动顺序、采样窗口和恢复计时。先评估运行时组合，再单独试验资源生成配置。 | 索引、生成配置和采样计时分开验证。配置失败可保留已通过的索引。 |
-| 2 编码与消息（4） | 先 `BitPacker`，再分两路验证 `DeltaModule` 和 `RPCBatch` → `RPCModule` | 用新旧读写器交叉读写相同输入。检查非对齐边界、槽位复用、批次重入和同帧发送。拆分后仍须经过真实批次，保留[本地嵌套投递断言](../Assets/3rd/PurrNet/Tests/RPCBatchDeliveryTests.cs#L150)。 | 游标、差量索引可分别撤回。批次布局若影响调度，先撤调度再撤布局。 |
-| 3 传输（3） | `UDPTransport`、`WebTransport` 分别验证，再做 `PurrTransport` | 用本地双端核对连接查询、重复关闭、超时与回调内重连。核对 [PurrTransport 使用的通道映射](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1621)、短帧和认证次序。复跑统计订阅。 | 按传输实现分别撤回。共用通道映射有差异时先恢复映射并重测依赖方。 |
-| 4 管理器与玩家（3） | `RawNetManager`、`NetworkManager` 分开验证，再做 `PlayersManager` | 区分两种管理器各自的订阅与 Tick 规则。覆盖离线换层、[监听失败后晋升](../Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs#L448)、旧连接迟到和凭据恢复。复跑阶段 1 的统计与阶段 2 的同帧发送。 | 分别恢复精简管理器绑定、完整管理器绑定或玩家索引。保留通过验证的传输实现。 |
-| 5 身份、退场与归属（3） | `NetworkIdentity` → `HierarchyV2` → `GlobalOwnershipModule`，串行 | 每步复跑回池、退场和异常重试。核对[授权和转移在首次回调前更新整批索引，移除按对象处理](../Assets/3rd/PurrNet/Tests/NetworkIdentityOwnershipTests.cs#L240)。核对生成后的模块编号、空槽和派生回调。 | 身份状态、退场通知和待处理归属请求分别留存对照点。联动异常按依赖逆序撤回。 |
+| 0 建立对照（已完成） | 无生产代码改动 | 固定 `098fe5f`、Unity 版本、编译符号、资源副本和输入。重跑全套测试，保存逐观察者消息、事件顺序及性能波动。先复现下文三项回归用例。 | 测试或数据不能稳定复现时先修正对照，暂缓受影响的原型。 |
+| 1 资源与统计（已采用 2/2） | `NetworkAssets`、`StatisticsManager` 可并行 | 用重复 ID 和资源重载验证索引一致性。另测 Host 两种启动顺序、采样窗口和恢复计时。先评估运行时组合，再单独试验资源生成配置。 | 索引、生成配置和采样计时分开验证。配置失败可保留已通过的索引。 |
+| 2 编码与消息（已采用 3/4） | 先 `BitPacker`，再分两路验证 `DeltaModule` 和 `RPCBatch` → `RPCModule` | 用新旧读写器交叉读写相同输入。检查非对齐边界、槽位复用、批次重入和同帧发送。拆分后仍须经过真实批次，保留[本地嵌套投递断言](../Assets/3rd/PurrNet/Tests/RPCBatchDeliveryTests.cs#L150)。 | 游标、差量索引可分别撤回。批次布局若影响调度，先撤调度再撤布局。 |
+| 3 传输（已采用 3/3） | `UDPTransport`、`WebTransport` 分别验证，再做 `PurrTransport` | 用本地双端核对连接查询、重复关闭、超时与回调内重连。核对 [PurrTransport 使用的通道映射](../Assets/3rd/PurrNet/Runtime/Transports/PurrTransport.cs#L1621)、短帧和认证次序。复跑统计订阅。 | 按传输实现分别撤回。共用通道映射有差异时先恢复映射并重测依赖方。 |
+| 4 管理器与玩家（已采用 3/3） | `RawNetManager`、`NetworkManager` 分开验证，再做 `PlayersManager` | 区分两种管理器各自的订阅与 Tick 规则。覆盖离线换层、[监听失败后晋升](../Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs#L448)、旧连接迟到和凭据恢复。复跑阶段 1 的统计与阶段 2 的同帧发送。 | 分别恢复精简管理器绑定、完整管理器绑定或玩家索引。保留通过验证的传输实现。 |
+| 5 身份、退场与归属（已采用 2/3） | `NetworkIdentity` → `HierarchyV2` → `GlobalOwnershipModule`，串行 | 每步复跑回池、退场和异常重试。核对[授权和转移在首次回调前更新整批索引，移除按对象处理](../Assets/3rd/PurrNet/Tests/NetworkIdentityOwnershipTests.cs#L240)。核对生成后的模块编号、空槽和派生回调。 | 身份状态、退场通知和待处理归属请求分别留存对照点。联动异常按依赖逆序撤回。 |
 | 6 变换同步（已采用 3/3） | `NTUnreliableSendStream` → `NetworkTransformModule` → `NetworkTransform`，串行 | 已核对[双端退场、晋升和迟到确认](../Assets/3rd/PurrNet/Tests/NetworkTransformRegistrationTests.cs#L42)。已验证交接、丢包修复、样本归还和逐观察者消息。组件配置和仓库预制体已同步迁移。 | 配置与运行时交接分开验证。槽位、数组和确认窗口若互相依赖，按相反顺序恢复到最近通过点。 |
 | 7 物理与动画（已采用 4/4） | 两路分别为 `NetworkRigidbodyBase` → `RollbackModule` 和 `NetworkBones` → `NetworkAnimator` | 已验证 2D、3D 校正与恢复，回滚命中次序与去重，骨骼重建、动画触发与控制器替换。合并后复跑父子关系变化、控制权转移和回池重生。 | 刚体配置和校正分别回退。回滚索引、骨骼缓冲、动画动作队列各自保留独立对照。 |
-| 8 综合复验 | 汇总全部 22 个类 | 从启动、生成、重连、控制权交接到回池和停机运行连续场景。重跑完整测试、编译组合、资源检查和性能对照。无论是否迁移配置，都要在隔离环境复验 PurrDiction 预测帧的同帧发送和补帧后的单次校正。 | 如组合后出现差异，按阶段留存的对照点定位首个变化，撤回相关实现和依赖改动，重跑受影响场景。 |
+| 8 综合复验（已完成本地验收） | 全部 22 类 | PlayMode 395/395。已核对配置、程序集、编译组合、完整消息与性能。隔离预测探针检查同帧批次与补帧后的一次校正。 | 跨进程对照使用本地文件交换。公网中继、真实 WebRTC、浏览器及 IL2CPP 运行仍未验证。 |
 
 ### 阶段 0 先固定哪些行为
 
@@ -97,8 +97,8 @@
 
 | 类 | 成员行数 / 实例字段 | 原型拟承担的职责 | 关键对照 |
 | --- | ---: | --- | --- |
-| [NetworkTransform](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.cs#L410) | 1,475 / 36 | 组合控制权缓存与交接操作，协调已有的发送、接收和回放状态。 | 覆盖接管、断线、重连和迟到包，比较姿态、代次和历史。 |
-| [NetworkTransformModule](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.cs#L1101) | 1,574 / 23 | 让注册表统一维护对象列表、槽位和空闲索引。保留现有发送组与确认处理。 | 比较 Host 单端退出、跟随者拆组、旧确认和槽位复用时的逐观察者消息。 |
+| [NetworkTransform](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.cs#L369) | 1,475 / 36 | 组合控制权缓存与交接操作，协调已有的发送、接收和回放状态。 | 覆盖接管、断线、重连和迟到包，比较姿态、代次和历史。 |
+| [NetworkTransformModule](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.cs#L1097) | 1,574 / 23 | 让注册表统一维护对象列表、槽位和空闲索引。保留现有发送组与确认处理。 | 比较 Host 单端退出、跟随者拆组、旧确认和槽位复用时的逐观察者消息。 |
 | [NTUnreliableSendStream](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformUnreliable.cs#L295) | 97 / 23 | 统一处理同一槽位上多组数组的扩容、重置和释放，继续使用连续数组。 | 核对自适应样本引用计数、发送基线和确认窗口，检查每 Tick 分配。 |
 
 ### 消息编码与派发
@@ -114,10 +114,10 @@
 
 | 类 | 成员行数 / 实例字段 | 原型拟承担的职责 | 关键对照 |
 | --- | ---: | --- | --- |
-| [NetworkRigidbodyBase](../Assets/3rd/PurrNet/Runtime/Components/NetworkRigidbody/NetworkRigidbodyBase.cs#L648) | 2,104 / 36 | 扩展已有校正状态，收拢静止纠偏和旋转恢复的计时与判定。 | 对照 2D、3D 临界值、瞬移和策略回调，核对重置后仍需保留的状态。 |
+| [NetworkRigidbodyBase](../Assets/3rd/PurrNet/Runtime/Components/NetworkRigidbody/NetworkRigidbodyBase.cs#L715) | 2,104 / 36 | 扩展已有校正状态，收拢静止纠偏和旋转恢复的计时与判定。 | 对照 2D、3D 临界值、瞬移和策略回调，核对重置后仍需保留的状态。 |
 | [RollbackModule](../Assets/3rd/PurrNet/Runtime/CoreModules/ColliderRollback/RollbackModule.cs#L237) | 1,640 / 15 | 分别组合两种物理系统的碰撞体、历史和边界索引，保留共享去重。 | 比较中间项失效、重复注册、同 Tick 去重、历史命中顺序和分配。 |
-| [NetworkBones](../Assets/3rd/PurrNet/Runtime/Components/NetworkBones/NetworkBones.cs#L112) | 491 / 22 | 组合骨骼顺序、骨骼信息和三组插值数组的装配与释放。 | 核对额外骨骼去重、重生、启停定位、分片及警告次数。 |
-| [NetworkAnimator](../Assets/3rd/PurrNet/Runtime/Components/NetworkAnimator/NetworkAnimatorLogic.cs#L154) | 1,298 / 11 | 组合池化动作队列与批末去重，保留公开动画转发方法。 | 核对同键交错、触发器顺序、控制器切换及清池时机。 |
+| [NetworkBones](../Assets/3rd/PurrNet/Runtime/Components/NetworkBones/NetworkBones.cs#L64) | 491 / 22 | 组合骨骼顺序、骨骼信息和三组插值数组的装配与释放。 | 核对额外骨骼去重、重生、启停定位、分片及警告次数。 |
+| [NetworkAnimator](../Assets/3rd/PurrNet/Runtime/Components/NetworkAnimator/NetworkAnimatorLogic.cs#L276) | 1,298 / 11 | 组合池化动作队列与批末去重，保留公开动画转发方法。 | 核对同键交错、触发器顺序、控制器切换及清池时机。 |
 
 ### 连接、玩家与传输
 
@@ -146,9 +146,9 @@
 | 失去可见性，玩家仍在场景中 | 对符合条件的对象触发移除通知，按需刷新 RPC，随后发送退场消息。 | 回调顺序、静默和未确认对象过滤、发包次数。 |
 | 手动移除并取消异步生成 | 先对取消的根对象发送退场消息，再通知已确认移除的对象。 | 根对象与子对象是否重复通知、临时列表是否只归还一次。 |
 
-建议共用移除通知的操作，继续由各入口决定何时执行。异步取消与重试优先沿用已有的 AsyncObserverTracker。
+实际试验中，共用观察者移除通知的原型未通过性能复测，已保留原入口和 AsyncObserverTracker。详见[阶段 5 记录](./purrnet-round4-validation.md#阶段-5-综合结论)。
 
-**控制权交接。** [定向状态](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.cs#L678)在控制端也可能更新接收代次，同时保留当前姿态。[不可靠状态](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.cs#L1517)遇到控制端会直接跳过。建议增加从接管、断线、恢复到迟到包抵达的连续对照，核对代次、姿态、历史和回调，并覆盖父节点稍后才出现的情况。
+**控制权交接。** [定向状态](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.cs#L614)在控制端也可能更新接收代次，同时保留当前姿态。[不可靠状态](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.cs#L1428)遇到控制端会直接跳过。已验证接管、断线、恢复、迟到包、代次及历史，见[连续回归](../Assets/3rd/PurrNet/Tests/NetworkLifecycleIntegrationTests.cs)。
 
 ## 新配置如何保留仓库内的行为
 
@@ -163,7 +163,7 @@
 
 | 检查对象 | 原型必须证明的结果 |
 | --- | --- |
-| 仓库内的 PurrNet 配置 | [Player.prefab](../Assets/Demos/Simple/Player.prefab#L62) 的缩放和父节点同步均关闭，插值掩码为 255。[上轮试验](./purrnet-refactoring-results.md#配置兼容性决定)中未迁移的副本变为两项开启、掩码 7。首次保存前在副本上核对字段映射，重开后验证值、引用、覆盖和撤销覆盖。再次迁移应零改动。代码和受影响的配置一起回退。 |
+| 仓库内的 PurrNet 配置 | [Player.prefab](../Assets/Demos/Simple/Player.prefab#L63) 的缩放和父节点同步均关闭，插值掩码为 255。[上轮试验](./purrnet-refactoring-results.md#配置兼容性决定)中未迁移的副本变为两项开启、掩码 7。本轮已同步迁移并验证 15 组取值与覆盖记录，详见[配置路径对照](./purrnet-round4-validation.md#配置路径对照)。 |
 | PurrDiction 只读场景 | [SimpleSetup](../Assets/3rd/PurrDiction/Examples/SimpleSetup.unity#L786) 直接保存 NetworkManager、WebTransport、UDPTransport、StatisticsManager 和 PurrTransport 配置。逐组件对照 30 Hz、传输引用、端口 5001 和 8800 等值。另查 [PredictionManager](../Assets/3rd/PurrDiction/Runtime/Core/PredictionManager.cs#L21) 继承的 [NetworkIdentity 字段](../Assets/3rd/PurrDiction/Examples/SimpleSetup.unity#L649)。对仍需读取的路径保留原字段或在 PurrNet 内适配。 |
 | PurrDiction 运行时 | [已知缺失引用](./purrnet-stage-validation.md#L50) 原样记录，检查零新增缺失。另在隔离测试环境中于初始化前提供有效依赖，注明替代项。比较 Host 与客户端的补帧、单次校正、回池重生和[同帧发送顺序](../Assets/3rd/PurrDiction/Runtime/Core/PredictionManager.ServerSending.cs#L39)。只读加载通过不能证明预测玩法通过。 |
 | Inspector 和代码生成 | 核对[管理器属性路径](../Assets/3rd/PurrNet/Editor/NetworkManagerInspector.Settings.cs#L19)、[脚本默认引用](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs.meta#L6)、[身份组件的原字段名](../Assets/3rd/PurrNet/Editor/NetworkIdentityInspector.cs#L46)和[测试反射路径](../Assets/3rd/PurrNet/Tests/NetworkTransformUpdateTests.cs#L97)。[代码生成器](../Assets/3rd/PurrNet/Codegen/PostProcessor.cs#L5078)直接扫描模块字段，避免将这些字段随配置嵌套。对照生成后的模块编号、RPC 和消息字节。 |

@@ -274,3 +274,73 @@ UDP 单项 P95 首测 +6.78%、复测 −4.96%。Web 单项中位 +2.87%、P95 +
 另用 1 MiB 正对照验证托管堆采样。预热 128 轮、暂停 GC 后独立测两次，11 组稳态方法各 1,024 轮前后均未检测到堆增长。骨骼重建原本需要分配，每 32 轮原版 737,280 至 745,472 字节，组合版 733,184 至 737,280 字节。此结果不能排除采样粒度以下的小额分配。
 
 阶段 7 采用四项，累计逐类验证 22/22，采用 20，保留原实现 2。
+
+## 阶段 8 组合复验
+
+第四轮从 `098fe5f` 开始，运行时与配置截至 `4072a88`。最终结论为 22 项均已验证，采用 20 项，BitPacker 和 HierarchyV2 保留原实现。ByteData 的切片修复独立统计。
+
+### 全链路与边界
+
+- **测试**　Unity 2022.3.62f3 在隔离工程通过 395/395 项。仓库内 PurrNet 套件 393 项，隔离预测探针 2 项。无跳过、无重试。独立品控复核了测试报告和清理路径，运行日志仅有订阅异常隔离用例预期的两条异常。两个隔离工程各 500 份 PurrNet 运行时源码与工作树一致。
+- **连续场景**　[NetworkLifecycleIntegrationTests](../Assets/3rd/PurrNet/Tests/NetworkLifecycleIntegrationTests.cs) 在本地服务器走完登录、场景就绪、生成、换主、超时接管、相同凭据重连、退场、同一实例换 ID 再生和停服。模拟远端连接、登录及入站消息，直接注入权威位姿，禁用定向出站 RPC。未覆盖独立客户端的渲染。旧确认、异常重试、对象池订阅和 UDP 的两种回环测试也通过。
+- **预测**　同帧发送探针的 Host 批次仍为 26 字节。另一条测试借用 Host 的客户端模块，临时模拟客户端角色并注入一条真实编码的权威检查点。3 次前推、3 次回放、一次恢复和一次误差累计，随后第二次 Update 没有重复校正。未改仓库内 PurrDiction，未复验跨进程物理世界或公网抖动。
+- **消息**　第四轮起点与终版在独立播放器中按相同 ID 和输入对照，20 种场景的 90 行统计及完整字节一致。正式消息 405,359 条，共 212,864,500 字节，另有 41,094 条预热消息。独立的双向编解码检查中，原版写、终版读写、原版再读通过，20,167 字节完全相同。这里的跨进程对照采用本地文件交换。
+- **构建**　Windows Mono 播放器和 Editor 测试正常。另按 Unity 的响应文件及本地引用做 11 组 C# 编译，覆盖精简 Player、WebGL、精简 WebGL、模拟网络、禁用动画、Addressables 的 Editor/Player/WebGL、仅 2D、仅 3D 及双物理关闭。全部成功。WebGL 仅编译，未验证浏览器、IL2CPP、Unity 6 专用分支、真实 WebRTC 协商或外网中继。
+- **资源**　[SimpleSetup](../Assets/3rd/PurrDiction/Examples/SimpleSetup.unity) 的 30 Hz、Web 端口 5001、UDP 端口 8800、预制体集合和可见性引用保持原值。该场景原有两处管理器配置引用以及 MinimalSetup 的一处仍未解析。静态核对还发现 SimpleSetup 另外五处脚本或材质 GUID 在当前资源及包缓存中找不到，均为基线已有。共享资产、业务代码、场景、既有脚本 GUID 和 PurrDiction 均未改动。唯一随组件迁移的业务资源是 Player.prefab 的 NetworkTransform 配置。从原版重放字段映射与工作树一致，重复映射零改动。
+
+### 累计性能复验
+
+对照 `098fe5f` 与最终运行时，使用同一台机器和 Windows Mono 播放器。每个负载交替运行 5 组，单组预热 300 轮、采样 3,000 轮。每个指标逐组取中位数，变化率以原版为分母。详见[各组计时样本](./purrnet-round4-samples.csv)。`matched_counter` 按场景记录两版一致的正式包数、操作结果校验值或对象复用顺序校验值，池峰值按对象数记录。
+
+- **变换同步**　20 种负载的中位耗时变化为 −4.92% 至 +3.80%，P95 为 −16.10% 至 +3.88%。两项最大增幅都在 1,000 个移动对象、8 名观察者的场景，中位 1,342.2 → 1,393.2 µs，P95 1,625.0 → 1,688.1 µs。最终的 [90 行逐观察者数据](./purrnet-observer-metrics.csv)与仓库已有统计逐行相同，完整二进制按同次运行的两端分别核对。
+- **物理与动画**　12 种负载的中位耗时变化为 −18.82% 至 +1.02%，P95 为 −17.44% 至 +0.58%。两组未命中查询的中位数均持平，长动画批次中位耗时 28.2 → 24.3 µs。
+- **集中回池**　预制体池和场景池各测 100 与 1,000 个实例。每轮先全部借出，场景池同时验证重认领与剩余项回收，再核对回池数量。两版的顺序校验值相同，借出与空闲峰值均等于对应对象数。4 种负载的中位耗时变化为 −0.36% 至 +0.06%，P95 为 −1.76% 至 +1.79%。这项测试验证身份池的集中取还，未叠加观察者发包。
+
+以上 36 种负载的 180 组新旧对照均核对计数或结果，按各负载 5 轮统计的中位数判断回退。个别单轮仍有波动。分配另用阶段 6、7 的暂停 GC 和正对照检查，不能从计时器的分配计数推断零分配。
+
+### 配置路径对照
+
+外部项目如需采用本版，应先在副本上迁移旧预制体、场景、变体覆盖和按字符串访问的字段路径。将原名称去掉开头的下划线，加上对应组名和点号。例如 `_syncScale` 迁至 `_channels.syncScale`。下表以第四轮起点为准。控制权字段在两个组件上同名，均迁至各自的 `_authority.ownerAuth`。旧的 `_clientAuth` 别名需按控制权字段处理。仓库内没有引入运行时双写或通用迁移器。
+
+| 组件 | 组入口 | 组内字段 |
+| --- | --- | --- |
+| NetworkTransform | `_channels` | `syncPosition`、`syncRotation`、`syncScale`、`syncParent` |
+| NetworkTransform | `_buffer` | `interpolateSettings`、`minBufferSize`、`maxBufferSize`、`characterControllerPatch` |
+| NetworkTransform | `_authority` | `ownerAuth`、`interpolationTiming`、`adaptiveSynchronization` |
+| NetworkRigidbodyBase | `_authority` | `ownerAuth`、`space`、`syncParent`、`useParentFramePositionError` |
+| NetworkRigidbodyBase | `_smoothing` | `interpolationDelay`、`autoInterpolationDelay`、`predictionFactor`、`maxExtrapolationDuration` |
+| NetworkRigidbodyBase | `_spring` | `positionStrength`、`correctionRange`、`rotationCorrection`、`rotationStrength` |
+| NetworkRigidbodyBase | `_snap` | `hardSnapDistance`、`resetLinearVelocityOnSnap`、`hardSnapAngle`、`resetAngularVelocityOnSnap`、`acceptableRotationError` |
+| NetworkRigidbodyBase | `_recovery` | `stallRecoveryDelay`、`settledSnapPositionError`、`hardSnapOnStall` |
+| NetworkRigidbodyBase | `_thresholds` | `positionChangeThreshold`、`rotationChangeThreshold`、`velocityStopThreshold` |
+
+### 22 个目标类的最终复查
+
+同一套 Roslyn 统计合并所有 partial，排除嵌套类型内部成员、常量、静态字段和自动属性的隐式字段。直接成员行数合计 25,297 → 23,625，显式实例字段 491 → 390。达到 1,000 行的类从 14 降至 11，达到 20 个字段的类从 17 降至 7，同时达到两项的类从 9 降至 6。
+
+统计直接成员只能衡量宿主承担的职责。全包 Runtime 共修改或新增 64 个 C# 文件，Git 差异为增加 3,372 行、删除 2,596 行，净增加 776 行。分组没有消除原本要保存的数据。以阶段 6 和 7 为例，发送槽位、注册表、控制状态、骨骼容器、回滚索引、动画队列分别有 110、136、56、117、49、81 行直接成员。控制状态另有 3 个自动属性。6 个刚体配置组仍保存 23 项设置，3 个变换配置组仍保存 11 项设置。
+
+| 目标类 | 成员行数 | 实例字段 | 其中显式序列化 | 保留的边界与理由 |
+| --- | ---: | ---: | ---: | --- |
+| HierarchyV2 | 2,583 → 2,583 | 25 → 25 | 0 | 保留原实现。观察者分发原型在连续测量中超线，退场与延迟可见性仍共用现有队列。 |
+| NetworkIdentity | 2,196 → 2,052 | 27 → 25 | 11 | 双端角色、父子关系与生成事件共用身份。重复生成与末端退场已由 SpawnLifecycle 统一判断，回池时仍须按身份的固定顺序清理订阅。 |
+| GlobalOwnershipModule | 1,018 → 969 | 11 → 11 | 0 | 待认领队列已接管取消和重试，权限检查留在模块。 |
+| NetworkTransform | 1,475 → 1,384 | 36 → 26 | 3 | 通道、插值缓冲、控制权和时序分组保存。采样、代次、接收及回放分别已有状态持有者，同 Tick 的捕获顺序留在组件。 |
+| NetworkTransformModule | 1,574 → 1,464 | 23 → 21 | 0 | 按 ID 遍历和复用槽位同属注册表。发送组、扇出与确认必须使用同一 Tick 和注册代次，模块保留调度入口。 |
+| NTUnreliableSendStream | 97 → 57 | 23 → 17 | 0 | 槽位数组由一处扩容，确认窗口仍按连接独立。 |
+| RPCBatch | 1,040 → 802 | 24 → 19 | 0 | 组成员、反向索引和空闲槽统一维护。 |
+| RPCModule | 1,092 → 1,035 | 10 → 7 | 0 | 批次及强制刷新归调度器。不同签名的收发入口共享权限检查与重放逻辑，逐签名拆类会重复校验。 |
+| DeltaModule | 1,018 → 956 | 21 → 14 | 0 | 发送索引和最近访问缓存共用生命周期。 |
+| BitPacker | 1,141 → 1,141 | 5 → 5 | 0 | 保留原实现。游标组合原型超过性能阈值，缓冲区仍由原类管理。 |
+| NetworkRigidbodyBase | 2,104 → 2,013 | 36 → 19 | 9 | 六组配置和单一纠偏状态已分开。剩余接口负责物理适配、父系变换和权威状态应用，须在同一校正周期按序执行。 |
+| RollbackModule | 1,640 → 1,574 | 15 → 7 | 0 | 一个索引管理一个物理维度。查询保留 2D 和 3D 各自的结果类型、无分配缓存和命中顺序，放弃复制成对引用的遍历。 |
+| NetworkBones | 491 → 392 | 22 → 18 | 8 | 骨骼顺序与插值缓冲一起重建，组件保留分片和发送。 |
+| NetworkAnimator | 1,298 → 1,186 | 11 → 11 | 4 | 队列接管租借与去重。公开转发方法仍逐项更新 Unity Animator，保持原有参数及即时副作用。 |
+| NetworkManager | 1,814 → 1,770 | 35 → 33 | 15 | 配置占 15 项。传输订阅与迁移退出标记已收拢，双端启动和停机仍共用同一管理器与模块实例。 |
+| RawNetManager | 398 → 270 | 20 → 11 | 5 | 双端绑定各自管理模块、订阅、Tick 和清理。 |
+| PlayersManager | 629 → 555 | 20 → 16 | 0 | 重连凭据和转服待回归名单统一维护，在线连接分开管理。 |
+| PurrTransport | 1,688 → 1,650 | 32 → 31 | 12 | 12 项是资源配置。两端选路、直连、中继与离线通知共用端点和在线名单，拆为两张可写表会引入同步问题。 |
+| UDPTransport | 555 → 525 | 20 → 16 | 7 | 连接索引与释放路径集中维护。 |
+| WebTransport | 457 → 435 | 22 → 19 | 11 | 关闭标志和心跳统一维护，跨客户端重建保留发包时钟。 |
+| NetworkAssets | 490 → 323 | 22 → 13 | 6 | 资源索引与共享资产配置分开。 |
+| StatisticsManager | 499 → 489 | 31 → 26 | 13 | 配置占 13 项。发送探针已有独立计划，界面采样和收包停滞统计仍从同一连接读取。 |
