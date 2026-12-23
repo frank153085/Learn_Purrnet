@@ -319,7 +319,7 @@ namespace PurrNet
 
         public bool hasOwner => owner.HasValue;
 
-        Queue<Action> _onSpawnedQueue;
+        [NonSerialized] private SpawnLifecycle _spawnLifecycle;
 
         /// <summary>
         /// Returns if you can control this object.
@@ -468,8 +468,7 @@ namespace PurrNet
         [UsedImplicitly]
         public void QueueOnSpawned(Action action)
         {
-            _onSpawnedQueue ??= new Queue<Action>();
-            _onSpawnedQueue.Enqueue(action);
+            _spawnLifecycle.Enqueue(action);
         }
 
         public NetworkIdentity GetRootIdentity()
@@ -852,11 +851,10 @@ namespace PurrNet
             _clientRole.ResetForPool();
             _cachedHasConnectedOwner = false;
             _moduleRegistry.ResetForPool();
-            _spawnedCount = 0;
-            _onSpawnedQueue?.Clear();
+            _spawnLifecycle.ClearPendingSpawns();
             _subscriptions.Reset(this);
             isInPool = true;
-            _wasEarlySpawned = false;
+            _spawnLifecycle.ResetEarlySpawn();
             isManualSpawn = false;
             _observerState.ResetOverrides();
         }
@@ -1118,10 +1116,7 @@ namespace PurrNet
             }
         }
 
-        private int _spawnedCount;
-        private bool _wasEarlySpawned;
-
-        public bool isFullySpawned => _spawnedCount > 0;
+        public bool isFullySpawned => _spawnLifecycle.isFullySpawned;
 
         public bool isManualSpawn { get; internal set; }
 
@@ -1223,106 +1218,12 @@ namespace PurrNet
             RecacheHasConnectedOwner();
 
             _subscriptions.OnSpawn(this, asServer);
-
-            try
-            {
-                OnSpawned(asServer);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-            }
-
-            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-            {
-                try
-                {
-                    _moduleRegistry.registered[i].OnSpawn(asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-
-            if (_spawnedCount == 0)
-            {
-                while (_onSpawnedQueue is { Count: > 0 })
-                    _onSpawnedQueue.Dequeue().Invoke();
-
-                try
-                {
-                    OnSpawned();
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-
-                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-                {
-                    try
-                    {
-                        _moduleRegistry.registered[i].OnSpawn();
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
-                }
-            }
-
-            _spawnedCount++;
+            _spawnLifecycle.NotifySpawn(this, asServer);
         }
 
         internal void TriggerEarlySpawnEvent(bool asServer)
         {
-            try
-            {
-                OnEarlySpawn(asServer);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-            }
-
-            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-            {
-                try
-                {
-                    _moduleRegistry.registered[i].OnEarlySpawn(asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-
-            if (!_wasEarlySpawned)
-            {
-                try
-                {
-                    OnEarlySpawn();
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-
-                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-                {
-                    try
-                    {
-                        _moduleRegistry.registered[i].OnEarlySpawn();
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
-                }
-
-                _wasEarlySpawned = true;
-            }
+            _spawnLifecycle.NotifyEarlySpawn(this, asServer);
         }
 
         internal void TriggerDespawnEvent(bool asServer, bool preserveModules = false)
@@ -1331,53 +1232,7 @@ namespace PurrNet
 
             _subscriptions.OnDespawn(this, asServer);
 
-            --_spawnedCount;
-            _wasEarlySpawned = false;
-
-            try
-            {
-                OnDespawned(asServer);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-            }
-
-            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-            {
-                try
-                {
-                    _moduleRegistry.registered[i].OnDespawned(asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-
-            if (_spawnedCount == 0)
-            {
-                try
-                {
-                    OnDespawned();
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-
-                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-                {
-                    try
-                    {
-                        _moduleRegistry.registered[i].OnDespawned();
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e);
-                    }
-                }
-            }
+            _spawnLifecycle.NotifyDespawn(this, asServer);
 
             if (asServer)
             {
@@ -1389,7 +1244,7 @@ namespace PurrNet
 
             RecacheHasConnectedOwner();
 
-            if (_spawnedCount == 0 && !preserveModules)
+            if (_spawnLifecycle.canClearModules && !preserveModules)
                 _moduleRegistry.ClearAfterDespawn();
         }
 
