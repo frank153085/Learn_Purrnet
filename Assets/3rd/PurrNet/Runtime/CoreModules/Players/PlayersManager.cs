@@ -141,18 +141,12 @@ namespace PurrNet.Modules
 
         private ulong _playerIdCounter;
 
-        private readonly Dictionary<Connection, PlayerID>
-            _connectionToPlayerId = new Dictionary<Connection, PlayerID>();
-
-        private readonly Dictionary<PlayerID, Connection> _playerToConnection = new Dictionary<PlayerID, Connection>();
-
-        private readonly List<PlayerID> _players = new List<PlayerID>();
-        private readonly HashSet<PlayerID> _allSeenPlayers = new HashSet<PlayerID>();
+        private readonly PlayerConnectionIndex _roster = new(initialCapacity: 0);
         private readonly HashSet<int> _promotedStaleConnectionIds = new HashSet<int>();
         private PlayerID? _promotedLocalPlayerId;
         private bool _isPromotingToServer;
 
-        public IReadOnlyList<PlayerID> players => _players;
+        public IReadOnlyList<PlayerID> players => _roster.players;
 
         public PlayerID? localPlayerId { get; private set; }
 
@@ -167,7 +161,7 @@ namespace PurrNet.Modules
                 return _networkManager.rawTransport.GetMTU(default, channel, false);
             }
 
-            if (_playerToConnection.TryGetValue(player, out var p))
+            if (_roster.TryGetConnection(player, out var p))
                 return _networkManager.rawTransport.GetMTU(p, channel, true);
 
             if (player == PlayerID.hostView)
@@ -299,7 +293,7 @@ namespace PurrNet.Modules
                 return false;
             }
 
-            return _playerToConnection.TryGetValue(playerId, out conn);
+            return _roster.TryGetConnection(playerId, out conn);
         }
 
         /// <summary>
@@ -309,7 +303,7 @@ namespace PurrNet.Modules
         /// <returns>Whether the player is connected</returns>
         public bool IsPlayerConnected(PlayerID playerId)
         {
-            return _playerToConnection.ContainsKey(playerId);
+            return _roster.HasConnection(playerId);
         }
 
         /// <summary>
@@ -317,13 +311,13 @@ namespace PurrNet.Modules
         /// </summary>
         public bool TryGetPlayer(Connection conn, out PlayerID playerId)
         {
-            return _connectionToPlayerId.TryGetValue(conn, out playerId);
+            return _roster.TryGetPlayer(conn, out playerId);
         }
 
         internal bool TryGetAuthenticatedPlayer(Connection conn, out PlayerID playerId)
         {
             if (_asServer && !_isPromotingToServer &&
-                _connectionToPlayerId.TryGetValue(conn, out playerId) && !playerId.isServer)
+                _roster.TryGetPlayer(conn, out playerId) && !playerId.isServer)
                 return true;
 
             playerId = default;
@@ -352,7 +346,7 @@ namespace PurrNet.Modules
         /// </summary>
         public bool IsValidPlayer(PlayerID playerId)
         {
-            return _players.Contains(playerId);
+            return _roster.Contains(playerId);
         }
 
         /// <summary>
@@ -363,7 +357,7 @@ namespace PurrNet.Modules
         {
             if (!playerId.HasValue)
                 return false;
-            return _players.Contains(playerId.Value);
+            return _roster.Contains(playerId.Value);
         }
 
         /// <summary>
@@ -376,7 +370,7 @@ namespace PurrNet.Modules
                 throw new InvalidOperationException("Cannot create a bot from a client.");
 
             var playerId = new PlayerID(++_playerIdCounter, true);
-            if (RegisterPlayer(default, playerId, out var isReconnect))
+            if (_roster.Register(default, playerId, out var isReconnect))
             {
                 SendNewUserToAllClients(default, playerId);
                 TriggerOnJoinedEvent(playerId, isReconnect);
@@ -393,7 +387,7 @@ namespace PurrNet.Modules
         /// <param name="playerId"></param>
         public void KickPlayer(PlayerID playerId)
         {
-            if (_playerToConnection.TryGetValue(playerId, out var conn))
+            if (_roster.TryGetConnection(playerId, out var conn))
                 CloseKickedConnection(conn);
             UnregisterPlayer(playerId);
             SendUserLeftToAllClients(playerId);
@@ -497,9 +491,9 @@ namespace PurrNet.Modules
 
         public void TransferToNewServer()
         {
-            for (var i = 0; i < _players.Count; i++)
+            for (var i = 0; i < players.Count; i++)
             {
-                var player = _players[i];
+                var player = players[i];
                 if (!player.isBot && !player.isServer && player != localPlayerId && !_carriedPlayers.Contains(player))
                     _carriedPlayers.Add(player);
             }
@@ -520,27 +514,21 @@ namespace PurrNet.Modules
             _localCookie = null;
             lastNid = null;
             localPlayerId = null;
-            for (var i = _players.Count - 1; i >= 0; i--)
-                UnregisterPlayer(_players[i]);
+            UnregisterAllPlayers();
         }
 
         public void PostTransferToNewServer()
         {
-            /*for (var i = _players.Count - 1; i >= 0; i--)
-                UnregisterPlayer(_players[i]);*/
         }
 
         public void PostPromoteToServerModule()
         {
-            using var keys = DisposableList<Connection>.Create(_connectionToPlayerId.Keys);
+            using var keys = DisposableList<Connection>.Create(_roster.connections);
             for (var i = 0; i < keys.Count; i++)
             {
                 if (_promotedLocalPlayerId.HasValue &&
-                    _connectionToPlayerId.TryGetValue(keys[i], out var playerId) &&
-                    playerId == _promotedLocalPlayerId.Value)
+                    _roster.DetachPromotedLocalPlayer(keys[i], _promotedLocalPlayerId.Value))
                 {
-                    _connectionToPlayerId.Remove(keys[i]);
-                    _playerToConnection.Remove(playerId);
                     _promotedStaleConnectionIds.Add(keys[i].connectionId);
                     continue;
                 }
@@ -552,7 +540,7 @@ namespace PurrNet.Modules
                 catch (Exception e) { PurrLogger.LogException(e); }
             }
 
-            _connectionToPlayerId.Clear();
+            _roster.ClearPromotedConnectionIds();
             _promotedLocalPlayerId = null;
             _isPromotingToServer = false;
         }
@@ -652,7 +640,7 @@ namespace PurrNet.Modules
                     return;
             }
 
-            if (!_isPromotingToServer && _connectionToPlayerId.TryGetValue(conn, out var registered) &&
+            if (!_isPromotingToServer && _roster.TryGetPlayer(conn, out var registered) &&
                 (!TryGetPlayerOfCookie(data.cookie, out var claimed) || claimed != registered))
                 return;
 
@@ -667,9 +655,9 @@ namespace PurrNet.Modules
                 }
             }
 
-            if (_players.Contains(playerId))
+            if (_roster.Contains(playerId))
             {
-                if (_playerToConnection.TryGetValue(playerId, out var oldConn) && oldConn != conn)
+                if (_roster.TryGetConnection(playerId, out var oldConn) && oldConn != conn)
                 {
                     PurrLogger.LogWarning(
                         "Client reconnected with the cookie of a still-connected player; closing their previous connection.");
@@ -677,7 +665,7 @@ namespace PurrNet.Modules
                     SendUserLeftToAllClients(playerId);
                     _transport.CloseConnection(oldConn);
                 }
-                else if (_playerToConnection.ContainsKey(playerId))
+                else if (_roster.HasConnection(playerId))
                 {
                     _transport.CloseConnection(conn);
                     PurrLogger.LogError(
@@ -693,12 +681,12 @@ namespace PurrNet.Modules
             _broadcastModule.Send(conn, new ServerLoginResponse(playerId, lastNidId, data.cookie));
 
             SendSnapshotToClient(conn);
-            if (IsPlayerConnection(conn, playerId))
+            if (_roster.Matches(conn, playerId))
             {
                 SendNewUserToAllClients(conn, playerId);
                 TriggerOnJoinedEvent(playerId, true);
             }
-            else if (RegisterPlayer(conn, playerId, out var isReconnect))
+            else if (_roster.Register(conn, playerId, out var isReconnect))
             {
                 SendNewUserToAllClients(conn, playerId);
                 TriggerOnJoinedEvent(playerId, isReconnect);
@@ -707,7 +695,7 @@ namespace PurrNet.Modules
 
         private void OnPlayerJoinedEvent(Connection conn, PlayerJoinedEvent data, bool asServer)
         {
-            if (RegisterPlayer(data.connection, data.playerId, out var isReconnect))
+            if (_roster.Register(data.connection, data.playerId, out var isReconnect))
             {
                 _carriedPlayers.Remove(data.playerId);
                 if (data.cookie != null)
@@ -766,7 +754,7 @@ namespace PurrNet.Modules
         private void SendToLoggedIn<T>(T data, Connection? except = null)
         {
             _loggedInConnections.Clear();
-            foreach (var conn in _connectionToPlayerId.Keys)
+            foreach (var conn in _roster.connections)
             {
                 if (conn != except)
                     _loggedInConnections.Add(conn);
@@ -798,46 +786,16 @@ namespace PurrNet.Modules
 
         private void SendUserLeftToAllClients(PlayerID playerId)
         {
-            Connection? left = _playerToConnection.TryGetValue(playerId, out var conn) ? conn : null;
+            Connection? left = _roster.TryGetConnection(playerId, out var conn) ? conn : null;
             SendToLoggedIn(new PlayerLeftEvent(playerId), left);
         }
 
         private void SendSnapshotToClient(Connection conn)
         {
-            using var batch = DisposableList<PlayerJoinedEvent>.Create(_players.Count);
-            foreach (var (playerId, playerConn) in _playerToConnection)
+            using var batch = DisposableList<PlayerJoinedEvent>.Create(players.Count);
+            foreach (var (playerId, playerConn) in _roster)
                 batch.Add(GetPlayerJoinEvent(playerId, playerConn));
             _broadcastModule.Send(conn, new PlayerSnapshotEvent(batch));
-        }
-
-        private bool IsPlayerConnection(Connection conn, PlayerID playerId)
-        {
-            return _connectionToPlayerId.TryGetValue(conn, out var registeredPlayer) &&
-                   registeredPlayer == playerId;
-        }
-
-        private bool RegisterPlayer(Connection conn, PlayerID player, out bool isReconnect)
-        {
-            if (_connectionToPlayerId.ContainsKey(conn))
-            {
-                isReconnect = false;
-                return false;
-            }
-
-            if (!_players.Contains(player))
-                _players.Add(player);
-
-            if (conn.isValid)
-            {
-                if (_playerToConnection.TryGetValue(player, out var staleConn) && staleConn != conn)
-                    _connectionToPlayerId.Remove(staleConn);
-
-                _connectionToPlayerId[conn] = player;
-                _playerToConnection[player] = conn;
-            }
-
-            isReconnect = !_allSeenPlayers.Add(player);
-            return true;
         }
 
         private void TriggerOnJoinedEvent(PlayerID player, bool isReconnect)
@@ -861,35 +819,13 @@ namespace PurrNet.Modules
             catch (Exception e) { PurrLogger.LogException(e); }
         }
 
-        private void UnregisterPlayer(Connection conn)
+        private void UnregisterAllPlayers()
         {
-            if (!_connectionToPlayerId.TryGetValue(conn, out var playerID))
-                return;
-
-            try
-            {
-                onPrePlayerLeft?.Invoke(playerID, _asServer);
-            }
-            catch (Exception e) { PurrLogger.LogException(e); }
-
-            _players.Remove(playerID);
-            _playerToConnection.Remove(playerID);
-            _connectionToPlayerId.Remove(conn);
-
-            try
-            {
-                onPlayerLeft?.Invoke(playerID, _asServer);
-            }
-            catch (Exception e) { PurrLogger.LogException(e); }
-
-            try
-            {
-                onPostPlayerLeft?.Invoke(playerID, _asServer);
-            }
-            catch (Exception e) { PurrLogger.LogException(e); }
+            for (var i = players.Count - 1; i >= 0; i--)
+                UnregisterPlayer(players[i]);
         }
 
-        private void UnregisterPlayer(PlayerID playerId)
+        private void UnregisterPlayer(PlayerID playerId, Connection? disconnected = null)
         {
             try
             {
@@ -897,10 +833,7 @@ namespace PurrNet.Modules
             }
             catch (Exception e) { PurrLogger.LogException(e); }
 
-            if (_playerToConnection.TryGetValue(playerId, out var conn))
-                _connectionToPlayerId.Remove(conn);
-            _players.Remove(playerId);
-            _playerToConnection.Remove(playerId);
+            _roster.Remove(playerId, disconnected);
 
             try
             {
@@ -928,8 +861,7 @@ namespace PurrNet.Modules
 
             _pendingKicks.Clear();
 
-            for (var i = _players.Count - 1; i >= 0; i--)
-                UnregisterPlayer(_players[i]);
+            UnregisterAllPlayers();
         }
 
         public void OnDisconnected(Connection conn, bool asServer)
@@ -945,10 +877,12 @@ namespace PurrNet.Modules
             if (_promotedStaleConnectionIds.Remove(conn.connectionId))
                 return;
 
-            if (_connectionToPlayerId.TryGetValue(conn, out var playerId))
+            if (_roster.TryGetPlayer(conn, out var playerId))
                 SendUserLeftToAllClients(playerId);
 
-            UnregisterPlayer(conn);
+            // Sending can invoke user code, so resolve the mapping again afterwards.
+            if (_roster.TryGetPlayer(conn, out playerId))
+                UnregisterPlayer(playerId, conn);
         }
 
         readonly Dictionary<PlayerID, NetworkID> _lastNidId = new Dictionary<PlayerID, NetworkID>();
