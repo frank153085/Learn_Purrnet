@@ -30,6 +30,31 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void CustomStrategySurvivesTurningAdaptiveSyncOffAndOn()
+        {
+            var nt = _object.AddComponent<NetworkTransform>();
+            var custom = new NetworkTransformSyncStrategy();
+            nt.SetSyncStrategy(custom);
+            Assert.AreSame(custom, nt.activeStrategy);
+            Assert.IsTrue(nt.hasSyncStrategy);
+
+            nt.adaptiveSync = false;
+            Assert.IsNull(nt.activeStrategy);
+            Assert.IsFalse(nt.hasSyncStrategy);
+            nt.adaptiveSyncLevel = AdaptiveSyncLevel.Aggressive;
+            Assert.AreSame(custom, nt.activeStrategy);
+
+            nt.SetSyncStrategy(null);
+            var standard = nt.activeStrategy;
+            Assert.IsInstanceOf<NetworkTransformDefaultStrategy>(standard);
+            nt.adaptiveSyncLevel = AdaptiveSyncLevel.Conservative;
+            Assert.AreNotSame(standard, nt.activeStrategy);
+            nt.adaptiveSyncLevel = AdaptiveSyncLevel.Aggressive;
+            Assert.AreSame(standard, nt.activeStrategy);
+            Assert.AreEqual(2, nt.adaptiveSendSpacing, "unspawned transforms have no tick source");
+        }
+
+        [Test]
         public void PoolingAPlainTransformKeepsOnlyOneFrameCallback()
         {
             var nt = _object.AddComponent<NetworkTransform>();
@@ -64,6 +89,24 @@ namespace PurrNet.Tests
 #endif
 
 #if UNITY_EDITOR
+        [Test]
+        public void ExistingPrefabPropertiesOverrideTheTransformDefaults()
+        {
+            var nt = _object.AddComponent<NetworkTransform>();
+            Assert.IsTrue(nt.syncScale && nt.syncParent);
+            var serialized = new UnityEditor.SerializedObject(nt);
+            serialized.FindProperty("_syncScale").boolValue = false;
+            serialized.FindProperty("_syncParent").boolValue = false;
+            serialized.FindProperty("_interpolateSettings").intValue = 255;
+            serialized.FindProperty("_ownerAuth").boolValue = false;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+            Assert.IsFalse(nt.syncScale);
+            Assert.IsFalse(nt.syncParent);
+            Assert.IsFalse(nt.ownerAuth);
+            serialized.Update();
+            Assert.AreEqual(255, serialized.FindProperty("_interpolateSettings").intValue);
+        }
+
         [Test]
         public void EditingTimingOnlyMovesAnActiveSubscription()
         {
