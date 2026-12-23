@@ -42,6 +42,8 @@ NetworkManager
 | 每个网络身份 | 记录 ID、owner、观察者、生命周期，挂载同步字段 | [NetworkIdentity](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/NetworkIdentity.cs#L18) · [NetworkModule](../Assets/3rd/PurrNet/Runtime/Components/NetworkModule/NetworkModule.cs#L15) |
 | 编译阶段 | 给 RPC 生成发送包装和接收分派，生成序列化器及对象模块初始化代码 | [PostProcessor](../Assets/3rd/PurrNet/Codegen/PostProcessor.cs#L4414) · [注册对象模块](../Assets/3rd/PurrNet/Codegen/PostProcessor.cs#L5327) |
 
+在 Inspector 里改启动选项时，从 [NetworkManagerInspector.OnEnable](../Assets/3rd/PurrNet/Editor/NetworkManagerInspector.cs#L38) 跟到[配置分组](../Assets/3rd/PurrNet/Editor/NetworkManagerInspector.Settings.cs)。启动、连接与共享资源、运行参数分别绑定同一个管理器上的属性。旧场景里的 `_tickRate` 等字段仍在原路径。
+
 ### Host 为什么有时会执行两次
 
 [StartHost](../Assets/3rd/PurrNet/Runtime/Managers/NetworkManager.cs#L1668) 在常规模式下依次启动服务端和客户端。两端共用一个管理器，但各有一个 `ModulesCollection`。在 Host 上 `isServer`、`isClient` 可以同时为真。回调里的 `asServer` 表示本次执行的身份。
@@ -87,6 +89,8 @@ NetworkManager
 
 玩家离开可见范围时，服务端可以只向该玩家发 Despawn。服务端对象和其他玩家的副本仍可存在。要跟读真正的注销流程，从 [HierarchyV2.Despawn](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/HierarchyV2.cs#L1993) 进入。对象回池时，[ResetIdentity](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/NetworkIdentity.cs#L818) 重置双端状态并调用 [IdentitySubscriptions.Reset](../Assets/3rd/PurrNet/Runtime/Components/NetworkIdentity/IdentitySubscriptions.cs#L240) 清理订阅。
 
+跟读对象复用时，从 [PutBackInPool](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/Pool/HierarchyPool.cs#L286) 看当前对象归哪个池。[IdlePieces](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/Pool/HierarchyPool.Pieces.cs#L11) 在禁用和重设父节点之后才让对象可取。[ActiveScenePieces](../Assets/3rd/PurrNet/Runtime/CoreModules/HierarchyV2/Pool/HierarchyPool.Pieces.cs#L124) 优先匹配仍在场景中的对象，最后按子节点在前的顺序归还未认领的对象。
+
 ## 3　Simple 的位置怎样出现在另一台机器上
 
 1. [Player.prefab](../Assets/Demos/Simple/Player.prefab#L60) 开启位置、旋转、插值与 `ownerAuth`，关闭缩放和父级同步。[SampleScene](../Assets/Demos/Simple/SampleScene.unity#L1492) 的网络时钟配置为 20 Hz。
@@ -96,6 +100,10 @@ NetworkManager
 5. 持续更新使用不可靠增量消息，每位玩家独立确认接收进度。排查丢包时，先看 [ProcessAck](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.cs#L323) 和 [BaselineAdoption](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.BaselineAdoption.cs#L83) 如何处理确认掩码与延迟采纳，再看[共享包修复](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.GlobalFanout.cs#L44)。在接收端，从 [Receiver.Decode](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.Receiver.cs#L51) 跟到[插值缓冲区](../Assets/3rd/PurrNet/Runtime/Components/NetworkBehaviour/NetworkTransform.Interpolation.cs#L8)。20 Hz 是调度频率，实际发送还取决于状态变化等条件。
 
 这条路径让拥有者直接报告位置。若规则要求服务端决定移动结果，应用层应提交输入并由服务端模拟。Arena 的做法见第 6 节。
+
+### 刚体同步走哪条路径
+
+使用 NetworkRigidbody 或 NetworkRigidbody2D 时，可从 [PushSnapshot](../Assets/3rd/PurrNet/Runtime/Components/NetworkRigidbody/NetworkRigidbodyBase.cs#L1064) 跟到 [RigidbodyPlayback](../Assets/3rd/PurrNet/Runtime/Components/NetworkRigidbody/NetworkRigidbodyBase.Playback.cs#L8)。接收端先把时间戳映射到本地时间，再把位姿、速度和参考系写入环形缓冲区。非控制端通过 [SnapshotSampler](../Assets/3rd/PurrNet/Runtime/Components/NetworkRigidbody/NetworkRigidbodyBase.Playback.cs#L73) 丢弃参考系失效的旧样本，按渲染时间选择插值或限时外推，最后应用预测。排查跨父节点时的跳变可对照[两种物理系统共用的回放测试](../Assets/3rd/PurrNet/Tests/RigidbodyPlaybackTests.cs#L138)。
 
 ## 4　一个数据包如何到达接收函数
 
