@@ -54,152 +54,43 @@ namespace PurrNet
         /// </summary>
         [SerializeField, HideInInspector] private List<string> _assetGuids = new();
 
-        private readonly Dictionary<int, Object> idToAsset = new();
-        private readonly Dictionary<ObjectId, int> objectIdToId = new();
-        private readonly Dictionary<string, Object> persistentIdToAsset = new();
-        private readonly Dictionary<string, int> persistentIdToId = new();
-        private readonly Dictionary<int, string> idToPersistentId = new();
-        private readonly Dictionary<ObjectId, string> objectIdToPersistentId = new();
-
-        private const int AmbiguousMarker = -2;
-        private readonly Dictionary<(Type, string), int> typeNameToId = new();
-        private HashSet<(Type, string)> _warnedAmbiguous;
-        private HashSet<ObjectId> _warnedUnresolved;
+        [NonSerialized] private NetworkAssetIndex _index = NetworkAssetIndex.Create();
 
         [SerializeField, HideInInspector] private List<int> _bakedIds = new();
         [SerializeField, HideInInspector] private List<Object> _bakedAssets = new();
         [SerializeField, HideInInspector] private List<string> _bakedPersistentIds = new();
 
-        public Object GetAsset(int index) => idToAsset.GetValueOrDefault(index);
-        public Object GetAssetByPersistentId(string persistentId)
-        {
-            return !string.IsNullOrEmpty(persistentId) &&
-                   persistentIdToAsset.TryGetValue(persistentId, out var obj)
-                ? obj
-                : null;
-        }
+        public Object GetAsset(int index) => _index.TryGetAsset(index, out var asset) ? asset : null;
 
-        public int GetIndex(Object obj)
-        {
-            if (!obj) return -1;
+        public Object GetAssetByPersistentId(string persistentId) =>
+            _index.TryGetAssetByPersistentId(persistentId, out var asset) ? asset : null;
 
-            if (TryGetIndex(obj, out int id))
-                return id;
-
-            WarnUnresolvedOnce(obj, GetObjectId(obj));
-            return -1;
-        }
+        public int GetIndex(Object obj) => _index.GetIndex(this, obj);
 
         /// <summary>
-        /// Same lookup as GetIndex but silent — no warning when the asset isn't registered.
-        /// Use this to probe registration of assets that are allowed to be unregistered.
+        /// Probes registration without warning for missing assets. An ambiguous (type, name)
+        /// match still warns once until the next refresh.
         /// </summary>
-        public bool TryGetIndex(Object obj, out int id)
-        {
-            id = -1;
-            if (!obj) return false;
+        public bool TryGetIndex(Object obj, out int id) => _index.TryGetIndex(this, obj, out id);
 
-            ObjectId objectId = GetObjectId(obj);
-            if (objectIdToId.TryGetValue(objectId, out id))
-                return true;
+        public bool TryGetPersistentId(Object obj, out string persistentId) =>
+            _index.TryGetPersistentId(this, obj, out persistentId);
 
-            if (TryResolveDuplicate(obj, out id))
-            {
-                objectIdToId[objectId] = id;
-                return true;
-            }
+        public bool TryGetPersistentId(int id, out string persistentId) =>
+            _index.TryGetPersistentId(id, out persistentId);
 
-            id = -1;
-            return false;
-        }
+        public bool TryGetAssetByPersistentId(string persistentId, out Object obj) =>
+            _index.TryGetAssetByPersistentId(persistentId, out obj);
 
-        public bool TryGetPersistentId(Object obj, out string persistentId)
-        {
-            persistentId = null;
-            if (!obj) return false;
-
-            ObjectId objectId = GetObjectId(obj);
-            if (objectIdToPersistentId.TryGetValue(objectId, out persistentId))
-                return true;
-
-            if (!TryResolveDuplicate(obj, out int id))
-                return false;
-
-            return TryGetPersistentId(id, out persistentId);
-        }
-
-        public bool TryGetPersistentId(int id, out string persistentId)
-        {
-            return idToPersistentId.TryGetValue(id, out persistentId);
-        }
-
-        public bool TryGetAssetByPersistentId(string persistentId, out Object obj)
-        {
-            if (!string.IsNullOrEmpty(persistentId) &&
-                persistentIdToAsset.TryGetValue(persistentId, out obj))
-                return true;
-
-            obj = null;
-            return false;
-        }
-
-        public bool TryGetIdByPersistentId(string persistentId, out int id)
-        {
-            if (!string.IsNullOrEmpty(persistentId) &&
-                persistentIdToId.TryGetValue(persistentId, out id))
-                return true;
-
-            id = -1;
-            return false;
-        }
-
-        private bool TryResolveDuplicate(Object obj, out int id)
-        {
-            if (typeNameToId.TryGetValue((obj.GetType(), obj.name), out id))
-            {
-                if (id == AmbiguousMarker)
-                {
-                    WarnAmbiguousOnce(obj);
-                    id = -1;
-                    return false;
-                }
-                return true;
-            }
-            id = -1;
-            return false;
-        }
+        public bool TryGetIdByPersistentId(string persistentId, out int id) =>
+            _index.TryGetIdByPersistentId(persistentId, out id);
 
         public bool TryGetCanonical(Object maybeDuplicate, out Object canonical)
         {
             canonical = null;
             int id = GetIndex(maybeDuplicate);
             if (id < 0) return false;
-            return idToAsset.TryGetValue(id, out canonical);
-        }
-
-        private void WarnAmbiguousOnce(Object obj)
-        {
-            _warnedAmbiguous ??= new HashSet<(Type, string)>();
-            var key = (obj.GetType(), obj.name);
-            if (_warnedAmbiguous.Add(key))
-            {
-                Debug.LogWarning(
-                    $"NetworkAssets: cannot resolve duplicate managed instance of '{obj.name}' " +
-                    $"({obj.GetType().Name}) — multiple registered assets share the same (Type, name). " +
-                    $"Returning -1.", this);
-            }
-        }
-
-        private void WarnUnresolvedOnce(Object obj, ObjectId objectId)
-        {
-            _warnedUnresolved ??= new HashSet<ObjectId>();
-            if (_warnedUnresolved.Add(objectId))
-            {
-                Debug.LogWarning(
-                    $"NetworkAssets: could not resolve '{obj.name}' ({obj.GetType().Name}, " +
-                    $"id={objectId}) - not registered and no (Type, name) fallback matched.",
-                    this);
-            }
+            return _index.TryGetAsset(id, out canonical);
         }
 
 #if UNITY_EDITOR
@@ -217,7 +108,7 @@ namespace PurrNet
 
         private void OnEnable()
         {
-            ClearLookups();
+            _index.Clear();
 
             if (_bakedAssets.Count == 0 &&
                 (assets.Count > 0 || linkedNetworkAssets is { Count: > 0 }))
@@ -233,65 +124,11 @@ namespace PurrNet
                 string persistentId = i < _bakedPersistentIds.Count ? _bakedPersistentIds[i] : null;
                 if (!obj) continue;
 
-                try
-                {
-                    idToAsset[id] = obj;
-                    _count = Math.Max(_count, id + 1);
-                    objectIdToId[GetObjectId(obj)] = id;
-                    RegisterTypeNameFallback(obj, id);
-                    RegisterPersistentId(obj, id, persistentId);
-                }
-                catch
-                {
-                    idToAsset.Remove(id);
-                }
+                _index.RegisterBaked(id, obj, persistentId);
             }
 
             if (IsBakeStale() || _bakedPersistentIds.Count != _bakedAssets.Count)
                 Refresh();
-        }
-
-        private void ClearLookups()
-        {
-            _count = 0;
-            idToAsset.Clear();
-            objectIdToId.Clear();
-            persistentIdToAsset.Clear();
-            persistentIdToId.Clear();
-            idToPersistentId.Clear();
-            objectIdToPersistentId.Clear();
-            typeNameToId.Clear();
-            _warnedAmbiguous?.Clear();
-            _warnedUnresolved?.Clear();
-        }
-
-        private void RegisterPersistentId(Object obj, int id, string persistentId)
-        {
-            if (!obj || string.IsNullOrEmpty(persistentId))
-                return;
-
-            if (!persistentIdToAsset.ContainsKey(persistentId))
-            {
-                persistentIdToAsset.Add(persistentId, obj);
-                persistentIdToId.Add(persistentId, id);
-            }
-
-            idToPersistentId[id] = persistentId;
-            objectIdToPersistentId[GetObjectId(obj)] = persistentId;
-        }
-
-        private void RegisterTypeNameFallback(Object obj, int id)
-        {
-            var key = (obj.GetType(), obj.name);
-            if (typeNameToId.TryGetValue(key, out int existing))
-            {
-                if (existing != id)
-                    typeNameToId[key] = AmbiguousMarker;
-            }
-            else
-            {
-                typeNameToId[key] = id;
-            }
         }
 
         private bool IsBakeStale()
@@ -306,7 +143,7 @@ namespace PurrNet
                 for (int i = 0; i < na.assets.Count; i++)
                 {
                     var obj = na.assets[i];
-                    if (obj && !objectIdToId.ContainsKey(GetObjectId(obj)))
+                    if (obj && !_index.Contains(obj))
                         return true;
                 }
 
@@ -322,8 +159,8 @@ namespace PurrNet
         }
 
         public IReadOnlyList<Object> AllAssets => assets;
-        public IReadOnlyDictionary<int, Object> IndexToAsset => idToAsset;
-        public IReadOnlyDictionary<string, Object> PersistentIdToAsset => persistentIdToAsset;
+        public IReadOnlyDictionary<int, Object> IndexToAsset => _index.byId;
+        public IReadOnlyDictionary<string, Object> PersistentIdToAsset => _index.byPersistentId;
 
         public void Refresh()
         {
@@ -334,7 +171,7 @@ namespace PurrNet
                     UnityEditor.EditorUtility.SetDirty(this);
             }
 #endif
-            ClearLookups();
+            _index.Clear();
             _bakedIds.Clear();
             _bakedAssets.Clear();
             _bakedPersistentIds.Clear();
@@ -348,15 +185,7 @@ namespace PurrNet
             for (int i = 0; i < buffer.Count; i++)
             {
                 var obj = buffer[i].asset;
-                ObjectId objectId = GetObjectId(obj);
-                if (objectIdToId.ContainsKey(objectId)) continue;
-
-                idToAsset[i] = obj;
-                _count = Math.Max(_count, i + 1);
-                objectIdToId[objectId] = i;
-
-                RegisterTypeNameFallback(obj, i);
-                RegisterPersistentId(obj, i, buffer[i].guid);
+                if (!_index.TryRegister(i, obj, buffer[i].guid)) continue;
 
                 _bakedIds.Add(i);
                 _bakedAssets.Add(obj);
@@ -381,7 +210,7 @@ namespace PurrNet
                 for (int i = 0; i < na.assets.Count; i++)
                 {
                     var obj = na.assets[i];
-                    if (!obj || !seenObjectIds.Add(GetObjectId(obj))) continue;
+                    if (!obj || !seenObjectIds.Add(PurrObjectId.Of(obj))) continue;
 
                     string guid = (i < na._assetGuids.Count) ? na._assetGuids[i] : null;
                     buffer.Add((obj, guid));
@@ -400,7 +229,7 @@ namespace PurrNet
         {
             if (!obj) return;
 
-            if (objectIdToId.ContainsKey(GetObjectId(obj)))
+            if (_index.Contains(obj))
             {
                 if (logIfDuplicate)
                     Debug.LogWarning($"Asset already exists in NetworkAssets: {obj.name}");
@@ -554,22 +383,17 @@ namespace PurrNet
         }
 #endif
 
-        private int _count;
-
         /// <summary>
         /// Number of ids this registry hands out; the highest id is count - 1.
         /// </summary>
-        public int count => _count;
+        public int count => _index.count;
 
-        public bool TryGetAsset(int id, out Object obj) => idToAsset.TryGetValue(id, out obj);
+        public bool TryGetAsset(int id, out Object obj) => _index.TryGetAsset(id, out obj);
 
         public bool TryGetId(Object obj, out int id)
         {
             id = GetIndex(obj);
             return id >= 0;
         }
-
-        private static ObjectId GetObjectId(Object obj) => PurrObjectId.Of(obj);
     }
-
 }

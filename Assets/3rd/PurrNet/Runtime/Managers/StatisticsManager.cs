@@ -55,29 +55,21 @@ namespace PurrNet
         private NetworkManager _networkManager;
         private PlayersBroadcaster _playersClientBroadcaster;
         private PlayersBroadcaster _playersServerBroadcaster;
-        private TickManager _tickManager;
         [NonSerialized] private StatisticsOverlay _overlay = StatisticsOverlay.Create();
         private float LineHeight => fontSize * 1.25f;
 
         public bool connectedServer { get; private set; }
         public bool connectedClient { get; private set; }
 
-        private const int DEFAULT_PACKETS_PER_SEC = 20;
         private const uint MAX_VALID_PING_MS = 60000;
 
         [NonSerialized] private PingEstimator _pingEstimator = PingEstimator.Create();
-        [NonSerialized] private PacketLossWindow _packetLoss = PacketLossWindow.Create();
+        [NonSerialized] private ClientProbeSchedule _probes = ClientProbeSchedule.Create();
         [NonSerialized] private TrafficCounter _traffic;
 
         [NonSerialized] private NetworkQualityTransition _highPing = NetworkQualityTransition.Create();
         [NonSerialized] private NetworkQualityTransition _highJitter = NetworkQualityTransition.Create();
         [NonSerialized] private NetworkQualityTransition _highPacketLoss = NetworkQualityTransition.Create();
-
-        private float _connectionTime;
-        private int _packetsToSendPerSec = DEFAULT_PACKETS_PER_SEC;
-        private float _lastPacketSendTime;
-        private float _lastPingSendTime;
-
         private float _lastClientDataReceivedTime;
 
         private void Awake()
@@ -178,7 +170,7 @@ namespace PurrNet
 
             if (connectedClient)
             {
-                packetLoss = _packetLoss.Calculate(Time.unscaledTime, _connectionTime, _pingEstimator.smoothedPing);
+                packetLoss = _probes.CalculateLoss(Time.unscaledTime, _pingEstimator.smoothedPing);
                 UpdateNetworkQuality();
             }
 
@@ -232,7 +224,7 @@ namespace PurrNet
 
         private void OnClientConnectionState(ConnectionState state)
         {
-            if (!_networkManager.TryGetModule<TickManager>(false, out _tickManager))
+            if (!_networkManager.TryGetModule<TickManager>(false, out var tickManager))
                 return;
 
             _playersClientBroadcaster = _networkManager.GetModule<PlayersBroadcaster>(false);
@@ -277,9 +269,7 @@ namespace PurrNet
                 _networkManager.rawTransport.onDataSent += OnDataSent;
             }
 
-            _packetsToSendPerSec = DEFAULT_PACKETS_PER_SEC;
-            if (_tickManager.tickRate < _packetsToSendPerSec)
-                _packetsToSendPerSec = Mathf.Max(5, _tickManager.tickRate / 2);
+            _probes.SetTickRate(tickManager.tickRate);
 
             ClientSubscribe_ServerStats();
             ResetStatistics();
@@ -292,11 +282,8 @@ namespace PurrNet
             packetLoss = 0;
             _pingEstimator.Reset();
             hasPingEstimate = false;
-            _connectionTime = Time.unscaledTime;
-            _lastPingSendTime = 0;
-            _lastPacketSendTime = 0;
+            _probes.Reset(Time.unscaledTime);
             _lastClientDataReceivedTime = Time.unscaledTime;
-            _packetLoss.Reset();
 
             _overlay.labels.ResetSamples();
 
@@ -311,10 +298,10 @@ namespace PurrNet
 
             float now = Time.unscaledTime;
 
-            if (now - _lastPingSendTime >= checkInterval)
+            if (_probes.IsPingDue(now, checkInterval))
                 SendPingCheck(now);
 
-            if (now - _lastPacketSendTime >= 1f / _packetsToSendPerSec)
+            if (_probes.IsPacketDue(now))
                 SendPacketCheck(now);
         }
 
@@ -331,7 +318,8 @@ namespace PurrNet
                     realSendTime = Time.realtimeSinceStartup
                 },
                 Channel.Unreliable);
-            _lastPingSendTime = now;
+            // A failed send must leave the ping eligible for retry.
+            _probes.RecordPingSent(now);
         }
 
         private void ReceivePing(PlayerID sender, PingMessage msg, bool asServer)
@@ -357,7 +345,7 @@ namespace PurrNet
             int currentPing = (int)elapsedMs;
             if (!hasPingEstimate)
             {
-                if (!_pingEstimator.TryWarmUp(currentPing, _connectionTime))
+                if (!_pingEstimator.TryWarmUp(currentPing, _probes.connectedAt))
                     return;
                 hasPingEstimate = true;
             }
@@ -372,8 +360,8 @@ namespace PurrNet
 
         private void SendPacketCheck(float now)
         {
-            _lastPacketSendTime = now;
-            var sequence = _packetLoss.RecordSent(now);
+            // Local delivery can acknowledge the sequence before SendToServer returns.
+            var sequence = _probes.RecordPacketSent(now);
             _playersClientBroadcaster.SendToServer(new PacketMessage { sequenceId = sequence }, Channel.Unreliable);
         }
 
@@ -446,7 +434,7 @@ namespace PurrNet
                 return;
             }
 
-            _packetLoss.Acknowledge(msg.sequenceId);
+            _probes.Acknowledge(msg.sequenceId);
         }
 
         private void OnDataReceived(Connection conn, ByteData data, bool asServer)

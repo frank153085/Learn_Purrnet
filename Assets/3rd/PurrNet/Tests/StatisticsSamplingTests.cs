@@ -5,6 +5,41 @@ namespace PurrNet.Tests
 {
     public sealed class StatisticsSamplingTests
     {
+        [TestCase(8, 5)]
+        [TestCase(19, 9)]
+        [TestCase(20, 20)]
+        [TestCase(60, 20)]
+        public void ClientProbesRespectTheTickRateAndInclusiveDeadline(int tickRate, int expectedRate)
+        {
+            var probes = ClientProbeSchedule.Create();
+            probes.SetTickRate(tickRate);
+            probes.Reset(0f);
+            float interval = 1f / expectedRate;
+            Assert.IsFalse(probes.IsPacketDue(interval - 0.00001f));
+            Assert.IsTrue(probes.IsPacketDue(interval));
+            Assert.AreEqual(0u, probes.RecordPacketSent(interval));
+            Assert.IsFalse(probes.IsPacketDue(interval));
+            Assert.IsTrue(probes.IsPacketDue(2 * interval));
+        }
+
+        [Test]
+        public void ReconnectionRestartsLossWindowButAllowsImmediateProbes()
+        {
+            var probes = ClientProbeSchedule.Create();
+            probes.Reset(0f);
+            probes.RecordPacketSent(2f);
+            probes.RecordPingSent(3f);
+            Assert.AreEqual(100, probes.CalculateLoss(3f, 0f));
+            Assert.IsFalse(probes.IsPingDue(3f, 0.5f));
+
+            probes.Reset(3f);
+            Assert.IsTrue(probes.IsPingDue(3f, 0.5f));
+            Assert.IsTrue(probes.IsPacketDue(3f));
+            Assert.AreEqual(0u, probes.RecordPacketSent(3f));
+            probes.Acknowledge(0);
+            Assert.AreEqual(0, probes.CalculateLoss(6f, 0f));
+        }
+
         [Test]
         public void PingWarmupRequiresFiveSamplesAndUsesTheMostRecentMedian()
         {
