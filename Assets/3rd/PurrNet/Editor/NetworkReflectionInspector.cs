@@ -19,8 +19,8 @@ namespace PurrNet.Editor
 
         internal static string GetCachePath()
         {
-            var settings = PurrNetSettings.GetOrCreateSettings();
-            return settings.reflectionCachePath;
+            var path = PurrNetSettings.GetOrCreateSettings()?.reflectionCachePath;
+            return string.IsNullOrEmpty(path) ? PurrNetSettings.DefaultReflectionCachePath : path;
         }
 
         protected override void OnEnable()

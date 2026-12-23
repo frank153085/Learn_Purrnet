@@ -3,6 +3,7 @@ using NUnit.Framework;
 using PurrNet.Modules;
 using PurrNet.Packing;
 using PurrNet.Transports;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -108,6 +109,139 @@ namespace PurrNet.Tests
 
         private bool Receive(float x, byte generation, ushort tick) =>
             _subject.TryApplyUnreliableState(At(x), generation, tick, tick, null, true);
+
+        private sealed class OffsetCoordinates : INetworkTransformPositionTransform
+        {
+            private readonly double _origin;
+
+            public OffsetCoordinates(double origin) => _origin = origin;
+
+            public double3 ToAbsolute(NetworkTransform self, Vector3 local) =>
+                new double3(local.x + _origin, local.y, local.z);
+
+            public Vector3 ToLocal(NetworkTransform self, double3 absolute) =>
+                new Vector3((float)(absolute.x - _origin), (float)absolute.y, (float)absolute.z);
+        }
+
+        [Test]
+        public void ChangingCoordinatesRefreshesTheCaptureAndSameTickEncoding()
+        {
+            var previous = NetworkTransform.defaultPositionTransform;
+            try
+            {
+                NetworkTransform.defaultPositionTransform = null;
+                _subject.transform.position = Vector3.right * 7;
+                _subject.transform.rotation = Quaternion.Euler(10, 20, 30);
+                _subject.transform.localScale = new Vector3(2, 3, 4);
+                var rotation = _subject.transform.rotation;
+                var scale = _subject.transform.localScale;
+                var custom = new OffsetCoordinates(100);
+                _subject.SetPositionTransform(custom);
+                _subject.ForceSync();
+                _subject.GatherAndCapture(10);
+                Assert.AreEqual(107d, _subject.capturedState.data.absolutePosition.Value.x);
+                Assert.IsNull(_subject.capturedState.data.position);
+                uint epoch = _subject.sendGenEpoch;
+                _subject.SetPositionTransform(custom);
+                Assert.AreEqual(epoch, _subject.sendGenEpoch);
+
+                var cache = _subject.unreliableEncodeCache = new NTEncodeCache();
+                cache.BeginTick(10);
+                var original = cache.GetAbsolute(_subject);
+                original.ResetPositionAndMode(true);
+                var absolute = _subject.ReadAbsoluteState(original);
+                Assert.AreEqual(107d, absolute.data.absolutePosition.Value.x);
+                _subject.SetPositionTransform(null);
+                Assert.AreEqual(epoch + 1, _subject.sendGenEpoch);
+                Assert.IsNull(_subject.positionTransform);
+                Assert.IsNull(_subject.capturedState.data.absolutePosition);
+                Assert.IsFalse(_subject.TryGetCapturedAt(10, out _));
+                Assert.AreEqual(((Vector3)At(7).data.position).x, _subject.latestReadPosition.x);
+                Assert.DoesNotThrow(() => _subject.ForceSync());
+                cache.BeginTick(10);
+                var encoded = cache.GetAbsolute(_subject);
+                encoded.ResetPositionAndMode(true);
+                var decoded = _subject.ReadAbsoluteState(encoded);
+                Assert.AreEqual(At(7).data.position, decoded.data.position);
+                Assert.IsNull(decoded.data.absolutePosition);
+                Assert.AreEqual(absolute.data.rotation, decoded.data.rotation);
+                Assert.AreEqual(absolute.data.scale, decoded.data.scale);
+
+                uint revision = _subject.capturedRevision;
+                _subject.GatherAndCapture(11);
+                Assert.AreNotEqual(revision, _subject.capturedRevision, "the shared queue sees the frame change");
+                Assert.IsTrue(_subject.TryGetCapturedAt(11, out var next));
+                Assert.AreEqual(decoded, next);
+
+                NetworkTransform.defaultPositionTransform = new OffsetCoordinates(200);
+                _subject.SetPositionTransform(custom);
+                Assert.AreEqual(107d, _subject.capturedState.data.absolutePosition.Value.x);
+                _subject.SetPositionTransform(null);
+                Assert.AreSame(NetworkTransform.defaultPositionTransform, _subject.positionTransform);
+                Assert.AreEqual(207d, _subject.capturedState.data.absolutePosition.Value.x);
+                Assert.AreEqual(7f, _subject.latestReadPosition.x);
+                Assert.AreEqual(7f, _subject.transform.position.x);
+                Assert.AreEqual(rotation, _subject.transform.rotation);
+                Assert.AreEqual(scale, _subject.transform.localScale);
+            }
+            finally
+            {
+                NetworkTransform.defaultPositionTransform = previous;
+            }
+        }
+
+        [Test]
+        public void ReparentingUsesLocalCoordinatesUntilTheParentIsRemoved()
+        {
+            var parent = new GameObject("Coordinate parent");
+            parent.transform.position = Vector3.right * 10;
+            _subject.gameObject.SetActive(true);
+            _subject.transform.position = Vector3.right * 17;
+            _subject.SetPositionTransform(new OffsetCoordinates(100));
+            _subject.StartIgnoringParentChanges();
+            try
+            {
+                _subject.transform.SetParent(parent.transform, true);
+                _subject.GatherAndCapture(10);
+                Assert.AreEqual(NetworkTransformFrame.LocalStatic, _subject.capturedState.frame);
+                Assert.AreEqual(At(7).data.position, _subject.capturedState.data.position);
+                Assert.IsNull(_subject.capturedState.data.absolutePosition);
+
+                _subject.transform.SetParent(null, true);
+                _subject.GatherAndCapture(11);
+                Assert.AreEqual(NetworkTransformFrame.World, _subject.capturedState.frame);
+                Assert.AreEqual(117d, _subject.capturedState.data.absolutePosition.Value.x);
+                Assert.AreEqual(17f, _subject.transform.position.x);
+            }
+            finally
+            {
+                _subject.transform.SetParent(null, true);
+                _subject.StopIgnoringParentChanges();
+                Object.DestroyImmediate(parent);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RemovingCoordinatesDropsOldSamplesButNotPacketOrder(bool adaptive)
+        {
+            _subject.adaptiveSync = adaptive;
+            _subject.SetPositionTransform(new OffsetCoordinates(100));
+            GiveTo(_first);
+            var pose = At(0);
+            pose.data.position = null;
+            pose.data.absolutePosition = new double3(114, 0, 0);
+            Assert.IsTrue(_subject.TryApplyUnreliableState(pose, 40, 10, 10, null, true));
+            Assert.AreEqual(14f, _subject.latestReadPosition.x);
+            Assert.IsTrue(adaptive ? _subject.needsAdaptiveRender : _subject.ticksBehind > 0);
+            _subject.SetPositionTransform(null);
+            Assert.IsFalse(_subject.needsAdaptiveRender);
+            Assert.AreEqual(0, _subject.ticksBehind);
+            Assert.IsTrue(Receive(98, 40, 9));
+            Assert.AreEqual(_subject.transform.position.x, _subject.latestReadPosition.x);
+            Assert.IsTrue(Receive(23, 40, 11));
+            Assert.AreEqual(((Vector3)At(23).data.position).x, _subject.latestReadPosition.x);
+        }
 
         [Test]
         public void ServerTakeoverIgnoresLatePosesAndReconnectStartsFromTheLocalPose()

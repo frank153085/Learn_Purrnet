@@ -12,6 +12,8 @@ namespace PurrNet
             private Interpolated<QuaternionWithParent> _rotation;
             private Interpolated<ScaleWithParent> _scale;
 
+            public bool hasPosition => _position != null;
+
             private static readonly LerpFunction<Vector3WithParent> PositionLerp = Vector3WithParent.Lerp;
             private static readonly LerpFunction<Vector3WithParent> PositionStep = Vector3WithParent.NoLerp;
             private static readonly LerpFunction<QuaternionWithParent> RotationLerp = QuaternionWithParent.Lerp;

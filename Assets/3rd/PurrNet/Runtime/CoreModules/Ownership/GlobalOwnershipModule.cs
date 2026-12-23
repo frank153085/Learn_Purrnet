@@ -284,11 +284,21 @@ namespace PurrNet.Modules
             if (_asServer)
                 SendOwnershipSnapshot(player, scene, ownerships);
 
-            var owned = ownerships.TryGetOwnedObjects(player);
+            NotifyOwnerReconnected(player, scene, ownerships, asServer);
+        }
 
-            foreach (var id in owned)
+        private void NotifyOwnerReconnected(PlayerID player, SceneID scene, SceneOwnership ownerships, bool asServer)
+        {
+            var owned = ownerships.TryGetOwnedObjects(player);
+            if (owned.Count == 0)
+                return;
+
+            // Reconnect callbacks can grant or transfer ownership. New grants
+            // are not reconnects and transferred identities must keep their new owner state.
+            using var snapshot = DisposableList<NetworkID>.Create(owned);
+            foreach (var id in snapshot)
             {
-                if (_hierarchy.TryGetIdentity(scene, id, out var identity))
+                if (_hierarchy.TryGetIdentity(scene, id, out var identity) && identity.GetOwner(asServer) == player)
                     identity.TriggerOnOwnerReconnected(player, asServer);
             }
         }
@@ -341,23 +351,7 @@ namespace PurrNet.Modules
                 return;
 
             foreach (var (scene, ownerships) in _sceneOwnerships)
-            {
-                var owned = ownerships.TryGetOwnedObjects(player);
-                if (owned.Count == 0)
-                    continue;
-
-                var ownedCache = ListPool<NetworkID>.Instantiate();
-                ownedCache.AddRange(owned);
-
-                for (var i = 0; i < ownedCache.Count; i++)
-                {
-                    var id = ownedCache[i];
-                    if (_hierarchy.TryGetIdentity(scene, id, out var identity))
-                        identity.TriggerOnOwnerReconnected(player, false);
-                }
-
-                ListPool<NetworkID>.Destroy(ownedCache);
-            }
+                NotifyOwnerReconnected(player, scene, ownerships, false);
         }
 
         private void OnPlayerUnloadedScene(PlayerID player, SceneID scene, bool asServer)

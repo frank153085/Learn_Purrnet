@@ -29,7 +29,18 @@ namespace PurrNet
             }
         }
 
-        public int maxBufferSize { get; set; }
+        private int _maxBufferSize;
+
+        public int maxBufferSize
+        {
+            get => _maxBufferSize;
+            set
+            {
+                _maxBufferSize = Math.Max(1, value);
+                if (_buffer.Count > _maxBufferSize)
+                    TrimTo(_maxBufferSize);
+            }
+        }
 
         public int minBufferSize { get; set; }
 
@@ -40,7 +51,7 @@ namespace PurrNet
             if (tickDelta <= 0f)
                 throw new ArgumentException("tickDelta must be greater than 0", nameof(tickDelta));
 
-            _buffer = new List<T>(maxBufferSize);
+            _buffer = new List<T>(Math.Max(1, maxBufferSize));
 
             this.maxBufferSize = maxBufferSize;
             this.minBufferSize = minBufferSize;
@@ -75,15 +86,18 @@ namespace PurrNet
         {
             _idleTime = 0f;
 
+            // Leave one slot for the incoming sample even when the limits are equal.
             if (_buffer.Count >= maxBufferSize)
-            {
-                // Rebase on the rendered value, else the restarted lerp snaps back mid-segment.
-                _lastValue = _lerp(_lastValue, _buffer[0], _timer / _tickDelta);
-                var removeCount = _buffer.Count - minBufferSize;
-                _buffer.RemoveRange(0, removeCount);
-                _timer = 0f;
-            }
+                TrimTo(Math.Max(0, Math.Min(minBufferSize, maxBufferSize - 1)));
             _buffer.Add(value);
+        }
+
+        private void TrimTo(int keep)
+        {
+            // Rebase on the rendered value, else the restarted lerp snaps back mid-segment.
+            _lastValue = _lerp(_lastValue, _buffer[0], _timer / _tickDelta);
+            _buffer.RemoveRange(0, _buffer.Count - keep);
+            _timer = 0f;
         }
 
         public void Teleport(T value)
@@ -97,7 +111,7 @@ namespace PurrNet
         {
             if (_waitForMinBufferSize)
             {
-                if (_buffer.Count < minBufferSize)
+                if (_buffer.Count < Math.Min(minBufferSize, maxBufferSize))
                 {
                     _idleTime += deltaTime;
 

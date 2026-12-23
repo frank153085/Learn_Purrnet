@@ -29,6 +29,66 @@ namespace PurrNet.Tests
             Assert.AreEqual(_fixed + physics, UnityLatestUpdate.fixedUpdate.count);
         }
 
+        [TestCase(30, 11, 16, 11, 16)]
+        [TestCase(30, 1, 2, 1, 10)]
+        [TestCase(60, 11, 16, 11, 18)]
+        [TestCase(30, 9, 16, 9, 10)]
+        [TestCase(30, 10, 16, 10, 10)]
+        [TestCase(30, 11, 2, 11, 11)]
+        [TestCase(0, 0, 0, 1, 1)]
+        public void NonAdaptiveLimitsKeepTheAutomaticCapUnlessItConflictsWithTheMinimum(
+            int rate, int minimum, int maximum, int expectedMin, int expectedMax)
+        {
+            var strategy = NetworkTransformStrategyState.Create();
+            strategy.Select(AdaptiveSyncLevel.Off);
+            strategy.ResolveBufferSizes(rate, minimum, out int floor, out int cap, maximum);
+            Assert.AreEqual(expectedMin, floor);
+            Assert.AreEqual(expectedMax, cap);
+
+            float delta = 1f / Mathf.Max(1, rate);
+            var channel = new Interpolated<float>(Mathf.Lerp, delta, 0, cap, floor);
+            for (int i = 1; i <= 32; i++)
+            {
+                channel.Add(i);
+                Assert.LessOrEqual(channel.bufferSize, cap);
+                Assert.AreEqual(Mathf.Max(0, i - floor + 1), channel.Advance(delta));
+            }
+
+            channel.Reset(Mathf.Lerp, delta, 0, cap, floor);
+            for (int i = 1; i <= 32; i++)
+            {
+                channel.Add(i);
+                Assert.LessOrEqual(channel.bufferSize, cap, $"burst sample {i}");
+            }
+            Assert.AreEqual(32f, channel.Advance(33 * delta));
+
+            strategy.Select(AdaptiveSyncLevel.Balanced);
+            strategy.ResolveBufferSizes(rate, minimum, out floor, out cap, maximum);
+            Assert.AreEqual(1, floor);
+            Assert.AreEqual(2, cap);
+        }
+
+        [TestCase(1, 1)]
+        [TestCase(3, 3)]
+        [TestCase(5, 3)]
+        public void FullBufferLeavesRoomForTheNewestSampleWithoutRewinding(int min, int max)
+        {
+            var channel = new Interpolated<float>(Mathf.Lerp, 1f, 0, max, min);
+            for (int i = 1; i <= max; i++)
+                channel.Add(i);
+            Assert.AreEqual(0.5f, channel.Advance(0.5f));
+            for (int i = max + 1; i <= 32; i++)
+            {
+                channel.Add(i);
+                Assert.AreEqual(max, channel.bufferSize);
+                Assert.AreEqual(0.5f, channel.Advance(0f));
+            }
+            channel.maxBufferSize = 1;
+            Assert.AreEqual(1, channel.bufferSize);
+            Assert.AreEqual(0.5f, channel.Advance(0f));
+            Assert.AreEqual(32f, channel.Advance(1f));
+        }
+
         [Test]
         public void CustomStrategySurvivesTurningAdaptiveSyncOffAndOn()
         {

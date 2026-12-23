@@ -123,13 +123,13 @@ namespace PurrNet.Modules
     }
 
     [PackerDependencies]
-    public class RpcRequestResponseModule : INetworkModule, IFixedUpdate, IPromoteToServerModule
+    public class RpcRequestResponseModule : INetworkModule, IFixedUpdate, IPromoteToServerModule, IConnectionStateListener
     {
         private readonly NetworkManager _manager;
         private readonly PlayersManager _playersManager;
         private readonly List<RpcRequest> _requests = new List<RpcRequest>();
 
-        private uint _nextId;
+        private bool _sessionEnded;
         private bool _asServer;
 
         public RpcRequestResponseModule(NetworkManager manager, PlayersManager playersManager, bool asServer)
@@ -142,12 +142,14 @@ namespace PurrNet.Modules
         public void PromoteToServerModule()
         {
             _asServer = true;
+            _sessionEnded = false;
         }
 
         public void PostPromoteToServerModule() { }
 
         public void Enable(bool asServer)
         {
+            _sessionEnded = false;
             _playersManager.Subscribe<RpcResponse>(OnRpcResponse);
             _playersManager.Subscribe<RpcRejection>(OnRpcRejection);
             _playersManager.RegisterImmediateType<ImmediateRpcResponse>();
@@ -166,6 +168,46 @@ namespace PurrNet.Modules
             _playersManager.Unsubscribe<ImmediateRpcRejection>(OnImmediateRpcRejection);
             _playersManager.UnregisterImmediateType<ImmediateRpcRejection>();
             _playersManager.onPlayerLeft -= OnPlayerLeft;
+            EndSession();
+        }
+
+        void IConnectionStateListener.OnConnectionState(ConnectionState state, bool asServer)
+        {
+            if (state == ConnectionState.Disconnected)
+                EndSession();
+            else if (state == ConnectionState.Connected)
+                _sessionEnded = false;
+        }
+
+        internal void EndSession()
+        {
+            if (_sessionEnded)
+                return;
+
+            _sessionEnded = true;
+            if (_requests.Count == 0)
+                return;
+
+            // Completions can run user code synchronously, including another disconnect,
+            // a late response, or a reconnect that reuses this module during migration.
+            var pending = _requests.ToArray();
+            _requests.Clear();
+            foreach (var request in pending)
+                FailDisconnected(request);
+        }
+
+        private static void FailDisconnected(RpcRequest request)
+        {
+            var target = request.target ?? PlayerID.Server;
+            try
+            {
+                request.completer.Fail(new RpcTargetDisconnectedException(target,
+                    $"Async RPC with request id of '{request.id}' failed because target player '{target}' disconnected."));
+            }
+            catch (Exception e)
+            {
+                PurrLogger.LogError($"Error while failing RPC request after target disconnect: {e}");
+            }
         }
 
         private void OnPlayerLeft(PlayerID player, bool asServer)
@@ -178,16 +220,7 @@ namespace PurrNet.Modules
 
                 _requests.RemoveAt(i);
                 i--;
-
-                try
-                {
-                    request.completer.Fail(new RpcTargetDisconnectedException(player,
-                        $"Async RPC with request id of '{request.id}' failed because target player '{player}' disconnected."));
-                }
-                catch (Exception e)
-                {
-                    PurrLogger.LogError($"Error while failing RPC request after target disconnect: {e}");
-                }
+                FailDisconnected(request);
             }
         }
 
@@ -468,7 +501,6 @@ namespace PurrNet.Modules
         {
             var completer = new TaskRequestCompleter();
             request = NewRequest(target, timeout, completer);
-            _requests.Add(request);
             return completer.task;
         }
 
@@ -476,7 +508,6 @@ namespace PurrNet.Modules
         {
             var completer = new UniTaskRequestCompleter();
             request = NewRequest(target, timeout, completer);
-            _requests.Add(request);
             return completer.task;
         }
 
@@ -489,7 +520,6 @@ namespace PurrNet.Modules
         {
             var completer = new UniTaskRequestCompleter<T>();
             request = NewRequest(target, timeout, completer);
-            _requests.Add(request);
             return completer.task;
         }
 
@@ -497,20 +527,24 @@ namespace PurrNet.Modules
         {
             var completer = new TaskRequestCompleter<T>();
             request = NewRequest(target, timeout, completer);
-            _requests.Add(request);
             return completer.task;
         }
 
         private RpcRequest NewRequest(PlayerID? target, float timeout, IRpcRequestCompleter completer)
         {
-            return new RpcRequest
+            var request = new RpcRequest
             {
-                id = _nextId++,
+                id = _manager.NextRpcRequestId(),
                 target = target,
                 timeSent = Time.unscaledTime,
                 timeout = timeout,
                 completer = completer
             };
+            if (_sessionEnded)
+                FailDisconnected(request);
+            else
+                _requests.Add(request);
+            return request;
         }
 
         public void FixedUpdate()

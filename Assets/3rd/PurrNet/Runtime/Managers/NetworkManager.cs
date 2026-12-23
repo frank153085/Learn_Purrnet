@@ -97,6 +97,11 @@ namespace PurrNet
         /// </summary>
         public Connection? clientToServerConn { [UsedImplicitly] get; private set; }
 
+        // An async handler can reply after the caller's modules have been rebuilt or promoted.
+        // Keep the wire ID sequence alive across those changes and across both host roles.
+        private uint _nextRpcRequestId;
+        internal uint NextRpcRequestId() => _nextRpcRequestId++;
+
         /// <summary>
         /// The cookie scope of the network manager.
         /// This is used to determine when the cookies should be cleared.
@@ -1746,6 +1751,10 @@ namespace PurrNet
             }
             else
             {
+                // Some transports report the lost connection before the Disconnected state.
+                // Retire the session before draining any queued responses from that connection.
+                if (_clientModules.TryGetModule(out RpcRequestResponseModule requests))
+                    requests.EndSession();
                 _clientBindings.broadcast?.DrainDeferred();
                 clientToServerConn = null;
                 _clientModules.OnLostConnection(conn, false);

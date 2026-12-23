@@ -51,8 +51,7 @@ namespace PurrNet
         private readonly BroadcastModule _broadcastModule;
         private readonly PlayersManager _playersManager;
 
-        private readonly Dictionary<uint, List<IPlayerBroadcastCallback>> _actions =
-            new Dictionary<uint, List<IPlayerBroadcastCallback>>();
+        private readonly Dictionary<uint, BroadcastCallbacks<IPlayerBroadcastCallback>> _actions = new();
 
         private readonly List<Connection> _connections = new List<Connection>();
 
@@ -89,10 +88,19 @@ namespace PurrNet
             var bitpos = data.positionInBits;
             if (_actions.TryGetValue(hash, out var actions))
             {
-                for (int i = 0; i < actions.Count; i++)
+                var callbacks = actions.BeginDispatch();
+                try
                 {
-                    actions[i].TriggerCallback(player, data, _asServer);
-                    data.SetBitPosition(bitpos);
+                    int count = callbacks.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        callbacks[i].TriggerCallback(player, data, _asServer);
+                        data.SetBitPosition(bitpos);
+                    }
+                }
+                finally
+                {
+                    actions.EndDispatch();
                 }
             }
         }
@@ -111,7 +119,7 @@ namespace PurrNet
             var hash = Hasher.GetStableHashU32(typeof(T));
             if (!_actions.TryGetValue(hash, out var actions))
             {
-                actions = new List<IPlayerBroadcastCallback>();
+                actions = new BroadcastCallbacks<IPlayerBroadcastCallback>();
                 _actions.Add(hash, actions);
             }
             else if (fromManager && FindCallback(actions, callback, true) >= 0)
@@ -136,7 +144,7 @@ namespace PurrNet
                 actions.RemoveAt(index);
         }
 
-        private static int FindCallback(List<IPlayerBroadcastCallback> actions, object callback, bool fromManager)
+        private static int FindCallback(BroadcastCallbacks<IPlayerBroadcastCallback> actions, object callback, bool fromManager)
         {
             for (int i = 0; i < actions.Count; i++)
             {

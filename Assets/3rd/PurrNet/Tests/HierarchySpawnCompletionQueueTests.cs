@@ -18,7 +18,14 @@ namespace PurrNet.Tests
         private sealed class SpawnProbe : NetworkIdentity
         {
             public int notifications;
+            public readonly List<bool> spawnedRoles = new();
+            public readonly List<bool> despawnedRoles = new();
+            public int sharedDespawns;
+
             protected override void OnSpawnSent() => notifications++;
+            protected override void OnSpawned(bool asServer) => spawnedRoles.Add(asServer);
+            protected override void OnDespawned(bool asServer) => despawnedRoles.Add(asServer);
+            protected override void OnDespawned() => sharedDespawns++;
         }
 
         private sealed class Recorder : IPlayerBroadcaster
@@ -451,6 +458,112 @@ namespace PurrNet.Tests
             Assert.IsFalse(_queue.IsPending(_second));
             _queue.FlushLocal(false);
             CollectionAssert.AreEqual(new[] { (_first, true) }, _completed);
+        }
+
+        [Test]
+        public void CancellingAndReusingAnIdentityDuringCompletionDefersItToTheNextFlush()
+        {
+            _queue.EnqueueLocal(_first);
+            _queue.EnqueueLocal(_second);
+            _onComplete = () =>
+            {
+                _onComplete = null;
+                var remaining = _completed[0].identity == _first ? _second : _first;
+                Assert.IsTrue(_queue.IsPending(remaining));
+                _queue.CancelLocal(remaining);
+                _queue.EnqueueLocal(remaining);
+                _queue.FlushLocal(true);
+            };
+
+            _queue.FlushLocal(true);
+            Assert.AreEqual(1, _completed.Count);
+            _queue.FlushLocal(false);
+            Assert.AreEqual(2, _completed.Count);
+            Assert.IsFalse(_completed[1].host);
+            Assert.AreNotSame(_completed[0].identity, _completed[1].identity);
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        public void LocalFailureRetriesOnlyUntouchedIdentitiesWithoutRepeatingNotifications(int throwAt)
+        {
+            bool runInBackground = Application.runInBackground;
+            var host = new GameObject("Host completion");
+            host.SetActive(false);
+            var rules = ScriptableObject.CreateInstance<NetworkRules>();
+            try
+            {
+                var transport = host.AddComponent<LocalTransport>();
+                var manager = host.AddComponent<NetworkManager>();
+                manager.startServerFlags = manager.startClientFlags = StartFlags.None;
+                manager.transport = transport;
+                manager.SetNetworkRules(rules);
+                host.SetActive(true);
+                CheckHostCompletionAfterFailure(manager, throwAt);
+            }
+            finally
+            {
+                Object.DestroyImmediate(host);
+                Object.DestroyImmediate(rules);
+                Application.runInBackground = runInBackground;
+            }
+        }
+
+        private void CheckHostCompletionAfterFailure(NetworkManager manager, int throwAt)
+        {
+            var added = _go.AddComponent<SpawnProbe>();
+            var probes = new[]
+            {
+                _go.AddComponent<SpawnProbe>(), _go.AddComponent<SpawnProbe>(), _go.AddComponent<SpawnProbe>(), added
+            };
+            foreach (var probe in probes)
+            {
+                probe.SetIdentity(manager, null, Scene, true, true);
+                if (probe != added)
+                    _queue.EnqueueLocal(probe);
+            }
+            _queue.NotifySent();
+            _onComplete = () =>
+            {
+                // Match HierarchyV2.CompleteLocalSpawn. The external identity-added
+                // listener fails only after both roles have finished spawning.
+                var (identity, isHost) = _completed[_completed.Count - 1];
+                identity.TriggerSpawnEvent(true);
+                if (isHost)
+                {
+                    identity.SetIsSpawned(true, false);
+                    identity.TriggerSpawnEvent(false);
+                }
+                if (_completed.Count != throwAt) return;
+                _queue.EnqueueLocal(added);
+                throw new InvalidOperationException("Identity-added listener failed");
+            };
+            Assert.Throws<InvalidOperationException>(() => _queue.FlushLocal(true));
+            Assert.AreEqual(throwAt, _completed.Count);
+            Assert.IsTrue(_queue.IsPending(added));
+            Assert.AreEqual(0, added.notifications);
+            foreach (var probe in probes)
+                Assert.AreEqual(!_completed.Contains((probe, true)), _queue.IsPending(probe));
+
+            _queue.NotifySent();
+            _queue.FlushLocal(true);
+            _queue.FlushLocal(true);
+
+            CollectionAssert.AreEquivalent(probes, _completed.ConvertAll(entry => entry.identity));
+            foreach (var probe in probes)
+            {
+                Assert.AreEqual(1, probe.notifications);
+                CollectionAssert.AreEqual(new[] { true, false }, probe.spawnedRoles);
+                probe.TriggerDespawnEvent(false);
+                Assert.IsTrue(probe.isFullySpawned);
+                Assert.AreEqual(0, probe.sharedDespawns);
+                probe.TriggerDespawnEvent(true);
+                CollectionAssert.AreEqual(new[] { false, true }, probe.despawnedRoles);
+                Assert.AreEqual(1, probe.sharedDespawns, "Shared despawn runs only when the spawn count reaches zero.");
+                Assert.IsFalse(probe.isFullySpawned);
+                Assert.IsFalse(probe.isSpawned);
+            }
         }
 
         [Test]

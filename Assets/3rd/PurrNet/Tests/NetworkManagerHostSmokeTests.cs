@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using PurrNet.Modules;
 using PurrNet.Transports;
@@ -527,6 +528,199 @@ namespace PurrNet.Tests
             Assert.AreEqual(2, events.Count);
             Assert.IsFalse(events[1].wasLocalRequest);
             Assert.IsFalse(events[1].wasKicked);
+        }
+
+        [UnityTest]
+        public IEnumerator RpcDisconnectDetachesPendingRequestsBeforeReentrantRestart()
+        {
+            manager.StartHost();
+            yield return WaitForHost("initial RPC session");
+            var client = manager.GetModule<RpcRequestResponseModule>(false);
+            var server = manager.GetModule<RpcRequestResponseModule>(true);
+            var serverTask = server.GetNextId(PlayerID.Server, 60, out var serverRequest);
+            var first = client.GetNextId(PlayerID.Server, 60, out _);
+            var second = client.GetNextId<int>(PlayerID.Server, -1, out _);
+            int completions = 0;
+            Task reentrant = null;
+            var restart = first.ContinueWith(_ =>
+            {
+                completions++;
+                client.FixedUpdate(); // Must not turn the second disconnect into a timeout.
+                client.EndSession();
+                reentrant = client.GetNextId(null, 60, out var ignored);
+                manager.StartClient();
+            }, TaskContinuationOptions.ExecuteSynchronously);
+            bool endedBeforeNotification = false;
+            manager.onClientConnectionState += state =>
+            {
+                if (state == ConnectionState.Disconnected)
+                    endedBeforeNotification = first.IsFaulted && second.IsFaulted;
+            };
+
+            manager.StopClient();
+            Assert.IsTrue(endedBeforeNotification);
+            Assert.AreEqual(TaskStatus.RanToCompletion, restart.Status, restart.Exception?.ToString());
+            AssertDisconnected(first, PlayerID.Server);
+            AssertDisconnected(second, PlayerID.Server);
+            AssertDisconnected(reentrant, PlayerID.Server);
+            Assert.IsFalse(serverTask.IsCompleted, "the server still has its own session");
+            var info = new RPCInfo { manager = manager, sender = PlayerID.Server, asServer = true };
+            RpcRequestResponseModule.CompleteRequestWithEmptyResponse(Task.CompletedTask, info, serverRequest.id, manager);
+            Assert.AreEqual(TaskStatus.RanToCompletion, serverTask.Status);
+
+            yield return WaitForHost("restart from the RPC continuation");
+            Assert.AreNotSame(client, manager.GetModule<RpcRequestResponseModule>(false));
+            Assert.AreEqual(1, completions);
+        }
+
+        private static void AssertDisconnected(Task task, PlayerID target)
+        {
+            Assert.AreEqual(TaskStatus.Faulted, task.Status);
+            var failure = task.Exception.GetBaseException();
+            Assert.IsInstanceOf<RpcTargetDisconnectedException>(failure);
+            Assert.AreEqual(target, ((RpcTargetDisconnectedException)failure).target);
+        }
+
+        [UnityTest]
+        public IEnumerator RpcLateResponsesAndRejectionsCannotMatchAfterSameConnectionIdRestart()
+        {
+            manager.StartHost();
+            yield return WaitForHost("first RPC login");
+            var connection = manager.clientToServerConn;
+            var client = manager.GetModule<RpcRequestResponseModule>(false);
+            var old = client.GetNextId(PlayerID.Server, 60, out var previous);
+            _host.GetComponent<LocalTransport>().Disconnect();
+            AssertDisconnected(old, PlayerID.Server);
+            manager.StartClient();
+            yield return WaitForHost("second RPC login");
+            Assert.AreEqual(connection, manager.clientToServerConn);
+            var current = manager.GetModule<RpcRequestResponseModule>(false);
+            var pending = current.GetNextId(PlayerID.Server, 60, out var next);
+            Assert.AreNotEqual(previous.id, next.id);
+
+            var receiver = manager.GetModule<PlayersManager>(false);
+            var sender = manager.GetModule<PlayersManager>(true);
+            int received = 0;
+            receiver.Subscribe<RpcResponse>((_, _, _) => received++);
+            receiver.Subscribe<RpcRejection>((_, _, _) => received++);
+            receiver.Subscribe<ImmediateRpcResponse>((_, _, _) => received++);
+            receiver.Subscribe<ImmediateRpcRejection>((_, _, _) => received++);
+            var response = new RpcResponse { id = previous.id, data = ByteData.empty };
+            var rejection = new RpcRejection { id = previous.id, error = RpcError.ServerRequired };
+            sender.Send(manager.localPlayer, response);
+            sender.Send(manager.localPlayer, rejection);
+            sender.Send(manager.localPlayer, new ImmediateRpcResponse { response = response });
+            sender.Send(manager.localPlayer, new ImmediateRpcRejection { rejection = rejection });
+            yield return WaitFor(manager, () => received == 4, "all four stale packets delivered");
+            Assert.IsFalse(pending.IsCompleted);
+            AssertDisconnected(old, PlayerID.Server);
+
+            sender.Send(manager.localPlayer, new RpcResponse { id = next.id, data = ByteData.empty });
+            yield return WaitFor(manager, () => pending.IsCompleted, "current response");
+            Assert.AreEqual(TaskStatus.RanToCompletion, pending.Status);
+        }
+
+        // Some transports signal a lost connection before updating their state.
+        private sealed class LossFirstTransport : LocalTransport, ITransport
+        {
+            public new event OnDisconnected onDisconnected;
+            public void Lose(Connection connection) =>
+                onDisconnected?.Invoke(connection, DisconnectReason.Timeout, false);
+        }
+
+        [UnityTest]
+        public IEnumerator RpcPreservationEndsAtFirstLossBeforeDeferredResponsesAndRelease()
+        {
+            var transport = _host.AddComponent<LossFirstTransport>();
+            manager.transport = transport;
+            manager.StartHost();
+            yield return WaitForHost("login before connection loss");
+            var client = manager.GetModule<RpcRequestResponseModule>(false);
+            var pending = client.GetNextId(PlayerID.Server, 60, out var request);
+            var target = new PlayerID(77, false);
+            var forwarded = client.GetNextId<int>(target, 60, out _);
+            var broadcast = manager.GetModule<BroadcastModule>(false);
+            broadcast.SetDeferNonImmediate(true);
+            int received = 0;
+            manager.GetModule<PlayersManager>(false).Subscribe<RpcResponse>((_, _, _) => received++);
+            manager.GetModule<PlayersManager>(true).Send(manager.localPlayer,
+                new RpcResponse { id = request.id, data = ByteData.empty });
+            transport.ReceiveMessages(0);
+            manager.PreserveClientStateForHostMigration();
+            Assert.Zero(received);
+            Assert.IsFalse(pending.IsCompleted);
+
+            var connection = manager.clientToServerConn.Value;
+            transport.Lose(connection);
+            Assert.AreEqual(1, received);
+            AssertDisconnected(pending, PlayerID.Server);
+            AssertDisconnected(forwarded, target);
+            transport.Lose(connection);
+            manager.StopClient();
+            Assert.AreSame(client, manager.GetModule<RpcRequestResponseModule>(false));
+            manager.ReleaseClientStateForHostMigration();
+            yield return WaitFor(manager, () => !manager.HasModule<RpcRequestResponseModule>(false), "release client");
+            AssertDisconnected(pending, PlayerID.Server);
+        }
+
+        [UnityTest]
+        public IEnumerator RpcPromotionReusesModuleWithoutResumingOldCalls()
+        {
+            var probe = _host.AddComponent<PromotionListenProbe>();
+            manager.transport = probe;
+            manager.StartHost();
+            yield return WaitForHost("login before RPC promotion");
+            var requests = manager.GetModule<RpcRequestResponseModule>(false);
+            var old = requests.GetNextId(PlayerID.Server, 60, out var previous);
+            int completions = 0;
+            var observed = old.ContinueWith(_ => completions++, TaskContinuationOptions.ExecuteSynchronously);
+            manager.PreserveClientStateForHostMigration();
+            manager.StopClient();
+            AssertDisconnected(old, PlayerID.Server);
+            Assert.IsTrue(observed.IsCompleted);
+            Assert.AreEqual(1, completions);
+            manager.StopServer();
+            yield return WaitFor(manager, () => manager.serverState == ConnectionState.Disconnected, "stop old server");
+            probe.rejectListen = true;
+            manager.PromoteToServer();
+            yield return WaitFor(manager, () => probe.rejectedAttempts >= 2, "retry before RPC promotion");
+            AssertDisconnected(old, PlayerID.Server);
+            Assert.AreSame(requests, manager.GetModule<RpcRequestResponseModule>(false));
+            probe.rejectListen = false;
+            yield return WaitForHost("RPC promotion");
+            Assert.AreSame(requests, manager.GetModule<RpcRequestResponseModule>(true));
+            var next = requests.GetNextId(PlayerID.Server, 60, out var current);
+            var info = new RPCInfo { manager = manager, sender = PlayerID.Server, asServer = true };
+            RpcRequestResponseModule.CompleteRequestWithEmptyResponse(Task.CompletedTask, info, previous.id, manager);
+            Assert.IsFalse(next.IsCompleted);
+            RpcRequestResponseModule.CompleteRequestWithEmptyResponse(Task.CompletedTask, info, current.id, manager);
+            Assert.AreEqual(TaskStatus.RanToCompletion, next.Status);
+            AssertDisconnected(old, PlayerID.Server);
+            Assert.AreEqual(1, completions);
+        }
+
+        [UnityTest]
+        public IEnumerator RpcTransferEndsOldCallsBeforeNewLoginAndAcceptsFreshOnes()
+        {
+            manager.StartHost();
+            yield return WaitForHost("login before RPC transfer");
+            var requests = manager.GetModule<RpcRequestResponseModule>(false);
+            var old = requests.GetNextId(PlayerID.Server, 60, out var previous);
+            manager.TransferToNewServer();
+            AssertDisconnected(old, PlayerID.Server);
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Connecting, "new connection");
+            manager.StartServer();
+            yield return WaitForHost("login after RPC transfer");
+            yield return WaitFor(manager, () => !manager.isTranferingToNewServer, "RPC transfer completion");
+            Assert.AreSame(requests, manager.GetModule<RpcRequestResponseModule>(false));
+            var pending = requests.GetNextId(PlayerID.Server, 60, out var current);
+            Assert.AreNotEqual(previous.id, current.id);
+            manager.GetModule<PlayersManager>(true).Send(manager.localPlayer,
+                new RpcRejection { id = current.id, error = RpcError.RequireOwnership });
+            yield return WaitFor(manager, () => pending.IsCompleted, "current rejection");
+            Assert.IsTrue(pending.IsFaulted);
+            Assert.IsInstanceOf<RpcRejectedException>(pending.Exception.GetBaseException());
+            AssertDisconnected(old, PlayerID.Server);
         }
 
         [UnityTest]

@@ -1,0 +1,14 @@
+Base RpcSemanticsProbe received id=0 payloadBytes=0
+Base RpcSemanticsProbe received id=1 payloadBytes=4
+Base RpcSemanticsProbe received id=2 payloadBytes=0
+Base RpcSemanticsProbe Task success id=0 status=RanToCompletion exception=none responses=1 rejections=0 elapsedMs=29.0
+Base RpcSemanticsProbe Task<int> success id=1 status=RanToCompletion exception=none responses=1 rejections=0 elapsedMs=27.7
+Base RpcSemanticsProbe Task failure id=2 status=RanToCompletion exception=none responses=1 rejections=0 elapsedMs=27.6
+Base RpcSemanticsProbe Task<int> failure id=3 status=Faulted exception=TimeoutException responses=0 rejections=0 elapsedMs=1023.1
+Core RpcSemanticsProbe received id=0 payloadBytes=0
+Core RpcSemanticsProbe received id=1 payloadBytes=4
+Core RpcSemanticsProbe received id=2 payloadBytes=0
+Core RpcSemanticsProbe Task success id=0 status=RanToCompletion exception=none responses=1 rejections=0 elapsedMs=27.8
+Core RpcSemanticsProbe Task<int> success id=1 status=RanToCompletion exception=none responses=1 rejections=0 elapsedMs=26.8
+Core RpcSemanticsProbe Task failure id=2 status=RanToCompletion exception=none responses=1 rejections=0 elapsedMs=26.8
+Core RpcSemanticsProbe Task<int> failure id=3 status=Faulted exception=TimeoutException responses=0 rejections=0 elapsedMs=1022.3

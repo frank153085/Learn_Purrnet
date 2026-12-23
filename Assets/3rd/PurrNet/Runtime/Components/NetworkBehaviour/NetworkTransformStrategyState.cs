@@ -34,12 +34,16 @@ namespace PurrNet
                 : custom ?? Defaults[Mathf.Clamp((int)level, 1, Defaults.Length) - 1];
         }
 
-        public void ResolveBufferSizes(int tickRate, int minimum, out int minSize, out int maxSize)
+        public void ResolveBufferSizes(int tickRate, int minimum, out int minSize, out int maxSize,
+            int configuredMaximum = 0)
         {
             if (active == null)
             {
-                minSize = minimum;
+                minSize = Mathf.Max(1, minimum);
                 maxSize = Mathf.CeilToInt(tickRate * 0.15f) * 2;
+                // Keep the tick-derived cap unless it prevents the buffer from filling.
+                if (maxSize < minSize)
+                    maxSize = Mathf.Max(minSize, configuredMaximum);
                 return;
             }
 

@@ -21,7 +21,8 @@ namespace PurrNet.Editor
         public StripCodeMode stripCodeMode = StripCodeMode.DoNotStrip;
         public GuardFailureAction guardFailureAction = GuardFailureAction.ReturnDefault;
 
-        public string reflectionCachePath = "Assets/PurrNet/ReflectionRPCTargets.txt";
+        internal const string DefaultReflectionCachePath = "Assets/PurrNet/ReflectionRPCTargets.txt";
+        public string reflectionCachePath = DefaultReflectionCachePath;
 
         public ToolbarMode toolbarMode = ToolbarMode.Full;
         public bool toolbarTransportDropDown;

@@ -119,6 +119,66 @@ namespace PurrNet.Tests
             CollectionAssert.AreEqual(new[] { 3, -3, 3, -4, 4 }, client);
         }
 
+        [Test]
+        public void RawDispatchKeepsItsCallbacksWhenSubscriptionsChange()
+        {
+            _manager.StartHost();
+            var raw = Module<BroadcastModule>(false);
+            var events = new List<string>();
+            void Last(Connection _, int value, bool server) => events.Add("last" + value);
+            void Added(Connection _, int value, bool server) => events.Add("added" + value);
+            void First(Connection _, int value, bool server)
+            {
+                events.Add("first" + value);
+                raw.Unsubscribe<int>(First);
+                raw.Unsubscribe<int>(Last);
+                raw.Subscribe<int>(Added);
+                Deliver(2);
+            }
+
+            raw.Subscribe<int>(First);
+            raw.Subscribe<int>(Last);
+            Deliver(1);
+            Deliver(3);
+            CollectionAssert.AreEqual(new[] { "first1", "added2", "last1", "added3" }, events);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PlayerDispatchSeesSubscriptionChangesOnlyInLaterMessages(bool clearManager)
+        {
+            _manager.StartHost();
+            var raw = Module<BroadcastModule>(false);
+            var players = new PlayersBroadcaster(raw, null);
+            var events = new List<string>();
+            void Last(PlayerID _, int value, bool server) => events.Add("last" + value);
+            void Added(PlayerID _, int value, bool server) => events.Add("added" + value);
+            void First(PlayerID _, int value, bool server)
+            {
+                events.Add("first" + value);
+                if (clearManager)
+                    players.ClearManagerSubscriptions();
+                else
+                    players.Unsubscribe<int>(First);
+                players.Subscribe<int>(Added);
+                Deliver(2);
+            }
+
+            players.Enable(false);
+            try
+            {
+                players.Subscribe<int>(First, clearManager);
+                players.Subscribe<int>(Last);
+                Deliver(1);
+                Deliver(3);
+                CollectionAssert.AreEqual(new[] { "first1", "last2", "added2", "last1", "last3", "added3" }, events);
+            }
+            finally
+            {
+                players.Disable(false);
+            }
+        }
+
         [UnityTest]
         public IEnumerator ClientPumpsUntilServerTicksTakeOver()
         {

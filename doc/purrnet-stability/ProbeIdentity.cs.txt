@@ -1,0 +1,12 @@
+using UnityEngine;
+using PurrNet;
+namespace StableFixture
+{
+    public class OnlyInCache : MonoBehaviour { public void Move(int number) {} }
+    public class Other : MonoBehaviour { public void Ping() {} }
+    public class ProbeIdentity : NetworkIdentity
+    {
+        [ServerRpc] public void SetValue(int n) {}
+        [ObserversRpc] public void SendValue(int n) {}
+    }
+}

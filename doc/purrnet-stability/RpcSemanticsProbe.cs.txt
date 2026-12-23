@@ -1,0 +1,154 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Transports;
+using UnityEngine;
+using UnityEngine.TestTools;
+using Object = UnityEngine.Object;
+using Stopwatch = System.Diagnostics.Stopwatch;
+
+namespace PurrNet.Tests
+{
+    // Isolated observation of the response helpers used by the RPC weaver.
+    // Register on the client and return real LocalTransport packets from the server.
+    public sealed class RpcSemanticsProbe
+    {
+        private GameObject host;
+        private NetworkManager manager;
+        private NetworkRules rules;
+        private NetworkPrefabs prefabs;
+        private bool background;
+
+        [UnitySetUp]
+        public IEnumerator SetUp()
+        {
+            background = Application.runInBackground;
+            host = new GameObject("RPC response semantics");
+            host.SetActive(false);
+            rules = ScriptableObject.CreateInstance<NetworkRules>();
+            prefabs = ScriptableObject.CreateInstance<NetworkPrefabs>();
+            prefabs.autoGenerate = false;
+            var transport = host.AddComponent<LocalTransport>();
+            manager = host.AddComponent<NetworkManager>();
+            manager.startServerFlags = manager.startClientFlags = StartFlags.None;
+            manager.transport = transport;
+            manager.SetNetworkRules(rules);
+            manager.SetPrefabProvider(prefabs);
+            host.SetActive(true);
+            yield return null;
+            manager.StartHost();
+            var deadline = Time.realtimeSinceStartupAsDouble + 10;
+            while (!manager.isHost || !manager.isLocalPlayerReady || manager.playerCount != 1)
+            {
+                Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, "local host login");
+                yield return null;
+            }
+        }
+
+        [UnityTearDown]
+        public IEnumerator TearDown()
+        {
+            if (manager.isClient) manager.StopClient();
+            if (manager.isServer) manager.StopServer();
+            var deadline = Time.realtimeSinceStartupAsDouble + 10;
+            while ((manager.serverState != ConnectionState.Disconnected ||
+                    manager.clientState != ConnectionState.Disconnected) && Time.realtimeSinceStartupAsDouble < deadline)
+                yield return null;
+            NetworkPoolManager.RemovePool(prefabs);
+            Object.Destroy(host);
+            Object.Destroy(prefabs);
+            Object.Destroy(rules);
+            Application.runInBackground = background;
+            yield return null;
+        }
+
+        private static async Task Handle(bool fail)
+        {
+            await Task.Yield();
+            if (fail) throw new InvalidOperationException("probe handler failed");
+        }
+
+        private static async Task<int> HandleInt(bool fail)
+        {
+            await Handle(fail);
+            return 73;
+        }
+
+        [UnityTest]
+        public IEnumerator CompareAsyncHandlerFailures()
+        {
+            var responses = new List<uint>();
+            var rejections = new List<uint>();
+            var players = manager.GetModule<PlayersManager>(false);
+            players.Subscribe<RpcResponse>((_, response, _) =>
+            {
+                responses.Add(response.id);
+                Debug.Log($"RpcSemanticsProbe received id={response.id} payloadBytes={response.data.length}");
+            });
+            players.Subscribe<RpcRejection>((_, rejection, _) => rejections.Add(rejection.id));
+            var caller = manager.GetModule<RpcRequestResponseModule>(false);
+            var info = new RPCInfo
+            {
+                manager = manager, sender = manager.localPlayer, asServer = true,
+                compileTimeSignature = new RPCSignature { channel = Channel.ReliableOrdered }
+            };
+            const float timeout = 1f;
+            // Stop each clock on completion. Sampling all four after the loop would
+            // give successful calls the elapsed time of the final timeout.
+            var timers = new Dictionary<Task, Stopwatch>();
+            void Track(Task task, Stopwatch timer)
+            {
+                timers.Add(task, timer);
+                task.ContinueWith(_ => timer.Stop(), TaskContinuationOptions.ExecuteSynchronously);
+            }
+            var timer = Stopwatch.StartNew();
+            var ok = caller.GetNextId(PlayerID.Server, timeout, out var a);
+            Track(ok, timer);
+            timer = Stopwatch.StartNew();
+            var okInt = caller.GetNextId<int>(PlayerID.Server, timeout, out var b);
+            Track(okInt, timer);
+            timer = Stopwatch.StartNew();
+            var bad = caller.GetNextId(PlayerID.Server, timeout, out var c);
+            Track(bad, timer);
+            timer = Stopwatch.StartNew();
+            var badInt = caller.GetNextId<int>(PlayerID.Server, timeout, out var d);
+            Track(badInt, timer);
+            var error = new Regex("Error while processing RPC response: .*InvalidOperationException: probe handler failed");
+            LogAssert.Expect(LogType.Error, error);
+            LogAssert.Expect(LogType.Error, error);
+            RpcRequestResponseModule.CompleteRequestWithEmptyResponse(Handle(false), info, a.id, manager);
+            RpcRequestResponseModule.CompleteRequestWithResponse(HandleInt(false), info, b.id, manager);
+            RpcRequestResponseModule.CompleteRequestWithEmptyResponse(Handle(true), info, c.id, manager);
+            RpcRequestResponseModule.CompleteRequestWithResponse(HandleInt(true), info, d.id, manager);
+
+            var deadline = Time.realtimeSinceStartupAsDouble + 5;
+            while ((!ok.IsCompleted || !okInt.IsCompleted || !bad.IsCompleted || !badInt.IsCompleted) &&
+                   Time.realtimeSinceStartupAsDouble < deadline)
+                yield return null;
+            void Record(string kind, RpcRequest request, Task task)
+            {
+                Debug.Log($"RpcSemanticsProbe {kind} id={request.id} status={task.Status} " +
+                    $"exception={task.Exception?.GetBaseException().GetType().Name ?? "none"} " +
+                    $"responses={responses.FindAll(id => id == request.id).Count} " +
+                    $"rejections={rejections.FindAll(id => id == request.id).Count} " +
+                    $"elapsedMs={timers[task].Elapsed.TotalMilliseconds:F1}");
+            }
+            Record("Task success", a, ok);
+            Record("Task<int> success", b, okInt);
+            Record("Task failure", c, bad);
+            Record("Task<int> failure", d, badInt);
+            Assert.AreEqual(TaskStatus.RanToCompletion, ok.Status);
+            Assert.AreEqual(TaskStatus.RanToCompletion, okInt.Status);
+            Assert.AreEqual(73, okInt.Result);
+            Assert.AreEqual(TaskStatus.RanToCompletion, bad.Status);
+            Assert.AreEqual(TaskStatus.Faulted, badInt.Status);
+            Assert.IsInstanceOf<TimeoutException>(badInt.Exception.GetBaseException());
+            CollectionAssert.AreEquivalent(new[] { a.id, b.id, c.id }, responses);
+            Assert.IsEmpty(rejections);
+        }
+    }
+}

@@ -1,0 +1,41 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using UnityEngine;
+using UnityEditor;
+public static class SettingsCheck
+{
+    public static void Run()
+    {
+        const string file = "ProjectSettings/PurrNetSettings.asset";
+        var original = File.ReadAllText(file);
+        var inspector = Type.GetType("PurrNet.Editor.NetworkReflectionInspector, PurrNet.Editor", true);
+        var write = inspector.GetMethod("WriteCacheFile", BindingFlags.NonPublic|BindingFlags.Static);
+        var path = inspector.GetMethod("GetCachePath", BindingFlags.NonPublic|BindingFlags.Static);
+        var fixture = Type.GetType("StableFixture.OnlyInCache, StableFixture",true);
+        var id = Type.GetType("StableFixture.ProbeIdentity, StableFixture",true);
+        Debug.Log("STABILITY GENERATED: " + (fixture.GetField("__purrnet_reflection")!=null));
+        Debug.Log("STABILITY OTHER: " + (Type.GetType("StableFixture.Other, StableFixture",true).GetField("__purrnet_reflection")!=null));
+        Debug.Log("STABILITY METHODS: "+string.Join(",",id.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static|BindingFlags.Instance|BindingFlags.DeclaredOnly).Select(m=>m.Name).OrderBy(x=>x)));
+        var expected="Assets/PurrNet/ReflectionRPCTargets.txt";
+        try {
+            foreach(var item in new[]{
+                ("missing","{}",expected),
+                ("explicit","{\"reflectionCachePath\":\"Assets/PurrNet/ReflectionRPCTargets.txt\"}",expected),
+                ("custom","{\"reflectionCachePath\":\"Assets/Custom/Targets.txt\"}","Assets/Custom/Targets.txt"),
+                ("empty","{\"reflectionCachePath\":\"\"}",expected),
+                ("null","{\"reflectionCachePath\":null}",expected),
+                ("escaped","{\"reflectionCachePath\":\"Assets/\\u0053tability/Targets.txt\"}","Assets/Stability/Targets.txt")}) {
+                try {
+                    File.WriteAllText(file,item.Item2);
+                    var actual=(string)path.Invoke(null,null);
+                    write.Invoke(null,new object[]{new HashSet<string>{"StableFixture.OnlyInCache"}});
+                    bool ok=actual==item.Item3 && File.ReadAllText(item.Item3)=="StableFixture.OnlyInCache";
+                    Debug.Log("STABILITY WRITE "+item.Item1+"="+ok+" "+actual);
+                }catch(Exception ex){Debug.Log("STABILITY WRITE "+item.Item1+"=False "+ex.GetBaseException().GetType().Name);}
+            }
+        } finally {File.WriteAllText(file,original);}
+    }
+}

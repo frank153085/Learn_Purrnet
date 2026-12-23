@@ -127,14 +127,15 @@ namespace PurrNet.Tests
             Assert.AreEqual(42f, _subject.position.x, 0.001f);
         }
 
-        [UnityTest]
-        public IEnumerator ServerHandsOffReconnectsAndRespawnsTheSameTransformBeforeShutdown()
+        private IEnumerator StartServer(int? tickRate = null)
         {
             _background = Application.runInBackground;
             _server = new GameObject("Transform lifecycle server");
             _server.SetActive(false);
             _transport = _server.AddComponent<PeerTransport>();
             _manager = _server.AddComponent<NetworkManager>();
+            if (tickRate.HasValue)
+                _manager.tickRate = tickRate.Value;
             _manager.startServerFlags = _manager.startClientFlags = StartFlags.None;
             _manager.transport = _transport;
             _rules = ScriptableObject.CreateInstance<NetworkRules>();
@@ -148,6 +149,67 @@ namespace PurrNet.Tests
             Assert.IsTrue(_manager.isServer);
             Assert.IsTrue(_manager.TryGetSceneID(_server.scene, out _scene));
             Assert.IsTrue(_manager.GetModule<HierarchyFactory>(true).TryGetHierarchy(_scene, out _hierarchy));
+        }
+
+#if UNITY_EDITOR
+        [UnityTest]
+        public IEnumerator NonAdaptiveReceiveBuffersStayBoundedAcrossStrategyChangesAndPoolReuse()
+        {
+            yield return StartServer(30);
+            var connection = new Connection(83);
+            var player = Connect(connection);
+            var go = new GameObject("Buffered transform");
+            go.SetActive(false);
+            _subject = go.AddComponent<NetworkTransform>();
+            _subject.enabled = false;
+            _subject.PreparePrefabInfo(Prefab, 0, true, false);
+            using (var serialized = new UnityEditor.SerializedObject(_subject))
+            {
+                serialized.FindProperty("_buffer.minBufferSize").intValue = 11;
+                serialized.FindProperty("_buffer.maxBufferSize").intValue = 16;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+            }
+            _subject.adaptiveSync = false;
+            var id = new NetworkID(7903);
+            Spawn(id);
+            ReceiveBurst(connection, player, id, 1);
+            _subject.adaptiveSync = true;
+            Assert.AreEqual(2, _subject.ticksBehind);
+            _subject.adaptiveSync = false;
+            var nextId = new NetworkID(7904);
+            Reuse(id, nextId);
+            Assert.AreEqual(0, _subject.ticksBehind);
+            ReceiveBurst(connection, player, nextId, 33);
+            _transport.Drop(connection);
+        }
+
+        private void ReceiveBurst(Connection connection, PlayerID player, NetworkID id, ushort first)
+        {
+            // Encode one absolute pose, then send it with distinct sequence numbers through the transport.
+            using var body = BitPackerPool.Get();
+            body.WriteBit(true);
+            Packer<byte>.Write(body, 40);
+            _subject.WriteAbsoluteState(body);
+            using var packet = BitPackerPool.Get();
+            Packer<int>.Write(packet, 1);
+            DeltaPacker<PackedInt>.Write(packet, default, body.positionInBits);
+            DeltaPacker<NetworkID>.Write(packet, default, id);
+            packet.WriteBitsWithoutConsumingIt(body, body.positionInBits);
+            _subject.GiveOwnership(player, propagateToChildren: false);
+            for (ushort i = 0; i < 32; i++)
+            {
+                ushort tick = (ushort)(first + i);
+                _transport.Receive(connection, new NetworkTransformUnreliableDelta(_scene, tick, tick, packet));
+                int expected = i < 16 ? i + 1 : 12 + (i - 16) % 5;
+                Assert.AreEqual(expected, _subject.ticksBehind, $"packet {tick}");
+            }
+        }
+#endif
+
+        [UnityTest]
+        public IEnumerator ServerHandsOffReconnectsAndRespawnsTheSameTransformBeforeShutdown()
+        {
+            yield return StartServer();
 
             var first = new Connection(81);
             var second = new Connection(82);
@@ -187,7 +249,26 @@ namespace PurrNet.Tests
 
             Reuse(id, new NetworkID(7902));
             Assert.IsFalse(ownership.PlayerOwnsSomething(player));
+            Assert.IsFalse(_subject.hasConnectedOwner);
+            Assert.IsFalse(_subject.HasRemoteController);
+            Assert.IsFalse(_subject.IsControlling(player, false));
+            if (!_subject.IsObserver(player))
+                Assert.IsTrue(_subject.TryAddObserver(player));
+            long sharedBefore = NetworkTransformModule.sharedPacketCount;
+            double deadline = Time.realtimeSinceStartupAsDouble + 5;
+            while (NetworkTransformModule.sharedPacketCount == sharedBefore)
+            {
+                Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, "Reused transform never entered the shared stream.");
+                yield return null;
+            }
+            Assert.IsTrue(_subject.registration.server.sendGroups.TryGetValue(player, out var peer));
+            Assert.IsNotNull(peer.leader);
+            Assert.IsNotNull(peer.leader.GetAdaptive(_subject));
+            Assert.IsTrue(_subject.isController);
+            Assert.IsFalse(_subject.HasRemoteController);
+            Assert.IsFalse(_subject.IsControlling(player, false));
             _subject.GiveOwnership(player, propagateToChildren: false);
+            Assert.IsTrue(_subject.HasRemoteController);
             Assert.IsTrue(_subject.IsControlling(player, false));
             ReceivePose(55f, 38, 1);
             _transport.Drop(second);

@@ -6,7 +6,6 @@ namespace PurrNet
         private struct ControlState
         {
             public bool isLocal { get; private set; }
-            public bool ownerConnected { get; private set; }
             public bool spawned { get; private set; }
 
             public void Spawn(NetworkTransform nt)
@@ -19,7 +18,6 @@ namespace PurrNet
 
             public void ChangeOwner(NetworkTransform nt, bool asServer)
             {
-                ownerConnected = nt.hasConnectedOwner;
                 Refresh(nt);
                 AdvanceGeneration(nt);
                 if (asServer)
@@ -28,7 +26,6 @@ namespace PurrNet
 
             public void Disconnect(NetworkTransform nt)
             {
-                ownerConnected = false;
                 // On disconnect the server invalidates the old stream before taking control.
                 AdvanceGeneration(nt);
                 if (nt.isServer)

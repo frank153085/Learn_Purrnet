@@ -1,0 +1,100 @@
+using System;
+using System.Collections;
+using System.Reflection;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Packing;
+using PurrNet.Transports;
+using PurrNet.Utils;
+using UnityEngine;
+using UnityEngine.TestTools;
+using Stopwatch = System.Diagnostics.Stopwatch;
+
+namespace PurrNet.Tests
+{
+    public sealed class StabilityPerfTests
+    {
+        private readonly NetworkTransformHandoffTests _server = new NetworkTransformHandoffTests();
+
+        [UnitySetUp] public IEnumerator SetUp() => _server.StartServer();
+        [UnityTearDown] public IEnumerator TearDown() => _server.StopServer();
+        private T Read<T>(string member) => (T)_server.GetType()
+            .GetField(member, BindingFlags.NonPublic | BindingFlags.Instance).GetValue(_server);
+
+        private const int Batch = 64;
+        private const int Samples = 3000;
+        private static void Measure(string name, Func<int, int> action)
+        {
+            var ticks = new long[Samples];
+            for (int round = 1; round <= 5; ++round)
+            {
+                int i = 0, bytes = 0;
+                for (; i < Batch * 300; ++i) action(i);
+                GC.GetAllocatedBytesForCurrentThread();
+                Stopwatch.GetTimestamp();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int n = 0; n < Samples; ++n)
+                {
+                    long start = Stopwatch.GetTimestamp();
+                    for (int k = 0; k < Batch; ++k, ++i) bytes += action(i);
+                    ticks[n] = Stopwatch.GetTimestamp() - start;
+                }
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Array.Sort(ticks);
+                double us = 1e6 / Stopwatch.Frequency;
+                Debug.Log(FormattableString.Invariant($"STABILITY_PERF {name},{round},{bytes},{allocated},{ticks[Samples / 2] * us:F3},{ticks[Samples * 95 / 100 - 1] * us:F3}"));
+            }
+        }
+
+        [Test]
+        public void Dispatch()
+        {
+            var broadcaster = Read<NetworkManager>("_manager").GetModule<BroadcastModule>(true);
+            broadcaster.RegisterImmediateType<int>();
+            int calls = 0;
+            void Receive(Connection connection, int value, bool server) => calls += value;
+            for (int i = 0; i < 4; i++) broadcaster.Subscribe<int>(Receive);
+            using var data = BitPackerPool.Get();
+            Packer<uint>.Write(data, Hasher.GetStableHashU32<int>());
+            Packer<int>.Write(data, 1);
+            var packet = data.ToByteData();
+            var sender = new Connection(1);
+            Measure("broadcast", _ =>
+            {
+                broadcaster.OnDataReceived(sender, packet, true);
+                return packet.length;
+            });
+            Assert.AreEqual(5 * (300 + Samples) * Batch * 4, calls);
+        }
+
+        [Test]
+        public void CaptureAndPlay()
+        {
+            var subject = Read<NetworkTransform>("_subject");
+            var tr = subject.transform;
+            var update = (Action)Delegate.CreateDelegate(typeof(Action), subject, typeof(NetworkTransform)
+                .GetMethod("UpdateNT", BindingFlags.NonPublic | BindingFlags.Instance));
+            var cache = subject.unreliableEncodeCache = new NTEncodeCache();
+            const float dt = 1f / 30f;
+            var channel = new Interpolated<Vector3>(Vector3.Lerp, dt, Vector3.zero, 10, 1);
+            float checksum = 0;
+            Measure("transform", i =>
+            {
+                ushort tick = (ushort)i;
+                tr.position = new Vector3((i & 127) * 0.125f, 1, 2);
+                update();
+                subject.GatherAndCapture(tick);
+                cache.BeginTick(tick);
+                var encoded = cache.GetAbsolute(subject);
+                int count = encoded.ToByteData().length;
+                encoded.ResetPositionAndMode(true);
+                var decoded = subject.ReadAbsoluteState(encoded);
+                channel.Add((Vector3)decoded.data.position.Value);
+                checksum += channel.Advance(dt).x;
+                return count;
+            });
+            Assert.Greater(checksum, 0f);
+            Debug.Log("STABILITY_CHECKSUM " + checksum);
+        }
+    }
+}

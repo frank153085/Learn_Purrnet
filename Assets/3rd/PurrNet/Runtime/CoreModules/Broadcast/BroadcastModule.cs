@@ -34,8 +34,7 @@ namespace PurrNet.Modules
         private readonly INetworkManager _networkManager;
         private readonly FragmentationLayer _fragmentation = new FragmentationLayer();
 
-        private readonly Dictionary<uint, List<IBroadcastCallback>> _actions =
-            new Dictionary<uint, List<IBroadcastCallback>>();
+        private readonly Dictionary<uint, BroadcastCallbacks<IBroadcastCallback>> _actions = new();
 
         private readonly HashSet<uint> _immediateTypeIds = new HashSet<uint>();
         private readonly List<DeferredMessage> _deferredMessages = new List<DeferredMessage>();
@@ -616,16 +615,13 @@ namespace PurrNet.Modules
         {
             uint hash = BroadcastType<T>.id;
 
-            if (_actions.TryGetValue(hash, out var actions))
+            if (!_actions.TryGetValue(hash, out var actions))
             {
-                actions.Add(new BroadcastCallback<T>(callback));
-                return;
+                actions = new BroadcastCallbacks<IBroadcastCallback>();
+                _actions.Add(hash, actions);
             }
 
-            _actions.Add(hash, new List<IBroadcastCallback>
-            {
-                new BroadcastCallback<T>(callback)
-            });
+            actions.Add(new BroadcastCallback<T>(callback));
         }
 
         public void Unsubscribe<T>(BroadcastDelegate<T> callback)
@@ -650,22 +646,30 @@ namespace PurrNet.Modules
         {
             var startPos = packer.positionInBits;
 
+            var raw = onRawDataReceived;
+            _actions.TryGetValue(hash, out var actions);
             RecordReceiving(true);
-
-            if (_actions.TryGetValue(hash, out var actions))
+            try
             {
-                int count = actions.Count;
-                bool hasRaw = onRawDataReceived != null;
-                for (int i = 0; i < count; i++)
+                if (actions != null)
                 {
-                    actions[i].TriggerCallback(conn, packer, _asServer);
-                    if (hasRaw || i + 1 < count)
-                        packer.SetBitPosition(startPos);
+                    var callbacks = actions.BeginDispatch();
+                    int count = callbacks.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        callbacks[i].TriggerCallback(conn, packer, _asServer);
+                        if (raw != null || i + 1 < count)
+                            packer.SetBitPosition(startPos);
+                    }
                 }
-            }
 
-            onRawDataReceived?.Invoke(conn, hash, packer);
-            RecordReceiving(false);
+                raw?.Invoke(conn, hash, packer);
+            }
+            finally
+            {
+                actions?.EndDispatch();
+                RecordReceiving(false);
+            }
         }
 
         partial void RecordSent<T>(Connection conn, in T data, bool toAll);

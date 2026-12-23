@@ -4488,7 +4488,7 @@ namespace PurrNet.Codegen
                         try
                         {
                             using var reflectionScope = profile?.Measure(IlppProfile.Phase.ReflectionTargets);
-                            ProcessReflectionRPCTargets(module, compiledAssembly, messages);
+                            ProcessReflectionRPCTargets(module, compiledAssembly, settings, messages);
                         }
                         catch (Exception e)
                         {
@@ -5769,55 +5769,19 @@ namespace PurrNet.Codegen
             return true;
         }
 
-        private static string ReadCachePathFromSettings(string projectRoot)
-        {
-            const string defaultPath = "Assets/PurrNet/ReflectionRPCTargets.txt";
-            const string settingsFile = "ProjectSettings/PurrNetSettings.asset";
-
-            var settingsPath = string.IsNullOrEmpty(projectRoot)
-                ? settingsFile
-                : Path.Combine(projectRoot, settingsFile);
-
-            if (!File.Exists(settingsPath))
-                return defaultPath;
-
-            try
-            {
-                var json = File.ReadAllText(settingsPath);
-                const string key = "\"reflectionCachePath\"";
-                var idx = json.IndexOf(key, StringComparison.Ordinal);
-                if (idx < 0)
-                    return defaultPath;
-
-                var colonIdx = json.IndexOf(':', idx + key.Length);
-                if (colonIdx < 0)
-                    return defaultPath;
-
-                var quoteStart = json.IndexOf('"', colonIdx + 1);
-                if (quoteStart < 0)
-                    return defaultPath;
-
-                var quoteEnd = json.IndexOf('"', quoteStart + 1);
-                if (quoteEnd < 0)
-                    return defaultPath;
-
-                var value = json.Substring(quoteStart + 1, quoteEnd - quoteStart - 1);
-                return string.IsNullOrEmpty(value) ? defaultPath : value;
-            }
-            catch
-            {
-                return defaultPath;
-            }
-        }
-
-        private static string FindReflectionTargetsCache(ICompiledAssembly compiledAssembly)
+        private static string FindReflectionTargetsCache(ICompiledAssembly compiledAssembly, CodegenSettings settings)
         {
             var projectRoot = PurrProjectPaths.GetRoot(compiledAssembly.References);
-            var relativePath = Path.Combine(projectRoot, ReadCachePathFromSettings(projectRoot));
+            var relativePath = Path.Combine(projectRoot, settings.ReflectionCachePath);
 
             if (File.Exists(relativePath))
                 return relativePath;
 
+            // Many references point to the same Library. Parse each project's settings once.
+            var searched = new HashSet<string>(StringComparer.Ordinal)
+            {
+                projectRoot.Replace('\\', '/').TrimEnd('/') + "/"
+            };
             foreach (var reference in compiledAssembly.References)
             {
                 var normalized = reference.Replace('\\', '/');
@@ -5825,8 +5789,11 @@ namespace PurrNet.Codegen
                 if (idx <= 0)
                     continue;
 
-                var root = reference.Substring(0, idx);
-                var cachePath = ReadCachePathFromSettings(root);
+                var root = normalized.Substring(0, idx);
+                if (!searched.Add(root))
+                    continue;
+
+                var cachePath = CodegenSettings.ReadFallbackCachePath(root);
                 var fullPath = Path.Combine(root, cachePath);
                 if (File.Exists(fullPath))
                     return fullPath;
@@ -5836,11 +5803,11 @@ namespace PurrNet.Codegen
         }
 
         private static void ProcessReflectionRPCTargets(ModuleDefinition module,
-            ICompiledAssembly compiledAssembly, List<DiagnosticMessage> messages)
+            ICompiledAssembly compiledAssembly, CodegenSettings settings, List<DiagnosticMessage> messages)
         {
             var processedTypes = new HashSet<string>();
 
-            var cacheFile = FindReflectionTargetsCache(compiledAssembly);
+            var cacheFile = FindReflectionTargetsCache(compiledAssembly, settings);
             if (cacheFile != null)
             {
                 var lines = File.ReadAllLines(cacheFile);

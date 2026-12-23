@@ -41,6 +41,14 @@ namespace PurrNet
             canReuseCapture = false;
         }
 
+        // The shared send queue detects revisions during tick gathering. A frame change
+        // captured immediately must still be visible to that next gather.
+        public void RequireNextCapture()
+        {
+            _hasCapture = false;
+            canReuseCapture = false;
+        }
+
         public void RememberRawPose(Vector3 position, Quaternion rotation, Vector3 scale)
         {
             _rawPosition = position;

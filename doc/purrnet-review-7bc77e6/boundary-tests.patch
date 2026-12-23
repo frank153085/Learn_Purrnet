@@ -1,0 +1,181 @@
+diff --git a/Assets/3rd/PurrNet/Tests/HierarchySpawnCompletionQueueTests.cs b/Assets/3rd/PurrNet/Tests/HierarchySpawnCompletionQueueTests.cs
+index 38459b6..fe3d162 100644
+--- a/Assets/3rd/PurrNet/Tests/HierarchySpawnCompletionQueueTests.cs
++++ b/Assets/3rd/PurrNet/Tests/HierarchySpawnCompletionQueueTests.cs
+@@ -11,6 +11,22 @@ namespace PurrNet.Tests
+ {
+     public sealed class HierarchySpawnCompletionQueueTests
+     {
++        [Test]
++        public void ReviewProbeNoReplayAfterThrow()
++        {
++            _queue.EnqueueLocal(_first);
++            _queue.EnqueueLocal(_second);
++            _onComplete = () =>
++            {
++                if (_completed.Count == 2) throw new InvalidOperationException("once");
++            };
++            Assert.Throws<InvalidOperationException>(() => _queue.FlushLocal(false));
++            _onComplete = null;
++            _queue.FlushLocal(false);
++            _queue.FlushLocal(false);
++            Assert.AreEqual(2, _completed.Count, "No new spawn should complete");
++        }
++
+         private static readonly SceneID Scene = new(3);
+         private static readonly PlayerID A = new(1, false);
+         private static readonly PlayerID B = new(2, false);
+diff --git a/Assets/3rd/PurrNet/Tests/NetworkLifecycleIntegrationTests.cs b/Assets/3rd/PurrNet/Tests/NetworkLifecycleIntegrationTests.cs
+index 8d131c0..7237f4d 100644
+--- a/Assets/3rd/PurrNet/Tests/NetworkLifecycleIntegrationTests.cs
++++ b/Assets/3rd/PurrNet/Tests/NetworkLifecycleIntegrationTests.cs
+@@ -122,6 +122,8 @@ namespace PurrNet.Tests
+                 SceneManager.MoveGameObjectToScene(reused, scene);
+             Spawn(nextId);
+             Assert.IsNull(_subject.owner);
++            Assert.IsFalse(_subject.hasConnectedOwner, "connected owner after reuse");
++            Assert.IsFalse(_subject.HasRemoteController, "remote controller after reuse");
+             Assert.IsFalse(_subject.needsAdaptiveRender);
+             Assert.IsFalse(_subject.TryGetCapturedAt(10, out _));
+             Assert.AreEqual(42f, _subject.position.x, 0.001f);
+diff --git a/Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs b/Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs
+index 79a794a..e7a089e 100644
+--- a/Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs
++++ b/Assets/3rd/PurrNet/Tests/NetworkManagerHostSmokeTests.cs
+@@ -12,6 +12,103 @@ namespace PurrNet.Tests
+ {
+     public sealed class NetworkManagerHostSmokeTests
+     {
++        [UnityTest]
++        public IEnumerator ReviewProbeClientRpcTimeoutAfterStop()
++        {
++            manager.StartHost();
++            yield return WaitForHost("rpc test");
++            var responses = manager.GetModule<RpcRequestResponseModule>(false);
++            var control = responses.GetNextId(PlayerID.Server, 0.1f, out _);
++            yield return new WaitForSecondsRealtime(0.4f);
++            Assert.IsTrue(control.IsFaulted && control.Exception.GetBaseException() is TimeoutException, "active timeout control");
++            var pending = responses.GetNextId(PlayerID.Server, 0.2f, out _);
++            manager.StopClient();
++            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected, "disconnect client");
++            yield return new WaitForSecondsRealtime(0.7f);
++            Assert.IsTrue(pending.IsCompleted, $"After disconnect and timeout: {pending.Status}");
++        }
++
++        [Test]
++        public void ReviewProbeLocalSession()
++        {
++            var root = new GameObject("local review");
++            var tr = root.AddComponent<LocalTransport>();
++            try
++            {
++                var seen = new List<int>();
++                tr.onDataReceived += (_, data, server) => seen.Add((server ? 1 : -1) * data.data[data.offset]);
++                tr.Listen(0);
++                tr.Connect("", 0);
++                tr.SendToServer(new ByteData(new byte[] { 1 }, 0, 1));
++                tr.SendToClient(new Connection(1), new ByteData(new byte[] { 1 }, 0, 1));
++                tr.Disconnect();
++                tr.Connect("", 0);
++                tr.SendToServer(new ByteData(new byte[] { 2 }, 0, 1));
++                tr.SendToClient(new Connection(1), new ByteData(new byte[] { 2 }, 0, 1));
++                tr.ReceiveMessages(0);
++                CollectionAssert.AreEqual(new[] { 2, -2 }, seen, string.Join(",", seen));
++            }
++            finally
++            {
++                tr.StopListening();
++                Object.DestroyImmediate(root);
++            }
++        }
++
++        [TestCase(30, 1, 2)]
++        [TestCase(60, 11, 16)]
++        [TestCase(30, 11, 16)]
++        public void ReviewProbeBufferLimits(int rate, int min, int max)
++        {
++            var strategy = NetworkTransformStrategyState.Create();
++            strategy.Select(AdaptiveSyncLevel.Off);
++            var channel = new Interpolated<float>(Mathf.Lerp, 1f / rate, 0, max, min);
++            strategy.ResolveBufferSizes(rate, min, out int floor, out int cap);
++            channel.minBufferSize = floor;
++            channel.maxBufferSize = cap;
++            for (int i = 1; i <= 32; ++i)
++            {
++                Assert.DoesNotThrow(() => channel.Add(i), $"sample={i}, effective limits={floor}/{cap}");
++                channel.Advance(1f / rate);
++            }
++        }
++
++        private sealed class ReviewCoordinates : INetworkTransformPositionTransform
++        {
++            public Unity.Mathematics.double3 ToAbsolute(NetworkTransform self, Vector3 v) =>
++                new Unity.Mathematics.double3(v.x, v.y, v.z);
++            public Vector3 ToLocal(NetworkTransform self, Unity.Mathematics.double3 v) =>
++                new Vector3((float)v.x, (float)v.y, (float)v.z);
++        }
++
++        [UnityTest]
++        public IEnumerator ReviewProbeClearPositionTransform()
++        {
++            manager.StartHost();
++            yield return WaitForHost("coordinate test");
++            Assert.IsTrue(manager.TryGetSceneID(_host.scene, out var scene));
++            Assert.IsTrue(manager.GetModule<HierarchyFactory>(true).TryGetHierarchy(scene, out var hierarchy));
++            var go = new GameObject("Review transform");
++            go.SetActive(false);
++            var nt = go.AddComponent<NetworkTransform>();
++            try
++            {
++                nt.SetPositionTransform(new ReviewCoordinates());
++                nt.PreparePrefabInfo(7, 0, false, false);
++                hierarchy.ManualEarlySpawn(nt, new NetworkID(701));
++                hierarchy.ManualFinalizeSpawn(nt);
++                Assert.IsTrue(nt.isController);
++                nt.ForceSync();
++                nt.SetPositionTransform(null);
++                Assert.DoesNotThrow(() => nt.ForceSync(), "ForceSync after clearing transform");
++            }
++            finally
++            {
++                if (nt.isSpawned) hierarchy.ManualDespawn(nt);
++                Object.Destroy(go);
++            }
++        }
++
+         private bool _runInBackground;
+         private GameObject _host;
+         private NetworkRules _rules;
+diff --git a/Assets/3rd/PurrNet/Tests/RawNetManagerLifecycleTests.cs b/Assets/3rd/PurrNet/Tests/RawNetManagerLifecycleTests.cs
+index 1e4575c..75bb31d 100644
+--- a/Assets/3rd/PurrNet/Tests/RawNetManagerLifecycleTests.cs
++++ b/Assets/3rd/PurrNet/Tests/RawNetManagerLifecycleTests.cs
+@@ -15,6 +15,28 @@ namespace PurrNet.Tests
+ {
+     public sealed class RawNetManagerLifecycleTests
+     {
++        [Test]
++        public void ReviewProbeSelfUnsubscribe()
++        {
++            var observed = new List<int>();
++            void First(Connection conn, int value, bool server)
++            {
++                if (!server) return;
++                observed.Add(value);
++                _manager.Unsubscribe<int>(First, true);
++            }
++            void Second(Connection conn, int value, bool server)
++            {
++                if (server) observed.Add(-value);
++            }
++            _manager.Subscribe<int>(First);
++            _manager.Subscribe<int>(Second);
++            _manager.StartHost();
++            Deliver(1);
++            Deliver(2);
++            CollectionAssert.AreEqual(new[] { 1, -1, -2 }, observed);
++        }
++
+         private sealed class CountingTransport : LocalTransport, ITransport
+         {
+             internal readonly List<string> trace = new();

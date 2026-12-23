@@ -45,10 +45,16 @@ namespace PurrNet.Tests
                 _manager.scenePlayersModule.IsPlayerLoadedInScene(_manager.localPlayer, _scene), "scene load");
             Assert.IsTrue(_manager.GetModule<HierarchyFactory>(true).TryGetHierarchy(_scene, out _server));
 
-            var go = new GameObject("Ownership root");
+            _root = CreateProbe("Ownership root");
+        }
+
+        private static NetworkIdentityOwnershipProbe CreateProbe(string name)
+        {
+            var go = new GameObject(name);
             go.SetActive(false);
-            _root = go.AddComponent<NetworkIdentityOwnershipProbe>();
-            _root.RecalculateDirectChildren();
+            var probe = go.AddComponent<NetworkIdentityOwnershipProbe>();
+            probe.RecalculateDirectChildren();
+            return probe;
         }
 
         [UnityTearDown]
@@ -232,6 +238,91 @@ namespace PurrNet.Tests
             {
                 _root.onPhase = null;
                 hierarchy.ManualDespawn(_root);
+            }
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator SceneReloadAllowsOwnershipChangesDuringReconnect()
+        {
+            var players = _manager.GetModule<PlayersManager>(true);
+            var scenes = _manager.GetModule<ScenePlayersModule>(true);
+            var ownership = _manager.GetModule<GlobalOwnershipModule>(true);
+            var bot = players.CreateBot();
+            var second = CreateProbe("Original ownership");
+            var added = CreateProbe("Granted during reconnect");
+            var probes = new[] { _root, second, added };
+            var reconnected = new List<NetworkIdentity>();
+            NetworkIdentity transferred = null;
+            int postLoads = 0;
+
+            void OnPostLoad(PlayerID player, SceneID scene, bool server)
+            {
+                if (player == bot && scene == _scene && server)
+                    postLoads++;
+            }
+
+            try
+            {
+                scenes.RemovePlayerFromScene(bot, _scene);
+                for (int i = 0; i < probes.Length; i++)
+                {
+                    var probe = probes[i];
+                    _server.ManualEarlySpawn(probe, new NetworkID(RootId, (ulong)i));
+                    _server.ManualFinalizeSpawn(probe);
+                    probe.onPhase = (phase, _) =>
+                    {
+                        if (phase != "reconnect") return;
+                        reconnected.Add(probe);
+                        if (reconnected.Count != 1) return;
+                        if (postLoads == 1)
+                            ownership.GiveOwnership(added, bot);
+                        else if (postLoads == 2)
+                        {
+                            transferred = probe == _root ? second : _root;
+                            ownership.GiveOwnership(transferred, Remote, false, true);
+                        }
+                    };
+                }
+
+                ownership.GiveOwnership(_root, bot);
+                ownership.GiveOwnership(second, bot);
+                scenes.onPostPlayerLoadedScene += OnPostLoad;
+                scenes.AddPlayerToScene(bot, _scene);
+                CollectionAssert.AreEquivalent(new[] { _root, second }, reconnected);
+                var originalOrder = reconnected.ToArray();
+                Assert.IsNull(added.GetOwner(true));
+                Assert.AreEqual(1, postLoads);
+
+                scenes.RemovePlayerFromScene(bot, _scene);
+                reconnected.Clear();
+                scenes.AddPlayerToScene(bot, _scene);
+                CollectionAssert.AreEqual(originalOrder, reconnected);
+                Assert.AreEqual(bot, added.GetOwner(true));
+                Assert.AreEqual(2, postLoads);
+
+                scenes.RemovePlayerFromScene(bot, _scene);
+                reconnected.Clear();
+                scenes.AddPlayerToScene(bot, _scene);
+                Assert.AreEqual(2, reconnected.Count);
+                CollectionAssert.Contains(reconnected, added);
+                CollectionAssert.DoesNotContain(reconnected, transferred);
+                Assert.AreEqual(Remote, transferred.GetOwner(true));
+                Assert.IsFalse(transferred.hasConnectedOwner);
+                Assert.AreEqual(3, postLoads);
+            }
+            finally
+            {
+                scenes.onPostPlayerLoadedScene -= OnPostLoad;
+                foreach (var probe in probes)
+                {
+                    probe.onPhase = null;
+                    if (probe.isSpawned)
+                        _server.ManualDespawn(probe);
+                }
+                Object.DestroyImmediate(second.gameObject);
+                Object.DestroyImmediate(added.gameObject);
+                players.KickPlayer(bot);
             }
             yield break;
         }

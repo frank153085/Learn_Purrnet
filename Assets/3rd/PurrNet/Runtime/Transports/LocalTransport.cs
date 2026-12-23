@@ -67,6 +67,18 @@ namespace PurrNet.Transports
         readonly Queue<BitPacker> _serverQueue = new Queue<BitPacker>();
         readonly Queue<BitPacker> _clientQueue = new Queue<BitPacker>();
 
+        // A disconnect callback may immediately reconnect and enqueue new packets.
+        // Return the old session's buffers before notifying either side.
+        private void ReleaseQueuedPackets()
+        {
+            while (_serverQueue.Count > 0)
+                _serverQueue.Dequeue().Dispose();
+            while (_clientQueue.Count > 0)
+                _clientQueue.Dequeue().Dispose();
+        }
+
+        private void OnDestroy() => ReleaseQueuedPackets();
+
         private void QueuePacket(ByteData data, bool asServer)
         {
             var datac = BitPackerPool.Get();
@@ -89,13 +101,14 @@ namespace PurrNet.Transports
 
         public void StopListening()
         {
+            ReleaseQueuedPackets();
             listenerState = ConnectionState.Disconnecting;
             TriggerConnectionStateEvent(true);
 
             listenerState = ConnectionState.Disconnected;
             TriggerConnectionStateEvent(true);
 
-            if (clientState == ConnectionState.Connected)
+            if (listenerState == ConnectionState.Disconnected && clientState == ConnectionState.Connected)
                 Disconnect();
         }
 
@@ -125,6 +138,7 @@ namespace PurrNet.Transports
 
         public void Disconnect()
         {
+            ReleaseQueuedPackets();
             switch (clientState)
             {
                 case ConnectionState.Connecting:
@@ -132,6 +146,7 @@ namespace PurrNet.Transports
                     TriggerConnectionStateEvent(false);
                     return;
                 case ConnectionState.Disconnected:
+                case ConnectionState.Disconnecting:
                     return;
             }
 

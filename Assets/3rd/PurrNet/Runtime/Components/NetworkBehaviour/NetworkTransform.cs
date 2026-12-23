@@ -213,7 +213,8 @@ namespace PurrNet
             if (!nm || nm.tickModule == null)
                 return;
 
-            _strategy.ResolveBufferSizes(nm.tickModule.tickRate, _buffer.minBufferSize, out int minSize, out int maxSize);
+            _strategy.ResolveBufferSizes(nm.tickModule.tickRate, _buffer.minBufferSize,
+                out int minSize, out int maxSize, _buffer.maxBufferSize);
 
             _buffers.SetLimits(minSize, maxSize);
         }
@@ -253,20 +254,53 @@ namespace PurrNet
 
         public INetworkTransformPositionTransform positionTransform { get; private set; }
 
+        /// <summary>
+        /// Changes the position converter, or selects the current default when passed null.
+        /// A spawned transform keeps its rendered pose when the coordinate frame changes.
+        /// </summary>
         public void SetPositionTransform(INetworkTransformPositionTransform transform)
         {
+            var previous = positionTransform;
             positionTransform = transform;
             _positionTransformExplicit = transform != null;
+            bool frameChanged = ResolvePositionTransform();
+            if (isSpawned && _buffers.hasPosition && syncPosition &&
+                (frameChanged || (_useAbsoluteFrame && !ReferenceEquals(previous, positionTransform))))
+                RebasePositionFrame();
         }
 
-        private void ResolvePositionTransform()
+        private bool ResolvePositionTransform()
         {
             if (!_positionTransformExplicit)
                 positionTransform = defaultPositionTransform;
 
+            bool wasAbsolute = _useAbsoluteFrame;
             _useAbsoluteFrame = positionTransform != null &&
                                 (_channels.syncPosition == SyncMode.World ||
                                  (_channels.syncPosition == SyncMode.Local && _trs && !_trs.parent));
+            return wasAbsolute != _useAbsoluteFrame;
+        }
+
+        private void RebasePositionFrame()
+        {
+            _resting = false;
+            CacheCurrentPose();
+            RefreshCurrentState();
+
+            // Drop samples expressed in the old frame, but keep packet order and generation.
+            _receive.InvalidateSample();
+            _receive.latest.position = _send.current.data.position;
+            _receive.latest.absolutePosition = _send.current.data.absolutePosition;
+            _playback.Reset();
+            _buffers.SnapTargets(this, _channels.syncPosition == SyncMode.Local ? _trs.localPosition : position,
+                null, null);
+
+            _captureHistory.Release();
+            prediction = default;
+            unreliableEncodeCache?.Dispose();
+            BumpSendGen();
+            CaptureUnreliableState();
+            _send.RequireNextCapture();
         }
 
         private void Awake()
@@ -309,8 +343,8 @@ namespace PurrNet
             InvalidateLatest();
             _resting = false;
             CacheCurrentPose();
-            _control.Refresh(this);
             ResolvePositionTransform();
+            _control.Refresh(this);
 
             float sendDelta = networkManager.tickModule.tickDelta;
             var p = _trs.parent;
@@ -518,6 +552,11 @@ namespace PurrNet
 
             BumpSendGen();
             RefreshCurrentState();
+            SendCurrentState();
+        }
+
+        private void SendCurrentState()
+        {
             _send.lastSentDelta = _send.current.data;
             var state = currentState;
 
@@ -781,24 +820,19 @@ namespace PurrNet
             if (!isSpawned)
                 return;
 
-            if (_isIgnoringParentChanges)
-                return;
-
-            if (_control.isLocal)
+            if (_channels.syncPosition == SyncMode.Local && ResolvePositionTransform() && _buffers.hasPosition)
+            {
+                RebasePositionFrame();
+                if (_control.isLocal && !_isIgnoringParentChanges)
+                    SendCurrentState();
+            }
+            else if (_control.isLocal && !_isIgnoringParentChanges)
             {
                 _send.latest.data = GetCurrentTransformData();
                 _send.RefreshLatestFrame(_trs.parent, _channels.syncParent);
             }
 
-            if (_channels.syncPosition == SyncMode.Local && positionTransform != null)
-            {
-                bool wasAbsolute = _useAbsoluteFrame;
-                ResolvePositionTransform();
-                if (wasAbsolute != _useAbsoluteFrame)
-                    ForceSync();
-            }
-
-            if (!_channels.syncParent)
+            if (_isIgnoringParentChanges || !_channels.syncParent)
                 return;
 
             HandleParentChanged(_trs.parent);
@@ -1496,7 +1530,7 @@ namespace PurrNet
             return true;
         }
 
-        internal bool HasRemoteController => _authority.ownerAuth && _control.ownerConnected;
+        internal bool HasRemoteController => _authority.ownerAuth && hasConnectedOwner;
 
         protected override void OnOwnerDisconnected(PlayerID ownerId)
         {
@@ -1505,7 +1539,7 @@ namespace PurrNet
 
         public bool IsControlling(PlayerID player, bool asServer)
         {
-            if (!_authority.ownerAuth || !_control.ownerConnected)
+            if (!HasRemoteController)
                 return asServer;
 
             if (player == owner)

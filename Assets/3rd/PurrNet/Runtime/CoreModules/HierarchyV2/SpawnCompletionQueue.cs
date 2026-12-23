@@ -24,6 +24,7 @@ namespace PurrNet.Modules
         private HashSet<NetworkIdentity> _pending = new();
         private HashSet<NetworkIdentity> _draining = new();
         private readonly HashSet<NetworkIdentity> _notified = new();
+        private bool _flushingLocal;
 
         private readonly List<SpawnID> _finishes = new();
         private readonly Dictionary<SpawnID, List<PlayerID>> _targets = new();
@@ -39,9 +40,14 @@ namespace PurrNet.Modules
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void EnqueueLocal(NetworkIdentity identity) => _pending.Add(identity);
+        public void EnqueueLocal(NetworkIdentity identity)
+        {
+            if (!_flushingLocal || !_draining.Contains(identity))
+                _pending.Add(identity);
+        }
 
-        public bool IsPending(NetworkIdentity identity) => _pending.Contains(identity);
+        public bool IsPending(NetworkIdentity identity) =>
+            _pending.Contains(identity) || (_flushingLocal && _draining.Contains(identity));
 
         public void CancelLocal(NetworkIdentity identity)
         {
@@ -53,7 +59,7 @@ namespace PurrNet.Modules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CompleteBeforeDespawn(NetworkIdentity identity, bool isHost)
         {
-            if (!_pending.Remove(identity))
+            if (!_pending.Remove(identity) && !_draining.Remove(identity))
                 return;
 
             _notified.Remove(identity);
@@ -64,7 +70,7 @@ namespace PurrNet.Modules
         public void NotifySent()
         {
             // A failed FinishSpawn leaves the local spawns pending until the next flush.
-            if (_pending.Count == _notified.Count)
+            if (_flushingLocal || _pending.Count == _notified.Count)
                 return;
 
             var snapshot = ListPool<NetworkIdentity>.Instantiate(_pending.Count);
@@ -86,19 +92,38 @@ namespace PurrNet.Modules
 
         public void FlushLocal(bool isHost)
         {
-            // User callbacks can enqueue more spawns. Leave those for the next flush.
-            var current = _pending;
-            _pending = _draining;
-            _draining = current;
-            _notified.Clear();
+            if (_flushingLocal || _pending.Count == 0)
+                return;
 
-            foreach (var identity in current)
+            // Iterate a snapshot so cancellations can remove later entries. A
+            // re-enqueued identity belongs to the next flush, even after reuse.
+            var snapshot = ListPool<NetworkIdentity>.Instantiate(_pending.Count);
+            _flushingLocal = true;
+            (_pending, _draining) = (_draining, _pending);
+            try
             {
-                if (identity && identity.isSpawned)
-                    _completeLocal(identity, isHost);
-            }
+                snapshot.AddRange(_draining);
+                foreach (var identity in snapshot)
+                {
+                    if (!_draining.Remove(identity))
+                        continue;
 
-            current.Clear();
+                    // Commit before calling user code. Even a throwing callback
+                    // may have already completed both host roles.
+                    _notified.Remove(identity);
+                    if (identity && identity.isSpawned)
+                        _completeLocal(identity, isHost);
+                }
+            }
+            finally
+            {
+                // Only untouched entries keep their OnSpawnSent state for retry.
+                if (_draining.Count != 0)
+                    _pending.UnionWith(_draining);
+                _draining.Clear();
+                _flushingLocal = false;
+                ListPool<NetworkIdentity>.Destroy(snapshot);
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
