@@ -19,7 +19,6 @@ namespace PurrNet.Tests
         private NetworkRules _rules;
         private NetworkPrefabs _prefabs;
         private HierarchyV2 _hierarchy;
-
         private bool _runInBackground;
 
         [UnitySetUp]
@@ -53,19 +52,29 @@ namespace PurrNet.Tests
         [UnityTearDown]
         public IEnumerator UnloadScene()
         {
-            _hierarchy?.Cleanup();
-            NetworkPoolManager.RemovePool(_id);
-            if (_manager && _manager.isServer)
-                _manager.StopServer();
-            yield return null;
-            if (_manager)
-                Object.Destroy(_manager.gameObject);
-            Object.Destroy(_rules);
-            Object.Destroy(_prefabs);
+            try
+            {
+                _hierarchy?.Cleanup();
+                if (_manager && _manager.isServer)
+                    _manager.StopServer();
+                yield return null;
+            }
+            finally
+            {
+                // The scene and the test's prefab provider own separate entries in the static pool manager.
+                NetworkPoolManager.RemovePool(_id);
+                if (_prefabs)
+                    NetworkPoolManager.RemovePool(_prefabs);
+                if (_manager)
+                    Object.Destroy(_manager.gameObject);
+                Object.Destroy(_rules);
+                Object.Destroy(_prefabs);
+                Application.runInBackground = _runInBackground;
+            }
+
             if (_scene.IsValid() && _scene.isLoaded)
                 yield return SceneManager.UnloadSceneAsync(_scene);
             yield return null;
-            Application.runInBackground = _runInBackground;
         }
 
         private GameObject Place(string name, Transform parent = null)
