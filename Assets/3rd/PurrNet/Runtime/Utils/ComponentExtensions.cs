@@ -5,8 +5,7 @@ using PurrNet.Pooling;
 
 public static class ComponentExtensions
 {
-    #region Animator
-
+#if UNITY_ANIMATION
 #if !UNITY_2022_2_OR_NEWER
 
     private static readonly System.Reflection.FieldInfo _avatarRootField;
@@ -29,7 +28,7 @@ public static class ComponentExtensions
 #endif
     }
 
-    #endregion
+#endif
 
 #if !UNITY_6000_0_OR_NEWER
     public static int GetComponentIndex(this Component component)
