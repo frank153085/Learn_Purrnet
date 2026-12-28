@@ -244,7 +244,7 @@ namespace PurrNet.Modules
                             }
                         }
 
-                        if (!_hierarchy._asyncSpawns.TryParkOrphan(result, prototype))
+                        if (!_hierarchy._receiver.asyncSpawns.TryParkOrphan(result, prototype))
                         {
                             PurrLogger.LogError(
                                 $"Failed to find parent for '{result.name}' with id '{prototype.parentID}'.",

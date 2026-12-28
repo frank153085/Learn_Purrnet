@@ -21,7 +21,7 @@ namespace PurrNet.Modules
 
     public delegate void SpawnDelegate(GameObject instance, bool isSceneObject);
 
-    public partial class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer, IAsyncSpawnHost
+    public partial class HierarchyV2 : IPromoteToServerModule, ITransferToNewServer, IRemoteSpawnScene
     {
         internal const string SpawnLogSource = nameof(HierarchyV2) + ".cs";
 
@@ -40,9 +40,8 @@ namespace PurrNet.Modules
         private readonly SpawnedIdentityRegistry _registry = new();
         private readonly ObserverEventBatch _observerEvents;
         private readonly SpawnPacketBatcher _spawnBatches;
-        private readonly PendingSpawnQueue _pendingSpawns;
         private readonly AsyncObserverTracker _asyncObservers;
-        private readonly AsyncSpawnCoordinator _asyncSpawns;
+        private readonly RemoteSpawnReceiver _receiver;
         private readonly SpawnCompletionQueue _completions;
 
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
@@ -164,12 +163,12 @@ namespace PurrNet.Modules
                 (player, nid) => onObserverAdded?.Invoke(player, nid));
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 () => _prototypeCache.Clear(), KickFailedPlayer);
-            _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
             _completions = new SpawnCompletionQueue(sceneId, playersManager, CompleteLocalSpawn);
             _asyncObservers = new AsyncObserverTracker(_completions, (player, nid) => _observerEvents.Add(player, nid, false),
                 SendAsyncObserverState, (player, root) => SendDespawnPacket(player, root, false),
                 EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
-            _asyncSpawns = new AsyncSpawnCoordinator(this, sceneId, _registry, _pendingSpawns);
+            _receiver = new RemoteSpawnReceiver(this, manager, sceneId, playersManager, _registry,
+                new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn), _spawnBatches, _clientSpawnValidators);
 
             _prototypes = new ScenePrototypes(this);
 
@@ -307,10 +306,10 @@ namespace PurrNet.Modules
             Init();
 
             _playersManager.Subscribe<SpawnPacketBatch>(OnSpawnPacketBatch);
-            _playersManager.Subscribe<SpawnPacket>(OnSpawnPacket);
+            _playersManager.Subscribe<SpawnPacket>(_receiver.OnSpawnPacket);
             _playersManager.Subscribe<DespawnPacket>(OnDespawnPacket);
-            _playersManager.Subscribe<FinishSpawnPacket>(OnFinishSpawnPacket);
-            _playersManager.Subscribe<FinishSpawnPacketBatch>(OnFinishSpawnPacketBatch);
+            _playersManager.Subscribe<FinishSpawnPacket>(_receiver.OnFinishSpawnPacket);
+            _playersManager.Subscribe<FinishSpawnPacketBatch>(_receiver.OnFinishSpawnPacketBatch);
             _playersManager.Subscribe<AsyncSpawnReadyPacket>(OnAsyncSpawnReadyPacket);
             _playersManager.Subscribe<SceneSpawnReconcilePacket>(OnSceneSpawnReconcilePacket);
             _playersManager.Subscribe<ChangeParentPacket>(_parentChanges.HandlePacket);
@@ -347,7 +346,7 @@ namespace PurrNet.Modules
             _parentChanges.ClearPendingReverts();
             ClearAsyncSpawnState();
             AsyncNetworkShapeValidator.shared.ClearPrefabCache();
-            _pendingSpawns.ClearLocalEchoes();
+            _receiver.pending.ClearLocalEchoes();
             PurrNetGameObjectUtils.onGameObjectCreated -= OnGameObjectCreated;
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
             UnityProxy.onAsyncInstantiateCompleted -= OnAsyncInstantiateCompleted;
@@ -361,10 +360,10 @@ namespace PurrNet.Modules
             _playersManager.onNetworkIDReceived -= OnNetworkIDReceived;
 
             _playersManager.Unsubscribe<SpawnPacketBatch>(OnSpawnPacketBatch);
-            _playersManager.Unsubscribe<SpawnPacket>(OnSpawnPacket);
+            _playersManager.Unsubscribe<SpawnPacket>(_receiver.OnSpawnPacket);
             _playersManager.Unsubscribe<DespawnPacket>(OnDespawnPacket);
-            _playersManager.Unsubscribe<FinishSpawnPacket>(OnFinishSpawnPacket);
-            _playersManager.Unsubscribe<FinishSpawnPacketBatch>(OnFinishSpawnPacketBatch);
+            _playersManager.Unsubscribe<FinishSpawnPacket>(_receiver.OnFinishSpawnPacket);
+            _playersManager.Unsubscribe<FinishSpawnPacketBatch>(_receiver.OnFinishSpawnPacketBatch);
             _playersManager.Unsubscribe<AsyncSpawnReadyPacket>(OnAsyncSpawnReadyPacket);
             _playersManager.Unsubscribe<SceneSpawnReconcilePacket>(OnSceneSpawnReconcilePacket);
             _playersManager.Unsubscribe<ChangeParentPacket>(_parentChanges.HandlePacket);
@@ -379,7 +378,7 @@ namespace PurrNet.Modules
         public void TransferToNewServer()
         {
             ClearAsyncSpawnState();
-            _pendingSpawns.ClearLocalEchoes();
+            _receiver.pending.ClearLocalEchoes();
             isReadyToSpawn = false;
             _nextId = default;
             _isPlayerReady = false;
@@ -420,7 +419,7 @@ namespace PurrNet.Modules
 
             int count = data.spawnPackets.Count;
             for (var i = 0; i < count; ++i)
-                HandleSpawn(player, data.spawnPackets[i], false);
+                _receiver.HandleSpawn(player, data.spawnPackets[i], false);
 
             count = data.despawnPackets.Count;
             for (var i = 0; i < count; ++i)
@@ -435,7 +434,7 @@ namespace PurrNet.Modules
 
         public bool Cleanup()
         {
-            _pendingSpawns.ClearLocalEchoes();
+            _receiver.pending.ClearLocalEchoes();
 
             var rules = _manager.networkRules;
             bool cleanupSpawned = !rules || rules.ShouldCleanupSpawnedObjectsOnDisconnect();
@@ -526,42 +525,15 @@ namespace PurrNet.Modules
         private void ClearAsyncSpawnState()
         {
             _asyncObservers.Clear();
-            _pendingSpawns.ClearAsyncMarkers();
             _asyncVisibilityDepth = 0;
-            _asyncSpawns.Clear();
+            _receiver.EndSession();
         }
 
-        private void OnFinishSpawnPacketBatch(PlayerID player, FinishSpawnPacketBatch data, bool asServer)
+        private void FinishRemoteSpawn(SpawnID id, PlayerID spawner, DisposableList<NetworkIdentity> list, bool relayAsync)
         {
-            using (data)
-            {
-                if (data.sceneId != _sceneId || data.packetIds.isDisposed)
-                    return;
-
-                for (int i = 0; i < data.packetIds.Count; i++)
-                {
-                    OnFinishSpawnPacket(player, new FinishSpawnPacket
-                    {
-                        sceneId = data.sceneId,
-                        packetIdx = data.packetIds[i]
-                    }, asServer);
-                }
-            }
-        }
-
-        private void OnFinishSpawnPacket(PlayerID player, FinishSpawnPacket data, bool asServer)
-        {
-            if (data.sceneId != _sceneId)
-                return;
-
-            _pendingSpawns.ReceiveFinish(RestoreTarget(data.packetIdx, player), player);
-        }
-
-        private void FinishRemoteSpawn(SpawnID id, PlayerID spawner, DisposableList<NetworkIdentity> list, int count)
-        {
+            int count = list.Count;
             if (count > 0 && list[0] && _asServer)
             {
-                bool relayAsync = _pendingSpawns.ConsumeAsyncRelay(id);
                 for (var i = 0; i < count; i++)
                 {
                     var nid = list[i];
@@ -626,7 +598,7 @@ namespace PurrNet.Modules
 
             try
             {
-                _pendingSpawns.CancelAsyncRoot(nid);
+                _receiver.pending.CancelAsyncRoot(nid);
                 Despawn(nid.gameObject, true, true, packet.destroyAsync, UnityProxy.DEFAULT_DESTROY_ASYNC_MS);
             }
             catch (Exception e)
@@ -663,97 +635,7 @@ namespace PurrNet.Modules
             HashSetPool<NetworkIdentity>.Destroy(roots);
         }
 
-        private void OnSpawnPacket(PlayerID player, SpawnPacket data, bool asServer)
-        {
-            HandleSpawn(player, data, true);
-        }
-
-        private void HandleSpawn(PlayerID player, SpawnPacket data, bool flushData)
-        {
-            if (_asServer)
-                data.packetIdx.scope = player;
-
-            if (data.sceneId != _sceneId)
-                return;
-
-            switch (_asServer)
-            {
-                case true when !_manager.networkRules.HasSpawnAuthority(_manager, false):
-                    PurrLogger.LogError($"Spawn failed from client due to lack of permissions.");
-                    RollbackSpawnOnClient(player, data);
-                    return;
-                // when in host mode, let the server handle the spawning on their module
-                case false when _manager.isServer:
-                    return;
-            }
-
-            ReplacePartialLocalHierarchy(data.prototype);
-
-            if (data.prototype.framework.Count > 0)
-            {
-                for (var i = 0; i < data.prototype.framework.Count; i++)
-                {
-                    var piece = data.prototype.framework[i];
-                    if (TryGetIdentity(piece.id, out var existing))
-                    {
-                        PurrLogger.LogError(
-                            $"Spawn failed for player `{player}`. Identity with id `{piece.id}` already exists: `{existing.gameObject.name}`",
-                            existing);
-                        RejectAsyncSpawn(data);
-                        return;
-                    }
-                }
-            }
-
-            if (_asServer && _clientSpawnValidators.Count > 0)
-            {
-                for (var i = 0; i < _clientSpawnValidators.Count; i++)
-                {
-                    var validator = _clientSpawnValidators[i];
-                    if (!validator(player, data))
-                    {
-                        var declaring = validator.Method.DeclaringType;
-                        var methodName = validator.Method.Name;
-                        if (data.prototype.framework.Count > 0 &&
-                            _manager.prefabResolver.TryGetPrefabData(data.prototype.framework[0].pid.prefabId,
-                                out var pdata) &&
-                            pdata.prefab)
-                        {
-                            PurrLogger.LogWarning(
-                                $"Spawn validation of `{pdata.prefab.name}` failed for player `{player}` by `{declaring?.Name}.{methodName}`");
-                        }
-                        else
-                            PurrLogger.LogWarning(
-                                $"Spawn validation failed for player `{player}` by `{declaring?.Name}.{methodName}`");
-
-                        RollbackSpawnOnClient(player, data);
-                        return;
-                    }
-                }
-            }
-
-            if (data.prototype.framework.Count > 0)
-            {
-                var rootPrefabId = data.prototype.framework[0].pid.prefabId;
-                if (_manager.prefabResolver.NeedsLoad(rootPrefabId))
-                {
-                    if (data.isAsync)
-                    {
-                        PurrLogger.LogError(
-                            $"InstantiateAsync spawn {data.packetIdx} was rejected because prefab {rootPrefabId} is not loaded on this peer. Preload it before instantiating so reliable ordered traffic can be applied immediately.");
-                        RejectAsyncSpawn(data);
-                        return;
-                    }
-
-                    ProcessSpawnWhenLoadedAsync(data, flushData, rootPrefabId);
-                    return;
-                }
-            }
-
-            CompleteReceivedSpawn(data, flushData);
-        }
-
-        private void ReplacePartialLocalHierarchy(GameObjectPrototype prototype)
+        void IRemoteSpawnScene.ReplacePartialLocalHierarchy(GameObjectPrototype prototype)
         {
             if (_asServer || prototype.framework.Count <= 1)
                 return;
@@ -775,256 +657,60 @@ namespace PurrNet.Modules
             Despawn(existingRoot.gameObject, true, true);
         }
 
-        private async void ProcessSpawnWhenLoadedAsync(SpawnPacket data, bool flushData, PrefabID rootPrefabId)
+        GameObject IRemoteSpawnScene.Instantiate(GameObjectPrototype prototype, List<NetworkIdentity> identities, bool unpooled)
         {
-            try
-            {
-                var prototypeCopy = data.prototype.Clone();
-                var customDataCopy = data.customData.Duplicate();
-                var packetIdx = data.packetIdx;
-                var sceneId = data.sceneId;
-                var bypassPool = data.bypassPool;
-                var isAsync = data.isAsync;
-
-                try
-                {
-                    var loaded = await _manager.prefabResolver.LoadPrefabAsync(rootPrefabId);
-                    if (loaded.prefab == null)
-                    {
-                        PurrLogger.LogError($"ProcessSpawnWhenLoadedAsync: failed to load prefab {rootPrefabId}.");
-                        RejectDeferredAsyncSpawn(packetIdx, sceneId, isAsync, prototypeCopy);
-                        prototypeCopy.Dispose();
-                        customDataCopy.Dispose();
-                        return;
-                    }
-
-                    if (_isDisposed || !_enabled)
-                    {
-                        prototypeCopy.Dispose();
-                        customDataCopy.Dispose();
-                        return;
-                    }
-
-                    var spawnData = new SpawnPacket
-                    {
-                        sceneId = sceneId,
-                        packetIdx = packetIdx,
-                        bypassPool = bypassPool,
-                        isAsync = isAsync,
-                        prototype = prototypeCopy,
-                        customData = customDataCopy
-                    };
-                    CompleteReceivedSpawn(spawnData, flushData);
-                    spawnData.Dispose();
-                }
-                catch (Exception e)
-                {
-                    PurrLogger.LogError($"ProcessSpawnWhenLoadedAsync: exception for prefab {rootPrefabId}: {e.Message}\n{e.StackTrace}");
-                    RejectDeferredAsyncSpawn(packetIdx, sceneId, isAsync, prototypeCopy);
-                    try { prototypeCopy.Dispose(); } catch { /* ignore */ }
-                    try { customDataCopy.Dispose(); } catch { /* ignore */ }
-                }
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-            }
+            _hasConfiguredPoolBypass |= unpooled;
+            return unpooled ? _prototypes.CreateUnpooledPrototype(prototype, identities)
+                : _prototypes.CreatePrototype(prototype, identities);
         }
 
-        private void RejectDeferredAsyncSpawn(SpawnID packetIdx, SceneID sceneId, bool isAsync,
-            GameObjectPrototype prototype)
+        void IRemoteSpawnScene.RegisterRemote(SpawnPacket data, GameObject go, DisposableList<NetworkIdentity> createdNids)
         {
-            if (!isAsync || _isDisposed)
-                return;
+            onPreSpawn?.Invoke(go, false);
+            using var scope = data.customData.AutoScope();
 
-            var packet = new SpawnPacket
+            bool isHost = _asServer && IsServerHost();
+            var spawner = data.packetIdx.scope;
+
+            for (var i = 0; i < createdNids.Count; i++)
             {
-                packetIdx = packetIdx,
-                sceneId = sceneId,
-                isAsync = true,
-                prototype = prototype
-            };
-            RejectAsyncSpawn(packet);
-        }
-
-        private void RejectAsyncSpawn(SpawnPacket packet)
-        {
-            if (!packet.isAsync)
-                return;
-
-            if (_asServer)
-                RollbackSpawnOnClient(packet.packetIdx.scope, packet);
-            else
-                _asyncSpawns.Reject(packet);
-        }
-
-        private void CompleteReceivedSpawn(SpawnPacket data, bool flushData)
-        {
-            if (!data.isAsync)
-            {
-                CompleteSpawn(data, flushData, data.bypassPool);
-                return;
+                var nid = createdNids[i];
+                _receiver.asyncSpawns.OnRegistering(nid);
+                nid.SetIdentity(_manager, this, _sceneId, _asServer, isHost);
+                RegisterIdentity(nid, false, false);
             }
 
-            if (_asServer)
+            if (data.customData.bitLength > 0)
             {
-                // Client-authoritative async spawns are integrated synchronously on the server so
-                // reliable packets sent immediately after the source operation cannot overtake the
-                // server identity. They still bypass pooling and relay asynchronously to observers.
-                if (!CompleteSpawn(data, flushData, true))
-                    RollbackSpawnOnClient(data.packetIdx.scope, data);
-                return;
-            }
-
-            _asyncSpawns.Begin(data, flushData);
-        }
-
-        private bool CompleteSpawn(SpawnPacket data, bool flushData, bool forceUnpooled = false)
-        {
-            if (forceUnpooled)
-                _hasConfiguredPoolBypass = true;
-
-            var createdNids = DisposableList<NetworkIdentity>.Create(16);
-            var go = forceUnpooled
-                ? _prototypes.CreateUnpooledPrototype(data.prototype, createdNids.list)
-                : _prototypes.CreatePrototype(data.prototype, createdNids.list);
-
-            if (!go || createdNids.Count == 0)
-            {
-                PurrLogger.LogError($"CompleteSpawn: CreatePrototype failed for packet {data.packetIdx}.");
-                createdNids.Dispose();
-                if (go)
-                    UnityProxy.DestroyDirectly(go);
-                return false;
-            }
-
-            return CompleteSpawnWithInstance(data, flushData, go, createdNids);
-        }
-
-        private bool CompleteSpawnWithInstance(SpawnPacket data, bool flushData, GameObject go,
-            DisposableList<NetworkIdentity> createdNids)
-        {
-            bool hasCustomData = data.customData.bitLength > 0;
-            bool ownsPendingEntry = false;
-
-            try
-            {
-                onPreSpawn?.Invoke(go, false);
-                using var scope = data.customData.AutoScope();
-
-                bool isHost = _asServer && IsServerHost();
-                var spawner = data.packetIdx.scope;
-
-                for (var i = 0; i < createdNids.Count; i++)
-                {
-                    var nid = createdNids[i];
-                    _asyncSpawns.OnRegistering(nid);
-                    nid.SetIdentity(_manager, this, _sceneId, _asServer, isHost);
-                    RegisterIdentity(nid, false, false);
-                }
-
-                if (hasCustomData)
-                {
-                    for (var i = 0; i < createdNids.Count; i++)
-                    {
-                        var nid = createdNids[i];
-                        if (nid)
-                            nid.TriggerOnDeserialize(data.customData.packer);
-                    }
-                }
-
-                for (var i = 0; i < createdNids.Count; i++)
-                {
-                    var nid = createdNids[i];
-                    if (!nid)
-                        continue;
-
-                    TriggerEarlySpawnForRegisteredIdentity(nid);
-
-                    if (_asServer)
-                        nid.TryAddObserver(spawner);
-                }
-
                 for (var i = 0; i < createdNids.Count; i++)
                 {
                     var nid = createdNids[i];
                     if (nid)
-                        nid.TriggerOnSpawnReceived();
+                        nid.TriggerOnDeserialize(data.customData.packer);
                 }
-
-                if (!_pendingSpawns.TryStage(data.packetIdx, createdNids))
-                {
-                    PurrLogger.LogError($"CompleteSpawn: failed to add spawn packet {data.packetIdx} to pending spawns.");
-                    RollbackFailedSpawn(data.packetIdx, go, createdNids, false);
-                    return false;
-                }
-                ownsPendingEntry = true;
-
-                if (data.isAsync && _asServer)
-                    _pendingSpawns.MarkAsyncRelay(data.packetIdx);
-                else if (data.isAsync)
-                {
-                    _pendingSpawns.MarkAsync(data.packetIdx);
-                    _asyncSpawns.SendReady(data.packetIdx, true);
-                }
-
-                _asyncSpawns.ResumeWaiting();
-                _pendingSpawns.ReplayFinish(data.packetIdx);
-                _pendingSpawns.ReplayDespawns(data.prototype);
             }
-            catch (Exception e)
+
+            for (var i = 0; i < createdNids.Count; i++)
             {
-                PurrLogger.LogError($"CompleteSpawn: exception for packet {data.packetIdx}: {e.Message}\n{e.StackTrace}");
+                var nid = createdNids[i];
+                if (!nid)
+                    continue;
 
-                // A buffered Finish may already have removed the entry and completed the spawn.
-                // In that case an exception came from user spawn callbacks; the network transaction
-                // is complete and must not be retroactively destroyed.
-                if (ownsPendingEntry && !_pendingSpawns.Contains(data.packetIdx))
-                    return true;
+                TriggerEarlySpawnForRegisteredIdentity(nid);
 
-                RollbackFailedSpawn(data.packetIdx, go, createdNids, ownsPendingEntry);
-                return false;
+                if (_asServer)
+                    nid.TryAddObserver(spawner);
             }
 
-            if (flushData)
-                _spawnBatches.Flush();
-            return true;
+            for (var i = 0; i < createdNids.Count; i++)
+            {
+                var nid = createdNids[i];
+                if (nid)
+                    nid.TriggerOnSpawnReceived();
+            }
         }
 
-        private void RollbackFailedSpawn(SpawnID packetIdx, GameObject go,
-            DisposableList<NetworkIdentity> createdNids, bool ownsPendingEntry)
-        {
-            var pendingNids = _pendingSpawns.Rollback(packetIdx, ownsPendingEntry);
-
-            if (!createdNids.isDisposed)
-            {
-                for (var i = 0; i < createdNids.Count; i++)
-                    RollbackFailedIdentity(createdNids[i]);
-            }
-            else if (!pendingNids.isDisposed)
-            {
-                for (var i = 0; i < pendingNids.Count; i++)
-                    RollbackFailedIdentity(pendingNids[i]);
-            }
-            else if (go)
-            {
-                var identities = ListPool<NetworkIdentity>.Instantiate();
-                go.GetComponentsInChildren(true, identities);
-                for (var i = 0; i < identities.Count; i++)
-                    RollbackFailedIdentity(identities[i]);
-                ListPool<NetworkIdentity>.Destroy(identities);
-            }
-
-            if (!pendingNids.isDisposed)
-                pendingNids.Dispose();
-            if (!createdNids.isDisposed)
-                createdNids.Dispose();
-
-            if (go)
-                UnityProxy.DestroyDirectly(go);
-        }
-
-        private void RollbackFailedIdentity(NetworkIdentity identity)
+        void IRemoteSpawnScene.RollbackFailedIdentity(NetworkIdentity identity)
         {
             if (!identity)
                 return;
@@ -1067,23 +753,7 @@ namespace PurrNet.Modules
             DisposableList<NetworkIdentity> identities)
         {
             _hasConfiguredPoolBypass = true;
-            return CompleteSpawnWithInstance(packet, flushData, instance, identities);
-        }
-
-        private void RollbackSpawnOnClient(PlayerID player, SpawnPacket data)
-        {
-            if (_asServer)
-                _pendingSpawns.Reject(data.packetIdx);
-
-            if (data.prototype.framework.Count > 0)
-            {
-                var packet = new DespawnPacket
-                {
-                    sceneId = _sceneId,
-                    parentId = data.prototype.framework[0].id
-                };
-                _playersManager.Send(player, packet);
-            }
+            return _receiver.CompleteSpawnWithInstance(packet, flushData, instance, identities);
         }
 
         private void OnDespawnPacket(PlayerID player, DespawnPacket data, bool asServer)
@@ -1097,13 +767,13 @@ namespace PurrNet.Modules
                 return;
             }
 
-            if (!_asServer && _asyncSpawns.TryConsumeDespawn(data.parentId))
+            if (!_asServer && _receiver.asyncSpawns.TryConsumeDespawn(data.parentId))
                 return;
 
             if (!TryGetIdentity(data.parentId, out var identity))
             {
                 if (!_asServer)
-                    _pendingSpawns.BufferDespawn(data);
+                    _receiver.pending.BufferDespawn(data);
                 return;
             }
 
@@ -1114,7 +784,7 @@ namespace PurrNet.Modules
                 return;
             }
 
-            _pendingSpawns.CancelAsyncRoot(identity);
+            _receiver.pending.CancelAsyncRoot(identity);
             Despawn(identity.gameObject, true, true, data.destroyAsync, UnityProxy.DEFAULT_DESTROY_ASYNC_MS);
         }
 
@@ -1279,7 +949,7 @@ namespace PurrNet.Modules
             if (!_asServer || data.sceneId != _sceneId)
                 return;
 
-            _asyncObservers.ReceiveReady(player, RestoreTarget(data.packetIdx, player), data.success);
+            _asyncObservers.ReceiveReady(player, _receiver.RestoreTarget(data.packetIdx, player), data.success);
         }
 
         private void SendAsyncObserverState(PlayerID player, List<NetworkIdentity> identities)
@@ -1582,13 +1252,6 @@ namespace PurrNet.Modules
                     _playersManager.SendToServer(packet);
                 else _playersManager.Send(player, packet);
             }
-        }
-
-        private SpawnID RestoreTarget(SpawnID id, PlayerID sender)
-        {
-            if (!_asServer || id.scope.Equals(sender))
-                return id;
-            return id.WithTarget(sender);
         }
 
         private SpawnID SendSpawnPacket(PlayerID player, GameObjectPrototype prototype,
@@ -2008,7 +1671,7 @@ namespace PurrNet.Modules
             {
                 localDespawnId = children[0].GetNetworkID(false) ?? children[0].id;
                 if (localDespawnId.HasValue)
-                    _pendingSpawns.TrackLocalEcho(localDespawnId.Value);
+                    _receiver.pending.TrackLocalEcho(localDespawnId.Value);
             }
 
             bool isHost = IsServerHost();
@@ -2248,7 +1911,7 @@ namespace PurrNet.Modules
             _parentChanges.RevertUnauthorized();
             if (_asServer)
                 _asyncObservers.RetryCollateralCancelledSpawns();
-            _asyncSpawns.FlushHeldReadies();
+            _receiver.asyncSpawns.FlushHeldReadies();
             if (_asServer)
                 _asyncObservers.ExpireTimedOut();
             _spawnBatches.Flush();

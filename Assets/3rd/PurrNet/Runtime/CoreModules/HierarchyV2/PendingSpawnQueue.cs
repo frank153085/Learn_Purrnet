@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using PurrNet.Pooling;
 
 namespace PurrNet.Modules
@@ -10,51 +9,52 @@ namespace PurrNet.Modules
     [DontPack]
     internal sealed class PendingSpawnQueue
     {
-        private readonly Dictionary<SpawnID, DisposableList<NetworkIdentity>> _pending = new();
-        private readonly HashSet<SpawnID> _asyncPending = new();
-        private readonly HashSet<SpawnID> _asyncRelays = new();
+        internal enum Mode : byte { Normal, AsyncRoot, Relay }
+
+        // A packet ID can be reused while its previous Finish callback is unwinding.
+        // Only the invocation that staged this particular entry may take it back.
+        private readonly Dictionary<SpawnID, (ulong ticket, DisposableList<NetworkIdentity> list, Mode mode)> _pending = new();
+        private readonly HashSet<SpawnID> _async = new();
+        private ulong _sequence;
         private readonly HashSet<SpawnID> _cancelled = new();
         private readonly List<(SpawnID packetIdx, PlayerID sender)> _finishes = new();
         private readonly List<DespawnPacket> _despawns = new();
         private DisposableList<NetworkID> _localEchoes;
 
-        private readonly Action<SpawnID, PlayerID, DisposableList<NetworkIdentity>, int> _finish;
+        private readonly Action<SpawnID, PlayerID, DisposableList<NetworkIdentity>, bool> _finish;
         private readonly Action<DespawnPacket> _despawn;
 
-        public PendingSpawnQueue(Action<SpawnID, PlayerID, DisposableList<NetworkIdentity>, int> finish,
+        public PendingSpawnQueue(Action<SpawnID, PlayerID, DisposableList<NetworkIdentity>, bool> finish,
             Action<DespawnPacket> despawn)
         {
             _finish = finish;
             _despawn = despawn;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryStage(SpawnID id, DisposableList<NetworkIdentity> identities) =>
-            _pending.TryAdd(id, identities);
+        public ulong Stage(SpawnID id, DisposableList<NetworkIdentity> identities, Mode mode = Mode.Normal)
+        {
+            ulong ticket = ++_sequence;
+            if (!_pending.TryAdd(id, (ticket, identities, mode)))
+                return 0;
+
+            if (mode != Mode.Normal)
+                _async.Add(id);
+            return ticket;
+        }
 
         public bool Contains(SpawnID id) => _pending.ContainsKey(id);
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void MarkAsync(SpawnID id) => _asyncPending.Add(id);
-
-        public void MarkAsyncRelay(SpawnID id) => _asyncRelays.Add(id);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool ConsumeAsyncRelay(SpawnID id) => _asyncRelays.Count > 0 && _asyncRelays.Remove(id);
-
         public void Reject(SpawnID id) => _cancelled.Add(id);
 
-        // A duplicate packet never acquired the original transaction's list.
-        // The caller needs the identities for rollback and returns the list to the pool.
-        public DisposableList<NetworkIdentity> Rollback(SpawnID id, bool ownsPendingEntry)
+        // On success the caller regains ownership of the original list.
+        public bool TryRollback(SpawnID id, ulong ticket)
         {
-            if (!ownsPendingEntry)
-                return default;
+            if (!_pending.TryGetValue(id, out var entry) || entry.ticket != ticket)
+                return false;
 
-            _pending.Remove(id, out var identities);
-            _asyncPending.Remove(id);
-            _asyncRelays.Remove(id);
-            return identities;
+            _pending.Remove(id);
+            _async.Remove(id);
+            return true;
         }
 
         public void ReceiveFinish(SpawnID id, PlayerID sender)
@@ -68,27 +68,22 @@ namespace PurrNet.Modules
 
         private bool TryFinish(SpawnID id, PlayerID spawner)
         {
-            if (!_pending.Remove(id, out var list))
+            if (!_pending.Remove(id, out var entry))
                 return false;
 
-            if (_asyncPending.Count > 0)
-                _asyncPending.Remove(id);
-
-            using (list)
-            {
-                int count = list.Count;
-                if (count > 0 && (!list[0] || !list[0].isSpawned))
-                    ConsumeAsyncRelay(id);
-                else
-                    _finish(id, spawner, list, count);
-            }
+            _async.Remove(id);
+            using var list = entry.list;
+            if (list.Count == 0 || (list[0] && list[0].isSpawned))
+                _finish(id, spawner, list, entry.mode == Mode.Relay);
             return true;
         }
 
-        public void ReplayFinish(SpawnID id)
+        public void ReplayFinish(SpawnID id, ulong ticket)
         {
-            // Only the newest matching Finish is consumed. A buffered Finish uses
-            // its recorded sender, whereas an immediate Finish uses the spawn scope.
+            if (_finishes.Count == 0 || !_pending.TryGetValue(id, out var entry) || entry.ticket != ticket)
+                return;
+
+            // Immediate Finish uses the scope. A buffered Finish uses its recorded sender.
             for (int i = _finishes.Count - 1; i >= 0; i--)
             {
                 var (idx, sender) = _finishes[i];
@@ -96,11 +91,9 @@ namespace PurrNet.Modules
                     continue;
 
                 _finishes.RemoveAt(i);
-                // Keep both the list and its async cancellation marker until registration.
-                if (_pending.TryGetValue(id, out var list) && list.Count > 0 && list[0] && !list[0].isSpawned)
-                    return;
-
-                TryFinish(id, sender);
+                var list = entry.list;
+                if (list.Count == 0 || !list[0] || list[0].isSpawned)
+                    TryFinish(id, sender);
                 return;
             }
         }
@@ -116,37 +109,22 @@ namespace PurrNet.Modules
 
         public void CancelAsyncRoot(NetworkIdentity identity)
         {
-            if (_asyncPending.Count == 0 || !identity)
+            if (!identity)
                 return;
 
-            // A nested despawn is part of the staged transaction: FinishSpawn must still
-            // complete its surviving identities. Only cancelling the async root removes
-            // the whole transaction because the server may intentionally omit its Finish.
-            SpawnID found = default;
-            DisposableList<NetworkIdentity> list = default;
-            bool hasFound = false;
-
-            foreach (var packetIdx in _asyncPending)
+            // A nested despawn must still finish the surviving identities.
+            foreach (var id in _async)
             {
-                if (!_pending.TryGetValue(packetIdx, out var pending) ||
-                    pending.Count == 0 || pending[0] != identity)
+                var entry = _pending[id];
+                if (entry.mode != Mode.AsyncRoot || entry.list.Count == 0 || entry.list[0] != identity)
                     continue;
 
-                found = packetIdx;
-                list = pending;
-                hasFound = true;
-                break;
-            }
-
-            if (!hasFound)
+                _pending.Remove(id);
+                _async.Remove(id);
+                entry.list.Dispose();
+                RemoveBufferedFinishes(id);
                 return;
-
-            _pending.Remove(found);
-            if (!list.isDisposed)
-                list.Dispose();
-            _asyncPending.Remove(found);
-
-            RemoveBufferedFinishes(found);
+            }
         }
 
         public void BufferDespawn(DespawnPacket packet)
@@ -219,9 +197,13 @@ namespace PurrNet.Modules
 
         public void ClearAsyncMarkers()
         {
-            _asyncRelays.Clear();
+            foreach (var id in _async)
+            {
+                var entry = _pending[id];
+                _pending[id] = (entry.ticket, entry.list, Mode.Normal);
+            }
+            _async.Clear();
             _cancelled.Clear();
-            _asyncPending.Clear();
         }
     }
 }

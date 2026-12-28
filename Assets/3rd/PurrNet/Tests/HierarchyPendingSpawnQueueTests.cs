@@ -17,6 +17,8 @@ namespace PurrNet.Tests
         private readonly List<PlayerID> _finished = new();
         private readonly List<DespawnPacket> _despawned = new();
         private PendingSpawnQueue _queue;
+        private ulong _ticket;
+        private bool _relayed;
         private GameObject _go;
         private NetworkIdentity _root, _child;
 
@@ -25,16 +27,18 @@ namespace PurrNet.Tests
         {
             _finished.Clear();
             _despawned.Clear();
+            _relayed = false;
             _go = new GameObject("Pending spawn tests");
             _go.SetActive(false);
             _root = _go.AddComponent<NetworkIdentity>();
             _child = _go.AddComponent<NetworkIdentity>();
             _root.SetIsSpawned(true, true);
             _child.SetIsSpawned(true, true);
-            _queue = new PendingSpawnQueue((id, spawner, list, count) =>
+            _queue = new PendingSpawnQueue((id, spawner, list, relay) =>
             {
                 Assert.IsFalse(_queue.Contains(id));
-                Assert.AreEqual(2, count);
+                Assert.AreEqual(2, list.Count);
+                _relayed = relay;
                 Assert.AreSame(_root, list[0]);
                 _finished.Add(spawner);
             }, _despawned.Add);
@@ -50,12 +54,13 @@ namespace PurrNet.Tests
             Object.DestroyImmediate(_go);
         }
 
-        private DisposableList<NetworkIdentity> Stage(SpawnID id)
+        private DisposableList<NetworkIdentity> Stage(SpawnID id, PendingSpawnQueue.Mode mode = PendingSpawnQueue.Mode.Normal)
         {
             var list = DisposableList<NetworkIdentity>.Create();
             list.Add(_root);
             list.Add(_child);
-            Assert.IsTrue(_queue.TryStage(id, list));
+            _ticket = _queue.Stage(id, list, mode);
+            Assert.AreNotEqual(0ul, _ticket);
             return list;
         }
 
@@ -69,14 +74,14 @@ namespace PurrNet.Tests
             _queue.ReceiveFinish(Id, newer);
 
             var first = Stage(Id);
-            _queue.ReplayFinish(Id);
+            _queue.ReplayFinish(Id, _ticket);
             Assert.IsTrue(first.isDisposed);
             CollectionAssert.AreEqual(new[] { newer }, _finished);
 
             Stage(Id);
-            _queue.ReplayFinish(Id);
+            _queue.ReplayFinish(Id, _ticket);
             Stage(other);
-            _queue.ReplayFinish(other);
+            _queue.ReplayFinish(other, _ticket);
             Stage(Id);
             _queue.ReceiveFinish(Id, Sender);
             CollectionAssert.AreEqual(new[] { newer, Sender, Scope, Scope }, _finished);
@@ -86,7 +91,7 @@ namespace PurrNet.Tests
         [TestCase(false)]
         public void CallbackExceptionReleasesListAndDoesNotRestoreTransaction(bool buffered)
         {
-            _queue = new PendingSpawnQueue((id, _, list, count) =>
+            _queue = new PendingSpawnQueue((id, _, list, relay) =>
             {
                 Assert.IsFalse(_queue.Contains(id));
                 Assert.IsFalse(list.isDisposed);
@@ -97,7 +102,7 @@ namespace PurrNet.Tests
                 _queue.ReceiveFinish(Id, Sender);
             var identities = Stage(Id);
             if (buffered)
-                Assert.Throws<InvalidOperationException>(() => _queue.ReplayFinish(Id));
+                Assert.Throws<InvalidOperationException>(() => _queue.ReplayFinish(Id, _ticket));
             else
                 Assert.Throws<InvalidOperationException>(() => _queue.ReceiveFinish(Id, Sender));
             Assert.IsTrue(identities.isDisposed);
@@ -109,16 +114,15 @@ namespace PurrNet.Tests
         {
             _root.SetIsSpawned(false, true);
             _queue.ReceiveFinish(Id, Sender);
-            var list = Stage(Id);
-            _queue.MarkAsyncRelay(Id);
-            _queue.ReplayFinish(Id);
+            var list = Stage(Id, PendingSpawnQueue.Mode.Relay);
+            _queue.ReplayFinish(Id, _ticket);
             Assert.IsTrue(_queue.Contains(Id));
             Assert.IsFalse(list.isDisposed);
 
             _queue.ReceiveFinish(Id, Sender);
             Assert.IsTrue(list.isDisposed);
             Assert.IsFalse(_queue.Contains(Id));
-            Assert.IsFalse(_queue.ConsumeAsyncRelay(Id));
+            Assert.IsFalse(_relayed);
             Assert.IsEmpty(_finished);
         }
 
@@ -127,9 +131,8 @@ namespace PurrNet.Tests
         {
             _root.SetIsSpawned(false, true);
             _queue.ReceiveFinish(Id, Sender);
-            var list = Stage(Id);
-            _queue.MarkAsync(Id);
-            _queue.ReplayFinish(Id);
+            var list = Stage(Id, PendingSpawnQueue.Mode.AsyncRoot);
+            _queue.ReplayFinish(Id, _ticket);
             Assert.IsTrue(_queue.Contains(Id));
             Assert.IsFalse(list.isDisposed);
 
@@ -143,14 +146,13 @@ namespace PurrNet.Tests
         public void DestroyedRootDropsBufferedFinishAndReleasesList()
         {
             _queue.ReceiveFinish(Id, Sender);
-            var list = Stage(Id);
-            _queue.MarkAsyncRelay(Id);
+            var list = Stage(Id, PendingSpawnQueue.Mode.Relay);
             _root.SetIsSpawned(false, true);
             Object.DestroyImmediate(_root);
-            _queue.ReplayFinish(Id);
+            _queue.ReplayFinish(Id, _ticket);
             Assert.IsTrue(list.isDisposed);
             Assert.IsFalse(_queue.Contains(Id));
-            Assert.IsFalse(_queue.ConsumeAsyncRelay(Id));
+            Assert.IsFalse(_relayed);
             Assert.IsEmpty(_finished);
         }
 
@@ -159,8 +161,7 @@ namespace PurrNet.Tests
         {
             _queue.ReceiveFinish(Id, Sender);
             _queue.ReceiveFinish(Id, Sender);
-            var list = Stage(Id);
-            _queue.MarkAsync(Id);
+            var list = Stage(Id, PendingSpawnQueue.Mode.AsyncRoot);
             _queue.CancelAsyncRoot(_child);
             Assert.IsFalse(list.isDisposed);
             Assert.IsTrue(_queue.Contains(Id));
@@ -168,7 +169,7 @@ namespace PurrNet.Tests
             Assert.IsTrue(list.isDisposed);
 
             Stage(Id);
-            _queue.ReplayFinish(Id);
+            _queue.ReplayFinish(Id, _ticket);
             _queue.CancelAsyncRoot(_root);
             Assert.IsTrue(_queue.Contains(Id));
             Assert.IsEmpty(_finished);
@@ -179,11 +180,11 @@ namespace PurrNet.Tests
         [Test]
         public void DuplicateRollbackKeepsOriginalAsyncRootCancellable()
         {
-            var original = Stage(Id);
-            _queue.MarkAsync(Id);
+            var original = Stage(Id, PendingSpawnQueue.Mode.AsyncRoot);
             using var duplicate = DisposableList<NetworkIdentity>.Create();
-            Assert.IsFalse(_queue.TryStage(Id, duplicate));
-            Assert.IsTrue(_queue.Rollback(Id, false).isDisposed);
+            var failed = _queue.Stage(Id, duplicate);
+            Assert.AreEqual(0ul, failed);
+            Assert.IsFalse(_queue.TryRollback(Id, failed));
             _queue.CancelAsyncRoot(_root);
             Assert.IsFalse(_queue.Contains(Id));
             Assert.IsTrue(original.isDisposed);
@@ -193,22 +194,36 @@ namespace PurrNet.Tests
         [Test]
         public void DuplicateRollbackCannotDisposeOriginalAndOwnedRollbackTransfersTheLease()
         {
-            var original = Stage(Id);
-            _queue.MarkAsyncRelay(Id);
+            var original = Stage(Id, PendingSpawnQueue.Mode.Relay);
             using var duplicate = DisposableList<NetworkIdentity>.Create();
-            Assert.IsFalse(_queue.TryStage(Id, duplicate));
-            Assert.IsTrue(_queue.Rollback(Id, false).isDisposed);
+            var failed = _queue.Stage(Id, duplicate);
+            Assert.AreEqual(0ul, failed);
+            Assert.IsFalse(_queue.TryRollback(Id, failed));
             Assert.IsTrue(_queue.Contains(Id));
             Assert.IsFalse(original.isDisposed);
-            Assert.IsTrue(_queue.ConsumeAsyncRelay(Id));
-
-            _queue.MarkAsyncRelay(Id);
-            var owned = _queue.Rollback(Id, true);
-            Assert.IsFalse(_queue.ConsumeAsyncRelay(Id));
+            Assert.IsTrue(_queue.TryRollback(Id, _ticket));
+            Assert.IsFalse(_queue.TryRollback(Id, _ticket));
             Assert.IsFalse(_queue.Contains(Id));
             Assert.IsFalse(original.isDisposed);
-            owned.Dispose();
+            original.Dispose();
             Assert.IsTrue(original.isDisposed);
+        }
+
+        [Test]
+        public void CompletedTicketCannotConsumeFinishOrRollbackAReusedId()
+        {
+            Stage(Id);
+            ulong old = _ticket;
+            _queue.ReceiveFinish(Id, Sender);
+            _queue.ReceiveFinish(Id, Sender);
+            var replacement = Stage(Id, PendingSpawnQueue.Mode.Relay);
+            _queue.ReplayFinish(Id, old);
+            Assert.IsFalse(_queue.TryRollback(Id, old));
+            Assert.IsFalse(replacement.isDisposed);
+            _queue.ReplayFinish(Id, _ticket);
+            Assert.IsTrue(replacement.isDisposed);
+            Assert.IsTrue(_relayed);
+            CollectionAssert.AreEqual(new[] { Scope, Sender }, _finished);
         }
 
         [Test]
@@ -221,14 +236,12 @@ namespace PurrNet.Tests
             _queue.ReceiveFinish(Id, Sender);
             Assert.IsTrue(original.isDisposed);
 
-            Stage(Id);
+            Stage(Id, PendingSpawnQueue.Mode.AsyncRoot);
             _queue.Reject(Id);
-            _queue.MarkAsync(Id);
-            _queue.MarkAsyncRelay(Id);
             _queue.ClearAsyncMarkers();
             _queue.CancelAsyncRoot(_root);
             Assert.IsTrue(_queue.Contains(Id));
-            Assert.IsFalse(_queue.ConsumeAsyncRelay(Id));
+            Assert.IsFalse(_relayed);
             _queue.ReceiveFinish(Id, Sender);
             CollectionAssert.AreEqual(new[] { Scope, Scope }, _finished);
         }

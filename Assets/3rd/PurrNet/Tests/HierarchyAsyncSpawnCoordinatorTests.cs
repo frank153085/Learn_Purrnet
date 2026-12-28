@@ -135,10 +135,11 @@ namespace PurrNet.Tests
         private void AssertNoBufferedFinish(SpawnID id)
         {
             using var identities = DisposableList<NetworkIdentity>.Create();
-            Assert.IsTrue(_pending.TryStage(id, identities));
-            _pending.ReplayFinish(id);
+            var ticket = _pending.Stage(id, identities);
+            Assert.AreNotEqual(0ul, ticket);
+            _pending.ReplayFinish(id, ticket);
             Assert.IsTrue(_pending.Contains(id));
-            _pending.Rollback(id, true);
+            Assert.IsTrue(_pending.TryRollback(id, ticket));
         }
 
         [Test]
