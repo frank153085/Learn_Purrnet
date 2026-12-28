@@ -70,18 +70,28 @@ namespace PurrNet.Modules
             _onAdded = onAdded;
         }
 
-        public void Add(PlayerID player, NetworkIdentity nid, bool isSpawner)
+        public bool Add(PlayerID player, NetworkIdentity nid, bool isSpawner, bool immediate = false)
         {
             // Removal during either callback invalidates this admission, even if the same
             // identity and player are admitted again before the callback returns.
             using var admission = new Delivery(this);
             _onAdded?.Invoke(player, nid);
-            if (admission.Cancelled(nid, player)) return;
+            if (admission.Cancelled(nid, player)) return false;
             nid.TriggerOnPreObserverAdded(player, isSpawner);
-            if (admission.Cancelled(nid, player)) return;
+            if (admission.Cancelled(nid, player)) return false;
 
-            _items.Add(new Entry { player = player, nid = nid, isSpawner = isSpawner });
+            var entry = new Entry { player = player, nid = nid, isSpawner = isSpawner };
+            if (immediate)
+            {
+                // Manual spawns send synchronously. Keep the original admission
+                // alive through the late callback before reporting a successful send.
+                Deliver(entry, admission);
+                return !admission.Cancelled(nid, player);
+            }
+
+            _items.Add(entry);
             _counts[nid] = _counts.TryGetValue(nid, out var n) ? n + 1 : 1;
+            return true;
         }
 
         public void Remove(PlayerID player, NetworkIdentity nid)

@@ -23,7 +23,7 @@ namespace PurrNet.Modules
         // Cache a stable snapshot on subscription changes, not once per identity.
         // A failed listener must not prevent other modules from observing the spawn.
         [DontPack]
-        internal struct SpawnListeners
+        internal struct IdentityListeners
         {
             private IdentityAction _listeners;
             private Delegate[] _snapshot;
@@ -40,21 +40,22 @@ namespace PurrNet.Modules
                 _snapshot = _listeners?.GetInvocationList();
             }
 
-            public void Notify(NetworkIdentity identity)
+            public void Notify(NetworkIdentity identity, bool requireSpawned = true)
             {
                 var snapshot = _snapshot;
                 if (snapshot == null) return;
                 foreach (IdentityAction listener in snapshot)
                 {
-                    if (!identity || !identity.isSpawned) return;
+                    if (requireSpawned && (!identity || !identity.isSpawned)) return;
                     try { listener(identity); }
                     catch (Exception exception) { Debug.LogException(exception); }
                 }
             }
         }
 
-        public SpawnListeners early;
-        public SpawnListeners added;
+        public IdentityListeners early;
+        public IdentityListeners added;
+        public IdentityListeners removed;
 
         // A shared spawn callback may run between the two host roles. Returning
         // the object here would let the second role write into the next lifetime.
@@ -154,20 +155,27 @@ namespace PurrNet.Modules
                 {
                     var request = _deferredDespawns[0];
                     _deferredDespawns.RemoveAt(0);
-                    var identity = request.identity;
-                    if (!identity || _registeredId(identity) != request.id)
-                        continue;
+                    try
+                    {
+                        var identity = request.identity;
+                        if (!identity || _registeredId(identity) != request.id)
+                            continue;
 
-                    if (request.tree is null)
-                        _manual(identity);
-                    else if (request.tree)
-                        _despawn(request.tree, request.bypassPermissions, request.bypassBroadcast,
-                            request.destroyAsync, request.msPerFrame);
+                        if (request.tree is null)
+                            _manual(identity);
+                        else if (request.tree)
+                            _despawn(request.tree, request.bypassPermissions, request.bypassBroadcast,
+                                request.destroyAsync, request.msPerFrame);
+                    }
+                    catch (Exception exception)
+                    {
+                        // A failed request must not discard unrelated or newly queued work.
+                        Debug.LogException(exception);
+                    }
                 }
             }
             finally
             {
-                _deferredDespawns.Clear();
                 _drainingDespawns = false;
             }
         }

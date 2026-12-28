@@ -169,6 +169,71 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator SpawnValidationUsesTheOriginalOrderAcrossNestedSubscriptionChanges()
+        {
+            yield return StartNetwork();
+            var scene = (IRemoteSpawnScene)_server;
+            var calls = new List<string>();
+            ValidateSpawnAction first = null;
+            ValidateSpawnAction added = (_, _) => { calls.Add("added"); return true; };
+            ValidateSpawnAction reject = (_, _) => { calls.Add("reject"); return false; };
+            ValidateSpawnAction repeated = (_, _) => { calls.Add("repeated"); return true; };
+            first = (player, packet) =>
+            {
+                calls.Add("first");
+                _server.onClientSpawnValidate -= first;
+                _server.onClientSpawnValidate -= reject;
+                _server.onClientSpawnValidate += added;
+                _server.onClientSpawnValidate -= repeated;
+                Assert.IsNull(scene.FindRejectingValidator(player, packet));
+                calls.Add("return");
+                return true;
+            };
+
+            _server.onClientSpawnValidate += first;
+            _server.onClientSpawnValidate += repeated;
+            _server.onClientSpawnValidate += repeated;
+            _server.onClientSpawnValidate += reject;
+            _server.onClientSpawnValidate += (_, _) => { calls.Add("after"); return true; };
+
+            Assert.AreSame(reject, scene.FindRejectingValidator(default, default));
+            CollectionAssert.AreEqual(new[]
+            {
+                "first", "repeated", "after", "added", "return", "repeated", "repeated", "reject"
+            }, calls);
+        }
+
+        [UnityTest]
+        public IEnumerator FailedRemovalListenerDoesNotInterruptOtherListenersOrDeferredDespawns()
+        {
+            yield return StartNetwork();
+            var first = CreateProbe("First");
+            var second = CreateProbe("Second");
+            var firstId = new NetworkID(71001);
+            var secondId = new NetworkID(71002);
+            _server.ManualEarlySpawn(second, secondId);
+            _server.ManualFinalizeSpawn(second);
+            _server.ManualEarlySpawn(first, firstId);
+            var removed = new List<NetworkIdentity>();
+            _server.onIdentityRemoved += identity =>
+            {
+                if (identity == first) throw new InvalidOperationException("removal listener failed");
+            };
+            _server.onIdentityRemoved += removed.Add;
+            first.duringServerSpawn = () =>
+            {
+                _server.ManualDespawn(first);
+                _server.ManualDespawn(second);
+            };
+
+            LogAssert.Expect(LogType.Exception, new System.Text.RegularExpressions.Regex("removal listener failed"));
+            _server.ManualFinalizeSpawn(first);
+            CollectionAssert.AreEqual(new NetworkIdentity[] { first, second }, removed);
+            Assert.IsFalse(_server.TryGetIdentity(firstId, out _));
+            Assert.IsFalse(_server.TryGetIdentity(secondId, out _));
+        }
+
+        [UnityTest]
         public IEnumerator FailedChildInitializationRollsBackOnlyItsOwnTree()
         {
             yield return StartNetwork();

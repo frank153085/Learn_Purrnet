@@ -130,6 +130,52 @@ namespace PurrNet.Tests
             return tracker;
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ManualObserverRemovalCancelsOnlyTheOriginalAdmission(bool readmit)
+        {
+            RegisterRoot();
+            bool original = true;
+            _hierarchy.onObserverAdded += (player, identity) =>
+            {
+                _events.Add("admit");
+                if (!original) return;
+                original = false;
+                _hierarchy.ManualRemoveObserver(identity, player);
+                if (readmit) _hierarchy.ManualAddObserver(identity, player);
+            };
+            _hierarchy.onObserverRemoved += (_, _) => _events.Add("removed");
+            _hierarchy.onSentSpawnPacket += (_, _, _) => _events.Add("sent");
+
+            _hierarchy.ManualAddObserver(_identity, A);
+            var expected = readmit
+                ? new[] { "admit", "removed", "admit", "added 1", "late 1", "sent" }
+                : new[] { "admit", "removed" };
+            Assert.AreEqual(readmit, _identity.IsObserver(A));
+            CollectionAssert.AreEqual(expected, _events);
+            _hierarchy.PostNetworkMessages();
+            CollectionAssert.AreEqual(expected, _events);
+        }
+
+        [Test]
+        public void ManualObserverReaddedDuringLateNotificationSendsOnlyTheNewRelationship()
+        {
+            RegisterRoot();
+            bool original = true;
+            _hierarchy.onLateObserverAdded += (player, identity) =>
+            {
+                if (!original) return;
+                original = false;
+                _hierarchy.ManualRemoveObserver(identity, player);
+                _hierarchy.ManualAddObserver(identity, player);
+            };
+            _hierarchy.onSentSpawnPacket += (_, _, _) => _events.Add("sent");
+
+            _hierarchy.ManualAddObserver(_identity, A);
+            CollectionAssert.AreEqual(new[] { "added 1", "late 1", "added 1", "late 1", "sent" }, _events);
+            CollectionAssert.AreEqual(new[] { A }, _identity.observers);
+        }
+
         [Test]
         public void ManualDespawnIgnoresAnUnregisteredInstanceWithTheSameId()
         {

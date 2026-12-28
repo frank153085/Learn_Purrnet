@@ -45,6 +45,30 @@ namespace PurrNet.Modules
             _kickFailedPlayer = kickFailedPlayer;
         }
 
+        public ulong AllocateIndex(List<NetworkIdentity> identities, bool groupByRoot)
+        {
+            if (!groupByRoot) return NextIndex();
+
+            FlushIfRespawningDespawnedId(identities);
+            if (identities.Count == 0 || !identities[0]) return NextIndex();
+
+            var root = identities[0].id;
+            return root.HasValue ? IndexForRoot(root.Value) : NextIndex();
+        }
+
+        public void SendImmediate(PlayerID player, SpawnPacket packet)
+        {
+            try
+            {
+                if (player.isServer) _players.SendToServer(packet);
+                else _players.Send(player, packet);
+            }
+            finally
+            {
+                packet.Dispose();
+            }
+        }
+
         public ulong NextIndex() => _nextPacketIdx++;
 
         public ulong IndexForRoot(NetworkID rootId)

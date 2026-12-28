@@ -11,6 +11,7 @@ namespace PurrNet.Modules
     // Registration and destruction belong to the live scene, not to the packet buffer.
     internal interface IRemoteSpawnScene : IAsyncSpawnHost
     {
+        ValidateSpawnAction FindRejectingValidator(PlayerID player, SpawnPacket packet);
         void ReplacePartialLocalHierarchy(GameObjectPrototype prototype);
         GameObject Instantiate(GameObjectPrototype prototype, List<NetworkIdentity> identities, bool unpooled);
         void RegisterRemote(SpawnPacket data, GameObject instance, DisposableList<NetworkIdentity> identities);
@@ -24,7 +25,6 @@ namespace PurrNet.Modules
         private readonly NetworkManager _manager;
         private readonly SceneID _sceneId;
         private readonly PlayersManager _playersManager;
-        private readonly List<ValidateSpawnAction> _validators;
         private readonly SpawnPacketBatcher _spawnBatches;
         public readonly PendingSpawnQueue pending;
         public readonly AsyncSpawnCoordinator asyncSpawns;
@@ -32,13 +32,12 @@ namespace PurrNet.Modules
 
         public RemoteSpawnReceiver(IRemoteSpawnScene scene, NetworkManager manager, SceneID sceneId,
             PlayersManager players, SpawnedIdentityRegistry registry, PendingSpawnQueue queue,
-            SpawnPacketBatcher batches, List<ValidateSpawnAction> validators)
+            SpawnPacketBatcher batches)
         {
             _scene = scene;
             _manager = manager;
             _sceneId = sceneId;
             _playersManager = players;
-            _validators = validators;
             _spawnBatches = batches;
             pending = queue;
             asyncSpawns = new AsyncSpawnCoordinator(scene, sceneId, registry, queue);
@@ -140,21 +139,17 @@ namespace PurrNet.Modules
 
         private bool Validate(PlayerID player, SpawnPacket data)
         {
-            for (int i = 0; i < _validators.Count; i++)
-            {
-                var validator = _validators[i];
-                if (validator(player, data))
-                    continue;
+            var validator = _scene.FindRejectingValidator(player, data);
+            if (validator == null)
+                return true;
 
-                var source = $"{validator.Method.DeclaringType?.Name}.{validator.Method.Name}";
-                if (data.prototype.framework.Count > 0 && _manager.prefabResolver.TryGetPrefabData(
-                        data.prototype.framework[0].pid.prefabId, out var entry) && entry.prefab)
-                    PurrLogger.LogWarning($"Spawn validation of `{entry.prefab.name}` failed for player `{player}` by `{source}`");
-                else
-                    PurrLogger.LogWarning($"Spawn validation failed for player `{player}` by `{source}`");
-                return false;
-            }
-            return true;
+            var source = $"{validator.Method.DeclaringType?.Name}.{validator.Method.Name}";
+            if (data.prototype.framework.Count > 0 && _manager.prefabResolver.TryGetPrefabData(
+                    data.prototype.framework[0].pid.prefabId, out var entry) && entry.prefab)
+                PurrLogger.LogWarning($"Spawn validation of `{entry.prefab.name}` failed for player `{player}` by `{source}`");
+            else
+                PurrLogger.LogWarning($"Spawn validation failed for player `{player}` by `{source}`");
+            return false;
         }
 
         // Only regular spawns may wait for a prefab. Never retain the transport's buffers.

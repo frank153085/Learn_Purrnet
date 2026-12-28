@@ -27,6 +27,13 @@ namespace PurrNet.Tests
 
             private void Record<T>(string destination, T data)
             {
+                if (data is SpawnPacket)
+                {
+                    events.Add(destination);
+                    if (failSend) throw new InvalidOperationException("Test send failure");
+                    return;
+                }
+
                 last = (SpawnPacketBatch)(object)data;
                 events.Add($"{destination} {last.spawnPackets.Count}/{last.despawnPackets.Count}");
                 if (failSend)
@@ -87,6 +94,27 @@ namespace PurrNet.Tests
                     framework = DisposableList<GameObjectFrameworkPiece>.Create()
                 }
             };
+        }
+
+        [Test]
+        public void ImmediateSendFailureReleasesOnlyOwnedData()
+        {
+            _recorder.failSend = true;
+            var owned = Spawn(PlayerID.Server, 1);
+            Assert.Throws<InvalidOperationException>(() => _batch.SendImmediate(PlayerID.Server, owned));
+            Assert.IsTrue(owned.prototype.framework.isDisposed);
+            var borrowed = Spawn(A, 2);
+            borrowed.borrowedPrototype = true;
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => _batch.SendImmediate(A, borrowed));
+                Assert.IsFalse(borrowed.prototype.framework.isDisposed);
+                CollectionAssert.AreEqual(new[] { "server", "1" }, _recorder.events);
+            }
+            finally
+            {
+                borrowed.prototype.Dispose();
+            }
         }
 
         [Test]

@@ -77,6 +77,30 @@ namespace PurrNet.Modules
             return true;
         }
 
+        // Empty payloads keep their scratch packer for the next observer.
+        // A non-empty payload transfers its lease to the packet until Dispose.
+        internal static BitData CaptureData(List<NetworkIdentity> identities, ref BitPacker scratch)
+        {
+            scratch ??= BitPackerPool.Get();
+            try
+            {
+                for (int i = 0; i < identities.Count; ++i)
+                    identities[i].TriggerOnSerialize(scratch);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogException(exception);
+                scratch.SetBitPosition(0);
+            }
+
+            if (scratch.positionInBits == 0)
+                return default;
+
+            var payload = new BitData(scratch);
+            scratch = null;
+            return payload;
+        }
+
         public override string ToString()
         {
             return $"SpawnPacket: {{ sceneId: {sceneId}, packetIdx: {packetIdx}, prototype: {prototype} }}";

@@ -123,6 +123,28 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void FailedDespawnStillDrainsTheNextRequestInTheSameBatch()
+        {
+            var processed = new List<NetworkIdentity>();
+            var lifecycle = new SpawnLifecycle(identity => new NetworkID(identity == _first ? 1UL : 2UL),
+                identity =>
+                {
+                    processed.Add(identity);
+                    if (identity == _first) throw new InvalidOperationException("despawn request failed");
+                }, null);
+
+            UnityEngine.TestTools.LogAssert.Expect(LogType.Exception,
+                new System.Text.RegularExpressions.Regex("despawn request failed"));
+            using (lifecycle.BeginBatch())
+            {
+                Assert.IsTrue(lifecycle.TryDefer(_first, null, null));
+                Assert.IsTrue(lifecycle.TryDefer(_second, null, null));
+                Assert.IsEmpty(processed);
+            }
+            CollectionAssert.AreEqual(new[] { _first, _second }, processed);
+        }
+
+        [Test]
         public void ClientPreservesIdsAndReleasesFailedBatchBeforeRetry()
         {
             _queue.EnqueueFinish(Id(1, A, B));
