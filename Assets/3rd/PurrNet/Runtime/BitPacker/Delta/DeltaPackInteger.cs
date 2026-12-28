@@ -21,37 +21,6 @@ namespace PurrNet.Packing
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static bool ReadChangedDiff8(out ulong diff, BitPacker packer)
-        {
-            const int widestBits = 3 + 8;
-            if (packer.HasReadableBits(widestBits))
-            {
-                ulong word = packer.PeekBitsWithoutChecks(widestBits);
-                if ((word & 1) == 0)
-                {
-                    packer.SkipBitsWithoutChecks(1);
-                    diff = 0;
-                    return false;
-                }
-
-                int payloadBits = (((int)(word >> 1) & 3) + 1) << 1;
-                diff = (word >> 3) & ((1UL << payloadBits) - 1);
-                packer.SkipBitsWithoutChecks(3 + payloadBits);
-                return true;
-            }
-
-            if (!packer.ReadBit())
-            {
-                diff = 0;
-                return false;
-            }
-
-            int sel = (int)packer.ReadBits(2);
-            diff = packer.ReadBits((byte)((sel + 1) << 1));
-            return true;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static void WriteChangedDiff16(ulong zigzag, BitPacker packer)
         {
             ulong selector;
@@ -63,10 +32,12 @@ namespace PurrNet.Packing
             packer.WriteBits((zigzag << 3) | 1UL | (selector << 1), (byte)(payloadBits + 3));
         }
 
+        // The 8- and 16-bit selectors encode one to four equal-width units.
+        // A short tail must consume only fields already present in the slice.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static bool ReadChangedDiff16(out ulong diff, BitPacker packer)
+        static bool ReadLinearDiff(out ulong diff, BitPacker packer, int unitShift)
         {
-            const int widestBits = 3 + 16;
+            byte widestBits = (byte)(3 + (4 << unitShift));
             if (packer.HasReadableBits(widestBits))
             {
                 ulong word = packer.PeekBitsWithoutChecks(widestBits);
@@ -77,7 +48,7 @@ namespace PurrNet.Packing
                     return false;
                 }
 
-                int payloadBits = (((int)(word >> 1) & 3) + 1) << 2;
+                int payloadBits = (((int)(word >> 1) & 3) + 1) << unitShift;
                 diff = (word >> 3) & ((1UL << payloadBits) - 1);
                 packer.SkipBitsWithoutChecks(3 + payloadBits);
                 return true;
@@ -90,7 +61,7 @@ namespace PurrNet.Packing
             }
 
             int sel = (int)packer.ReadBits(2);
-            diff = packer.ReadBits((byte)((sel + 1) << 2));
+            diff = packer.ReadBits((byte)((sel + 1) << unitShift));
             return true;
         }
 
@@ -325,7 +296,7 @@ namespace PurrNet.Packing
         [UsedByIL, MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ReadInt8(BitPacker packer, sbyte oldvalue, ref sbyte value)
         {
-            if (ReadChangedDiff8(out ulong zigzag, packer))
+            if (ReadLinearDiff(out ulong zigzag, packer, 1))
             {
                 sbyte diff = PackingIntegers.ZigzagDecode((byte)zigzag);
                 value = (sbyte)(oldvalue + diff);
@@ -349,7 +320,7 @@ namespace PurrNet.Packing
         [UsedByIL, MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ReadUInt8(BitPacker packer, byte oldvalue, ref byte value)
         {
-            if (ReadChangedDiff8(out ulong zigzag, packer))
+            if (ReadLinearDiff(out ulong zigzag, packer, 1))
             {
                 sbyte diff = PackingIntegers.ZigzagDecode((byte)zigzag);
                 value = (byte)(oldvalue + diff);
@@ -373,7 +344,7 @@ namespace PurrNet.Packing
         [UsedByIL, MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ReadInt16(BitPacker packer, short oldvalue, ref short value)
         {
-            if (ReadChangedDiff16(out ulong zigzag, packer))
+            if (ReadLinearDiff(out ulong zigzag, packer, 2))
             {
                 short diff = PackingIntegers.ZigzagDecode((ushort)zigzag);
                 value = (short)(oldvalue + diff);
@@ -397,7 +368,7 @@ namespace PurrNet.Packing
         [UsedByIL, MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ReadUInt16(BitPacker packer, ushort oldvalue, ref ushort value)
         {
-            if (ReadChangedDiff16(out ulong zigzag, packer))
+            if (ReadLinearDiff(out ulong zigzag, packer, 2))
             {
                 short diff = PackingIntegers.ZigzagDecode((ushort)zigzag);
                 value = (ushort)(oldvalue + diff);

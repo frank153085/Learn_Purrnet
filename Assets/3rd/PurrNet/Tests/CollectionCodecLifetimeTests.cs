@@ -37,6 +37,22 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void TruncatedSetHeaderRetiresOnlyTheDestinationLease()
+        {
+            var destination = DisposableHashSet<int>.Create();
+            destination.Add(7);
+            var previousLease = destination;
+            using var unrelated = DisposableHashSet<int>.Create();
+            unrelated.Add(9);
+            using var reader = BitPackerPool.Get(new ByteData(new byte[] { 0xff, 1, 0xff }, 1, 1));
+            Assert.Throws<IndexOutOfRangeException>(() => reader.ReadDisposableHashSet(ref destination));
+            Assert.IsTrue(previousLease.isDisposed);
+            Assert.IsTrue(destination.isDisposed);
+            Assert.IsTrue(unrelated.Contains(9));
+            Assert.AreEqual(9, reader.positionInBits);
+        }
+
+        [Test]
         public void ManagedStackReadsLegacyTopFirstWithoutReversingIt()
         {
             var original = new Stack<int>(new[] { 9, 5, 2 });

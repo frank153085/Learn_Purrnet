@@ -235,8 +235,17 @@ namespace PurrNet.Packing
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int ReadLength<T>(BitPacker packer) =>
-            DeserializationLimits.ValidateCollectionLength<T>((long)packer.ReadBits(31));
+        private static bool TryReadLength<T>(out int length, BitPacker packer)
+        {
+            if (!packer.ReadBit())
+            {
+                length = 0;
+                return false;
+            }
+
+            length = DeserializationLimits.ValidateCollectionLength<T>((long)packer.ReadBits(31));
+            return true;
+        }
 
         [UsedByIL]
         public static void WriteDisposableHashSet<T>(this BitPacker packer, DisposableHashSet<T> value)
@@ -259,10 +268,9 @@ namespace PurrNet.Packing
         {
             value.Dispose();
 
-            if (!packer.ReadBit())
+            if (!TryReadLength<T>(out int length, packer))
                 return;
 
-            int length = ReadLength<T>(packer);
             value = DisposableHashSet<T>.Create(DeserializationLimits.ClampCapacity(packer, length));
 
             try
@@ -299,13 +307,12 @@ namespace PurrNet.Packing
 
         private static void ReadQueue<T>(BitPacker packer, ref Queue<T> value)
         {
-            if (!packer.ReadBit())
+            if (!TryReadLength<T>(out int length, packer))
             {
                 value = null;
                 return;
             }
 
-            int length = ReadLength<T>(packer);
             if (value == null)
                 value = new Queue<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
@@ -335,13 +342,12 @@ namespace PurrNet.Packing
 
         private static void ReadStack<T>(BitPacker packer, ref Stack<T> value)
         {
-            if (!packer.ReadBit())
+            if (!TryReadLength<T>(out int length, packer))
             {
                 value = null;
                 return;
             }
 
-            int length = ReadLength<T>(packer);
             if (value == null)
                 value = new Stack<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
@@ -379,13 +385,12 @@ namespace PurrNet.Packing
 
         private static void ReadDictionary<K, V>(BitPacker packer, ref Dictionary<K, V> value)
         {
-            if (!packer.ReadBit())
+            if (!TryReadLength<KeyValuePair<K, V>>(out int length, packer))
             {
                 value = null;
                 return;
             }
 
-            int length = ReadLength<KeyValuePair<K, V>>(packer);
             if (value == null)
                 value = new Dictionary<K, V>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
@@ -493,13 +498,12 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadHashSet<T>(this BitPacker packer, ref HashSet<T> value)
         {
-            if (!packer.ReadBit())
+            if (!TryReadLength<T>(out int length, packer))
             {
                 value = null;
                 return;
             }
 
-            int length = ReadLength<T>(packer);
             if (value == null)
                 value = new HashSet<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
@@ -580,13 +584,12 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadList<T>(this BitPacker packer, ref List<T> value)
         {
-            if (!packer.ReadBit())
+            if (!TryReadLength<T>(out int length, packer))
             {
                 value = null;
                 return;
             }
 
-            int length = ReadLength<T>(packer);
             if (value == null)
                 value = new List<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
@@ -603,13 +606,12 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadArray<T>(this BitPacker packer, ref T[] value)
         {
-            if (!packer.ReadBit())
+            if (!TryReadLength<T>(out int length, packer))
             {
                 value = null;
                 return;
             }
 
-            int length = ReadLength<T>(packer);
             if (value == null)
                 value = new T[length];
             else if (value.Length != length)

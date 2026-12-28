@@ -10,6 +10,65 @@ namespace PurrNet.Tests
     public sealed class BitPackerSliceTests
     {
         [Test]
+        public void WordAndTailCopiesRespectBothBitOffsetsAndPhysicalEnd()
+        {
+            var random = new Random(401);
+            for (int origin = 0; origin < 8; ++origin)
+            for (int start = 0; start < 8; ++start)
+            foreach (int bits in new[] { 1, 7, 8, 9, 63, 64, 65, 79, 80, 127, 128, 129 })
+            {
+                var source = new byte[(origin + bits + 7) / 8];
+                var target = new byte[(start + bits + 7) / 8];
+                random.NextBytes(source);
+                random.NextBytes(target);
+                var expected = (byte[])target.Clone();
+                for (int i = 0; i < bits; ++i)
+                {
+                    int bit = (source[(origin + i) >> 3] >> ((origin + i) & 7)) & 1;
+                    int index = (start + i) >> 3;
+                    int mask = 1 << ((start + i) & 7);
+                    expected[index] = (byte)((expected[index] & ~mask) | (bit * mask));
+                }
+
+                BitBuffer.Copy(source, origin, target, start, bits, padded: false);
+                CollectionAssert.AreEqual(expected, target, $"origin {origin}, start {start}, bits {bits}");
+            }
+        }
+
+        [Test]
+        public void RightwardSpanAliasRetainsLegacyForwardWordOrder()
+        {
+            // WriteBytes streams words from the live span. BitData copies, by contrast,
+            // promise to preserve the original source bits across overlapping views.
+            using var writer = BitPackerPool.Get();
+            for (byte i = 0; i < 20; ++i)
+                writer.WriteBits(i, 8);
+            writer.SetBitPosition(9);
+            writer.WriteBytes(writer.buffer.AsSpan(0, 16));
+            Assert.AreEqual(137, writer.positionInBits);
+            CollectionAssert.AreEqual(new byte[]
+            {
+                0, 1, 2, 4, 6, 8, 10, 12, 14, 28, 18, 20, 22, 24, 26, 28, 30, 16, 18, 19
+            }, new ArraySegment<byte>(writer.buffer, 0, 20));
+        }
+
+        [Test]
+        public void TruncatedUnalignedByteRangeChangesNeitherDestinationNorCursor()
+        {
+            var bytes = new byte[18];
+            Array.Fill(bytes, (byte)0xc6);
+            using var view = BitPackerPool.Get(new ByteData(bytes, 1, 16));
+            view.SkipBits(1);
+            var destination = new byte[16];
+            Assert.Throws<IndexOutOfRangeException>(() => view.ReadBytes(destination));
+            Assert.AreEqual(9, view.positionInBits);
+            CollectionAssert.AreEqual(new byte[16], destination);
+            Assert.Throws<IndexOutOfRangeException>(() => view.WriteBytes(destination));
+            Assert.AreEqual(9, view.positionInBits);
+            Assert.IsTrue(Array.TrueForAll(bytes, b => b == 0xc6));
+        }
+
+        [Test]
         public void UnalignedBulkWritesPreserveSurroundingBitsAndSourceCursor()
         {
             var bytes = new byte[26];
