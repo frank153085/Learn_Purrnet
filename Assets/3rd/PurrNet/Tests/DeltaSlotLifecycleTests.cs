@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using NUnit.Framework;
 using PurrNet.Authentication;
 using PurrNet.Modules;
@@ -52,6 +53,79 @@ namespace PurrNet.Tests
             _players.Disable(true);
             _broadcast.Disable(true);
             Object.DestroyImmediate(_host);
+        }
+
+        // The reference encoder mirrors the pre-cursor wire format. Compare all payload bits,
+        // including the partial last byte, and decode each new packet with a fresh baseline.
+        [TestCase(21)]
+        [TestCase(34)]
+        [TestCase(57)]
+        public void AckAndCleanupDeltasRestartAtTheSamePacketBoundaries(int mtu)
+        {
+            using var expected = BitPackerPool.Get();
+            using var actual = BitPackerPool.Get();
+            var output = new DeltaBatchCursor(actual);
+            var entries = new List<(uint type, uint hash, uint value)>();
+            PackedUInt prevType = default, prevHash = default, prevValue = default;
+            int packets = 0;
+            const uint count = 47;
+            for (uint i = 1; i <= count; i++)
+            {
+                uint type = i <= 25 ? 0xA1234567u : uint.MaxValue;
+                uint hash = i * 128 + 37;
+                uint value = i % 3 == 0 ? 1u : uint.MaxValue - i;
+                entries.Add((type, hash, value));
+
+                DeltaPacker<PackedUInt>.Write(expected, prevType, type);
+                DeltaPacker<PackedUInt>.Write(expected, prevHash, hash);
+                DeltaPacker<PackedUInt>.Write(expected, prevValue, value);
+                prevType = type;
+                prevHash = hash;
+                prevValue = value;
+                bool full = expected.positionInBytes + 20 >= mtu;
+                Assert.AreEqual(full, output.WriteAndCheckFull(type, hash, value, mtu));
+                if (!full && i < count)
+                    continue;
+
+                Assert.AreEqual(expected.positionInBits, actual.positionInBits);
+                Assert.IsTrue(new BitData(expected).Equals(new BitData(actual)), $"Packet {packets}");
+                actual.ResetPositionAndMode(true);
+                var input = new DeltaBatchCursor(actual);
+                foreach (var entry in entries)
+                {
+                    var decoded = input.Read();
+                    Assert.AreEqual(entry, (decoded.type.value, decoded.hash.value, decoded.value.value));
+                }
+                Assert.AreEqual(expected.positionInBits, actual.positionInBits);
+                packets++;
+                entries.Clear();
+                expected.ResetPositionAndMode(false);
+                prevType = prevHash = prevValue = default;
+                output.ResetWriter();
+                Assert.Zero(actual.positionInBits);
+            }
+
+            Assert.Greater(packets, 1);
+        }
+
+        [Test]
+        public void EachAckPacketAppliesItsOwnDeltaBaselineToTheCorrectKeys()
+        {
+            int slot = _delta.GetPlayerSlot(Join(1));
+            using var payload = BitPackerPool.Get();
+            var output = new DeltaBatchCursor(payload);
+            for (uint i = 0; i < 2; i++)
+            {
+                uint key = Key + i;
+                var signed = _delta.PrepareFanoutKey<int>(key, 20);
+                var unsigned = _delta.PrepareFanoutKey<uint>(key, 30u);
+                output.WriteAndCheckFull(Hasher.GetStableHashU32<int>(), key, 1u, 1200);
+                output.WriteAndCheckFull(Hasher.GetStableHashU32<uint>(), key, 1u, 1200);
+                Receive(1, new DeltaBatch { data = new BitData(payload) });
+                Assert.AreEqual(1u, signed.GetAckedBaseline(slot));
+                Assert.AreEqual(1u, unsigned.GetAckedBaseline(slot));
+                output.ResetWriter();
+            }
         }
 
         // Use the server's normal connection lookup for every acknowledgement, including late arrivals.

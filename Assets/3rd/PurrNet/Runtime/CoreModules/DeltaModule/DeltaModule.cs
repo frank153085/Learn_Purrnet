@@ -1155,17 +1155,11 @@ namespace PurrNet.Modules
             int endBit = (int)data.data.bitOrigin.value + (int)data.data.bitLength.value;
             using (data.data.AutoScope())
             {
-                PackedUInt prevType = default;
-                PackedUInt prevHash = default;
-                PackedUInt prevUpTo = default;
-
+                var input = new DeltaBatchCursor(packer);
                 while (packer.positionInBits < endBit)
                 {
-                    DeltaPacker<PackedUInt>.Read(packer, prevType, ref prevType);
-                    DeltaPacker<PackedUInt>.Read(packer, prevHash, ref prevHash);
-                    DeltaPacker<PackedUInt>.Read(packer, prevUpTo, ref prevUpTo);
-
-                    ApplyCleanupByWireHash(sender, prevType.value, prevHash.value, prevUpTo.value);
+                    var (type, hash, upTo) = input.Read();
+                    ApplyCleanupByWireHash(sender, type.value, hash.value, upTo.value);
                 }
             }
         }
@@ -1242,10 +1236,7 @@ namespace PurrNet.Modules
             int mtu = _players.GetMTU(batch.playerId, Channel.Unreliable, _asServer)
                       - BroadcastModule.MAX_HEADER_SIZE;
 
-            PackedUInt prevType = default;
-            PackedUInt prevHash = default;
-            PackedUInt prevVal = default;
-
+            var output = new DeltaBatchCursor(packer);
             for (var e = 0; e < count; e++)
             {
                 var entry = entries[e];
@@ -1255,46 +1246,25 @@ namespace PurrNet.Modules
                     entries[e + 1].keyHash.value == entry.keyHash.value)
                     continue;
 
-                DeltaPacker<PackedUInt>.Write(packer, prevType, entry.keyType);
-                DeltaPacker<PackedUInt>.Write(packer, prevHash, entry.keyHash);
-                DeltaPacker<PackedUInt>.Write(packer, prevVal, entry.valueId);
+                if (!output.WriteAndCheckFull(entry.keyType, entry.keyHash, entry.valueId, mtu))
+                    continue;
 
-                prevType = entry.keyType;
-                prevHash = entry.keyHash;
-                prevVal = entry.valueId;
-
-                if (packer.positionInBytes + 20 >= mtu)
-                {
-                    var batchData = new DeltaBatch
-                    {
-                        data = new BitData(packer)
-                    };
-
-                    if (_asServer)
-                        _broadcaster.Send(batch.playerId, batchData, Channel.Unreliable);
-                    else _broadcaster.SendToServer(batchData, Channel.Unreliable);
-
-                    if (!_ackTarget.HasValue)
-                        return;
-
-                    packer.ResetPositionAndMode(false);
-                    prevType = default;
-                    prevHash = default;
-                    prevVal = default;
-                }
+                SendAckPacket(batch.playerId, packer);
+                if (!_ackTarget.HasValue)
+                    return;
+                output.ResetWriter();
             }
 
             if (packer.positionInBits > 0)
-            {
-                var batchData = new DeltaBatch
-                {
-                    data = new BitData(packer)
-                };
+                SendAckPacket(batch.playerId, packer);
+        }
 
-                if (_asServer)
-                    _broadcaster.Send(batch.playerId, batchData, Channel.Unreliable);
-                else _broadcaster.SendToServer(batchData, Channel.Unreliable);
-            }
+        private void SendAckPacket(PlayerID player, BitPacker packer)
+        {
+            var batch = new DeltaBatch { data = new BitData(packer) };
+            if (_asServer)
+                _broadcaster.Send(player, batch, Channel.Unreliable);
+            else _broadcaster.SendToServer(batch, Channel.Unreliable);
         }
 
         private void AcknowledgeBatch(PlayerID player, DeltaBatch data, bool asserver)
@@ -1304,80 +1274,51 @@ namespace PurrNet.Modules
                 return;
 
             int endBit = (int)data.data.bitOrigin.value + (int)data.data.bitLength.value;
-            BitPacker cleanupPacker = null;
-            PackedUInt prevCleanType = default;
-            PackedUInt prevCleanHash = default;
-            PackedUInt prevCleanUpTo = default;
+            DeltaBatchCursor cleanup = default;
             int mtu = 0;
-
             try
             {
                 using (data.data.AutoScope())
                 {
-                    PackedUInt prevType = default;
-                    PackedUInt prevHash = default;
-                    PackedUInt prevVal = default;
-
+                    var input = new DeltaBatchCursor(packer);
                     while (packer.positionInBits < endBit)
                     {
-                        DeltaPacker<PackedUInt>.Read(packer, prevType, ref prevType);
-                        DeltaPacker<PackedUInt>.Read(packer, prevHash, ref prevHash);
-                        DeltaPacker<PackedUInt>.Read(packer, prevVal, ref prevVal);
-
-                        var acknowledge = new DeltaAcknowledge
-                        {
-                            keyType = prevType,
-                            keyHash = prevHash,
-                            valueId = prevVal
-                        };
-
+                        var (type, hash, value) = input.Read();
+                        var acknowledge = new DeltaAcknowledge { keyType = type, keyHash = hash, valueId = value };
                         uint removeUpTo = AcknowledgeCore(player, acknowledge, asserver);
                         if (removeUpTo == 0)
                             continue;
 
-                        if (cleanupPacker == null)
+                        if (cleanup.packer == null)
                         {
-                            cleanupPacker = BitPackerPool.Get();
+                            cleanup = new DeltaBatchCursor(BitPackerPool.Get());
                             mtu = _players.GetMTU(player, Channel.Unreliable, _asServer)
                                   - BroadcastModule.MAX_HEADER_SIZE;
                         }
 
-                        var upToPacked = new PackedUInt(removeUpTo);
-                        DeltaPacker<PackedUInt>.Write(cleanupPacker, prevCleanType, prevType);
-                        DeltaPacker<PackedUInt>.Write(cleanupPacker, prevCleanHash, prevHash);
-                        DeltaPacker<PackedUInt>.Write(cleanupPacker, prevCleanUpTo, upToPacked);
-
-                        prevCleanType = prevType;
-                        prevCleanHash = prevHash;
-                        prevCleanUpTo = upToPacked;
-
-                        if (cleanupPacker.positionInBytes + 20 >= mtu)
+                        if (cleanup.WriteAndCheckFull(type, hash, new PackedUInt(removeUpTo), mtu))
                         {
-                            var cleanBatch = new DeltaCleanupBatch { data = new BitData(cleanupPacker) };
-                            if (_asServer)
-                                _broadcaster.Send(player, cleanBatch, Channel.Unreliable);
-                            else _broadcaster.SendToServer(cleanBatch, Channel.Unreliable);
-
-                            cleanupPacker.ResetPositionAndMode(false);
-                            prevCleanType = default;
-                            prevCleanHash = default;
-                            prevCleanUpTo = default;
+                            SendCleanupPacket(player, cleanup.packer);
+                            cleanup.ResetWriter();
                         }
                     }
                 }
 
-                if (cleanupPacker != null && cleanupPacker.positionInBits > 0)
-                {
-                    var cleanBatch = new DeltaCleanupBatch { data = new BitData(cleanupPacker) };
-                    if (_asServer)
-                        _broadcaster.Send(player, cleanBatch, Channel.Unreliable);
-                    else _broadcaster.SendToServer(cleanBatch, Channel.Unreliable);
-                }
+                if (cleanup.packer != null && cleanup.packer.positionInBits > 0)
+                    SendCleanupPacket(player, cleanup.packer);
             }
             finally
             {
-                cleanupPacker?.Dispose();
+                cleanup.packer?.Dispose();
             }
+        }
+
+        private void SendCleanupPacket(PlayerID player, BitPacker packer)
+        {
+            var batch = new DeltaCleanupBatch { data = new BitData(packer) };
+            if (_asServer)
+                _broadcaster.Send(player, batch, Channel.Unreliable);
+            else _broadcaster.SendToServer(batch, Channel.Unreliable);
         }
     }
 }
