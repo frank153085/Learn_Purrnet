@@ -86,10 +86,16 @@ namespace PurrNet
         [SerializeField] private bool _ownerOnly;
         [SerializeField, Min(0)] private float _sendIntervalInSeconds;
         [SerializeField] private List<T> _list = new List<T>();
+        internal override ObserverSnapshots awaitingSnapshot { get; } = new();
         [SerializeField, HideInInspector] private List<T> _initialList = new List<T>();
 
-        public List<T> list => _list;
-        public List<T> ToList() => _list;
+        [NonSerialized, DontPack] private IReadOnlyList<T> _view;
+
+        /// <summary>Live read-only view. Use SyncList operations to publish changes.</summary>
+        public IReadOnlyList<T> list => _view ??= _list.AsReadOnly();
+
+        /// <summary>Returns an independent list. Reference-type elements are shared.</summary>
+        public List<T> ToList() => new List<T>(_list);
 
         public delegate void SyncListChanged<TYPE>(SyncListChange<TYPE> change);
 
@@ -154,17 +160,17 @@ namespace PurrNet
 
         public override void OnDespawned()
         {
-            UnsubscribeFromTickManager();
+            CancelPendingChanges();
+            awaitingSnapshot.Clear();
         }
 
         public override void OnPoolReset()
         {
-            UnsubscribeFromTickManager();
+            CancelPendingChanges();
+            awaitingSnapshot.Clear();
             onChanged = null;
-            _pendingChanges.Clear();
             RestoreInitialList();
             _lastSendTime = default;
-            _isDirty = default;
         }
 
         public SyncList(bool ownerAuth = false, bool ownerOnly = false)
@@ -175,7 +181,7 @@ namespace PurrNet
 
         public SyncList(List<T> defaultValues, bool ownerAuth = false, bool ownerOnly = false)
         {
-            _list = defaultValues;
+            _list = new List<T>(defaultValues);
             _ownerAuth = ownerAuth;
             _ownerOnly = ownerOnly;
             CacheInitialList();
@@ -250,15 +256,25 @@ namespace PurrNet
             UnsubscribeFromTickManager();
         }
 
+        public override void OnObserverRemoved(PlayerID player) => awaitingSnapshot.Remove(player);
+
         public override void OnObserverAdded(PlayerID player, bool isSpawner)
         {
-            if (isSpawner && ownerAuth && owner == player)
-                return;
-
-            if (_isDirty && IsController(_ownerAuth))
-                FlushPendingChanges();
-
-            SendInitialToTarget(player, _list);
+            try
+            {
+                if (_ownerOnly && owner != player) return;
+                if (isSpawner && ownerAuth && owner == player) return;
+                if (_isDirty && IsController(_ownerAuth))
+                {
+                    awaitingSnapshot.Add(player);
+                    FlushPendingChanges();
+                }
+                SendInitialToTarget(player, _list);
+            }
+            finally
+            {
+                awaitingSnapshot.Remove(player);
+            }
         }
 
         [TargetRpc(Channel.ReliableOrdered), Preserve]
@@ -540,11 +556,30 @@ namespace PurrNet
             UnsubscribeFromTickManager();
         }
 
+        public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
+        {
+            if (_ownerAuth && !IsController(_ownerAuth))
+                CancelPendingChanges();
+        }
+
+        public override void OnOwnerReconnected(PlayerID ownerId)
+        {
+            if (_ownerAuth && !IsController(_ownerAuth))
+                CancelPendingChanges();
+        }
+
+        private void CancelPendingChanges()
+        {
+            _pendingChanges.Clear();
+            _isDirty = false;
+            UnsubscribeFromTickManager();
+        }
+
         public void OnTick()
         {
             if (!_isDirty || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
             {
-                UnsubscribeFromTickManager();
+                CancelPendingChanges();
                 return;
             }
 
@@ -753,6 +788,7 @@ namespace PurrNet
 
         public void OnAfterDeserialize()
         {
+            _view = null;
             _list ??= new List<T>();
             _initialList ??= new List<T>();
 

@@ -8,6 +8,9 @@ namespace PurrNet.Tests
     {
         internal Action<string, bool> onPhase;
         internal Action<PlayerID?, PlayerID?, bool> onChange;
+        internal Action<PlayerID> onAdding;
+
+        protected override void OnObserverAdded(PlayerID player) => onAdding?.Invoke(player);
 
         protected override void OnEarlySpawn(bool asServer) => onPhase?.Invoke("early", asServer);
         protected override void OnSpawned(bool asServer) => onPhase?.Invoke("spawn", asServer);

@@ -79,6 +79,20 @@ namespace PurrNet.Tests
             _probe.TriggerSpawnEvent(server);
         }
 
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        public void ControllerForwardsExplicitRoleEvenBeforeSpawn(bool ownerHasAuthority, bool asServer)
+        {
+            var module = new NetworkModule();
+            Assert.IsFalse(module.IsController(ownerHasAuthority, asServer));
+            _probe.RegisterModuleInternal("role", nameof(NetworkModule), module, true);
+            Assert.IsFalse(_probe.isSpawned);
+            Assert.AreEqual(_probe.IsController(ownerHasAuthority, asServer),
+                module.IsController(ownerHasAuthority, asServer));
+        }
+
         [Test]
         public void NullSlotsReserveWireIdsButDoNotParticipateInCallbacks()
         {

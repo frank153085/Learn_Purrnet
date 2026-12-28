@@ -1256,6 +1256,12 @@ namespace PurrNet
         internal void TriggerOnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer, bool isSpawner)
         {
             RecacheHasConnectedOwner();
+            if (asServer && !isSpawner && newOwner.HasValue && IsObserver(newOwner.Value))
+            {
+                foreach (var module in _moduleRegistry.registered)
+                    if (module.awaitingSnapshot is { } snapshots && module.ownerOnly)
+                        snapshots.transfer = newOwner;
+            }
 
             try
             {
@@ -1321,6 +1327,9 @@ namespace PurrNet
 
                     if (newOwner.HasValue && IsObserver(newOwner.Value))
                     {
+                        // Giving ownership inside OnObserverAdded must not send two snapshots.
+                        if (module.awaitingSnapshot?.IsJoining(newOwner.Value) == true)
+                            continue;
                         try
                         {
                             module.OnObserverAdded(newOwner.Value);
@@ -1503,7 +1512,10 @@ namespace PurrNet
                 var module = _moduleRegistry.registered[i];
 
                 if (module.ownerOnly && target != owner)
+                {
+                    module.awaitingSnapshot?.Remove(target);
                     continue;
+                }
 
                 try
                 {

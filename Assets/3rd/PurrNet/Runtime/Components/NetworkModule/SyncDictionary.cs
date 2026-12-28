@@ -90,6 +90,7 @@ namespace PurrNet
         public ICollection<TValue> Values => _dict.Values;
 
         private List<SyncDictionaryChange<TKey, TValue>> _pendingChanges = new();
+        internal override ObserverSnapshots awaitingSnapshot { get; } = new();
         private float _lastSendTime;
         private bool _isDirty;
         private bool _wasLastDirty;
@@ -126,18 +127,17 @@ namespace PurrNet
 
         public override void OnDespawned()
         {
-            UnsubscribeFromTickManager();
+            CancelPendingChanges();
+            awaitingSnapshot.Clear();
         }
 
         public override void OnPoolReset()
         {
-            UnsubscribeFromTickManager();
+            CancelPendingChanges();
             onChanged = null;
-            _pendingChanges.Clear();
+            awaitingSnapshot.Clear();
             RestoreInitialDict();
             _lastSendTime = default;
-            _isDirty = default;
-            _wasLastDirty = default;
 
 #if UNITY_EDITOR
             onChanged += UpdateSerializedDict;
@@ -220,12 +220,29 @@ namespace PurrNet
             _wasLastDirty = false;
         }
 
+        public override void OnObserverRemoved(PlayerID player) => awaitingSnapshot.Remove(player);
+
         public override void OnObserverAdded(PlayerID player, bool isSpawner)
         {
-            if (isSpawner && ownerAuth && owner == player)
-                return;
+            try
+            {
+                if (_ownerOnly && owner != player)
+                    return;
+                if (isSpawner && ownerAuth && owner == player)
+                    return;
 
-            HandleInitialStateTarget(player, _dict);
+                if (_isDirty && IsController(_ownerAuth))
+                {
+                    // Owner-only transfers can add an observer without a pre-add callback.
+                    awaitingSnapshot.Add(player);
+                    Flush();
+                }
+                HandleInitialStateTarget(player, _dict);
+            }
+            finally
+            {
+                awaitingSnapshot.Remove(player);
+            }
         }
 
         [TargetRpc(Channel.ReliableOrdered)]
@@ -408,11 +425,32 @@ namespace PurrNet
             if (isSpawned)
                 SubscribeToTickManager();
         }
+
+        public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
+        {
+            if (_ownerAuth && !IsController(_ownerAuth))
+                CancelPendingChanges();
+        }
+
+        public override void OnOwnerReconnected(PlayerID ownerId)
+        {
+            if (_ownerAuth && !IsController(_ownerAuth))
+                CancelPendingChanges();
+        }
+
+        private void CancelPendingChanges()
+        {
+            _pendingChanges.Clear();
+            _isDirty = false;
+            _wasLastDirty = false;
+            UnsubscribeFromTickManager();
+        }
+
         public void OnTick()
         {
             if ((!_isDirty && !_wasLastDirty) || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
             {
-                UnsubscribeFromTickManager();
+                CancelPendingChanges();
                 return;
             }
 
@@ -427,11 +465,6 @@ namespace PurrNet
             if (_isDirty)
             {
                 Flush();
-                if (!_useForceSend)
-                {
-                    _wasLastDirty = false;
-                    UnsubscribeFromTickManager();
-                }
             }
             else if (_wasLastDirty)
             {
@@ -480,8 +513,10 @@ namespace PurrNet
 
             _pendingChanges.Clear();
             _lastSendTime = Time.time;
-            _wasLastDirty = true;
+            _wasLastDirty = _useForceSend;
             _isDirty = false;
+            if (!_wasLastDirty)
+                UnsubscribeFromTickManager();
         }
 
         #region RPCs

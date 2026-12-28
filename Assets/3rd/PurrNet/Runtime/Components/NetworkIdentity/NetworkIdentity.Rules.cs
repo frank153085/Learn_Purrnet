@@ -242,8 +242,23 @@ namespace PurrNet
 
             _observerState.active.Add(player);
             _observerState.members.Add(player);
+            BeginObserverSnapshots(player);
             observersVersion++;
             return true;
+        }
+
+        // The entire batch may already be visible when the first user callback writes.
+        // Mark each recipient at admission, before even the pre-add callbacks run.
+        private void BeginObserverSnapshots(PlayerID player)
+        {
+            foreach (var module in _moduleRegistry.registered)
+                module.awaitingSnapshot?.Add(player);
+        }
+
+        private void EndObserverSnapshots(PlayerID player)
+        {
+            foreach (var module in _moduleRegistry.registered)
+                module.awaitingSnapshot?.Remove(player);
         }
 
         internal bool TryRemoveObserver(PlayerID player)
@@ -251,6 +266,7 @@ namespace PurrNet
             if (_observerState.members.Remove(player))
             {
                 _observerState.active.Remove(player);
+                EndObserverSnapshots(player);
                 observersVersion++;
                 return true;
             }
@@ -268,6 +284,7 @@ namespace PurrNet
                 return false;
 
             _observerState.active.Remove(player);
+            EndObserverSnapshots(player);
             observersVersion++;
             _observerState.AddPending(player);
             return true;
@@ -281,6 +298,7 @@ namespace PurrNet
             if (_observerState.members.Add(player))
             {
                 _observerState.active.Add(player);
+                BeginObserverSnapshots(player);
                 observersVersion++;
             }
             return true;

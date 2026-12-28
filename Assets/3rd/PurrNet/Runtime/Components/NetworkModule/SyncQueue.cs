@@ -8,13 +8,14 @@ using PurrNet.Logging;
 namespace PurrNet
 {
     [Serializable]
-    public partial class SyncQueue<T> : NetworkModule, IReadOnlyCollection<T>
+    public partial class SyncQueue<T> : NetworkModule, IReadOnlyCollection<T>, ISerializationCallbackReceiver
     {
         [SerializeField] private bool _ownerAuth;
 
         [SerializeField] private bool _ownerOnly;
         [SerializeField] private SerializableQueue<T> _serializedQueue = new SerializableQueue<T>();
         private Queue<T> _queue = new Queue<T>();
+        [NonSerialized] private T[] _initialItems;
 
         public delegate void SyncQueueChanged<TYPE>(SyncQueueChange<TYPE> change);
 
@@ -25,11 +26,24 @@ namespace PurrNet
         public override bool ownerOnly => _ownerOnly;
         public int Count => _queue.Count;
 
+        public override void OnInitializeModules()
+        {
+            // Programmatically populated queues may never receive a Unity deserialization callback.
+            _initialItems ??= _queue.ToArray();
+        }
+
         public override void OnPoolReset()
         {
             onChanged = null;
+            _queue.Clear();
+            if (_initialItems != null)
+            {
+                foreach (var item in _initialItems)
+                    _queue.Enqueue(item);
+            }
 
 #if UNITY_EDITOR
+            OnBeforeSerialize();
             onChanged += UpdateSerializedQueue;
 #endif
         }
@@ -54,14 +68,17 @@ namespace PurrNet
         {
             _serializedQueue ??= new SerializableQueue<T>();
             _queue = _serializedQueue.ToQueue();
+            // Editor serialization can also run on a live instance.
+            if (parent is null)
+                _initialItems = _queue.ToArray();
         }
 
 #if UNITY_EDITOR
         private void UpdateSerializedQueue(SyncQueueChange<T> _)
         {
             if (!UnityEditor.EditorApplication.isPlaying) return;
-            _serializedQueue.FromQueue(_queue);
-            UnityEditor.EditorUtility.SetDirty(parent);
+            OnBeforeSerialize();
+            if (parent) UnityEditor.EditorUtility.SetDirty(parent);
         }
 #endif
 
@@ -106,9 +123,7 @@ namespace PurrNet
                 return;
 
             _queue.Enqueue(item);
-            var change = new SyncQueueChange<T>(SyncQueueOperation.Enqueued, item);
-            InvokeChange(change);
-
+            // Dispatch before notifying listeners. They can immediately change this queue again.
             if (isSpawned)
             {
                 if (isServer)
@@ -116,6 +131,7 @@ namespace PurrNet
                 else
                     SendEnqueueToServer(item);
             }
+            InvokeChange(new SyncQueueChange<T>(SyncQueueOperation.Enqueued, item));
         }
 
         public T Dequeue()
@@ -127,9 +143,6 @@ namespace PurrNet
                 throw new InvalidOperationException("Queue is empty");
 
             T item = _queue.Dequeue();
-            var change = new SyncQueueChange<T>(SyncQueueOperation.Dequeued, item);
-            InvokeChange(change);
-
             if (isSpawned)
             {
                 if (isServer)
@@ -138,6 +151,7 @@ namespace PurrNet
                     SendDequeueToServer();
             }
 
+            InvokeChange(new SyncQueueChange<T>(SyncQueueOperation.Dequeued, item));
             return item;
         }
 
@@ -159,9 +173,6 @@ namespace PurrNet
                 return;
 
             _queue.Clear();
-            var change = new SyncQueueChange<T>(SyncQueueOperation.Cleared);
-            InvokeChange(change);
-
             if (isSpawned)
             {
                 if (isServer)
@@ -169,6 +180,7 @@ namespace PurrNet
                 else
                     SendClearToServer();
             }
+            InvokeChange(new SyncQueueChange<T>(SyncQueueOperation.Cleared));
         }
 
         public bool Contains(T item) => _queue.Contains(item);

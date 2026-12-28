@@ -39,13 +39,14 @@ namespace PurrNet
     }
 
     [Serializable]
-    public partial class SyncHashSet<T> : NetworkModule, ISet<T>
+    public partial class SyncHashSet<T> : NetworkModule, ISet<T>, ISerializationCallbackReceiver
     {
         [SerializeField] private bool _ownerAuth;
 
         [SerializeField] private bool _ownerOnly;
         [SerializeField] private List<T> _serializedSet = new List<T>();
         private HashSet<T> _set = new HashSet<T>();
+        [NonSerialized] private T[] _initialItems;
 
         public delegate void SyncHashSetChanged<Key>(SyncHashSetChange<Key> change);
 
@@ -78,15 +79,43 @@ namespace PurrNet
 #endif
         }
 
-        protected virtual void OnValidate()
+        protected virtual void OnValidate() => ReadSerializedSet();
+
+        private void ReadSerializedSet()
         {
+            _serializedSet ??= new List<T>();
             _set = new HashSet<T>(_serializedSet);
+            // Editor serialization can also run on a live instance.
+            if (parent is null)
+                _initialItems = Snapshot();
         }
 
-        protected virtual void OnBeforeSerialize()
+        protected virtual void OnBeforeSerialize() => WriteSerializedSet();
+
+        private void WriteSerializedSet()
         {
+            if (_set == null) return;
+            _serializedSet ??= new List<T>();
             _serializedSet.Clear();
             _serializedSet.AddRange(_set);
+        }
+
+        void ISerializationCallbackReceiver.OnBeforeSerialize() => OnBeforeSerialize();
+        void ISerializationCallbackReceiver.OnAfterDeserialize() => ReadSerializedSet();
+
+        private T[] Snapshot()
+        {
+            if (_set.Count == 0)
+                return Array.Empty<T>();
+            var items = new T[_set.Count];
+            _set.CopyTo(items);
+            return items;
+        }
+
+        public override void OnInitializeModules()
+        {
+            // Capture code-defined defaults once, before a remote snapshot can replace the set.
+            _initialItems ??= Snapshot();
         }
 
         public override void OnSpawn()
@@ -157,9 +186,8 @@ namespace PurrNet
         private void UpdateSerializedSet(SyncHashSetChange<T> _)
         {
             if (!UnityEditor.EditorApplication.isPlaying) return;
-            _serializedSet.Clear();
-            _serializedSet.AddRange(_set);
-            UnityEditor.EditorUtility.SetDirty(parent);
+            WriteSerializedSet();
+            if (parent) UnityEditor.EditorUtility.SetDirty(parent);
         }
 #endif
 
@@ -174,9 +202,7 @@ namespace PurrNet
             if (!_set.Add(item))
                 return false;
 
-            var change = new SyncHashSetChange<T>(SyncHashSetOperation.Added, item);
-            InvokeChange(change);
-
+            // Dispatch before notifying listeners. A callback can remove this member again.
             if (isSpawned)
             {
                 if (isServer)
@@ -185,6 +211,7 @@ namespace PurrNet
                     SendAddToServer(item);
             }
 
+            InvokeChange(new SyncHashSetChange<T>(SyncHashSetOperation.Added, item));
             return true;
         }
 
@@ -204,9 +231,6 @@ namespace PurrNet
             if (!_set.Remove(item))
                 return false;
 
-            var change = new SyncHashSetChange<T>(SyncHashSetOperation.Removed, item);
-            InvokeChange(change);
-
             if (isSpawned)
             {
                 if (isServer)
@@ -215,6 +239,7 @@ namespace PurrNet
                     SendRemoveToServer(item);
             }
 
+            InvokeChange(new SyncHashSetChange<T>(SyncHashSetOperation.Removed, item));
             return true;
         }
 
@@ -227,9 +252,6 @@ namespace PurrNet
                 return;
 
             _set.Clear();
-            var change = new SyncHashSetChange<T>(SyncHashSetOperation.Cleared);
-            InvokeChange(change);
-
             if (isSpawned)
             {
                 if (isServer)
@@ -237,6 +259,7 @@ namespace PurrNet
                 else
                     SendClearToServer();
             }
+            InvokeChange(new SyncHashSetChange<T>(SyncHashSetOperation.Cleared));
         }
 
         public bool Contains(T item) => _set.Contains(item);
@@ -297,7 +320,14 @@ namespace PurrNet
         public override void OnPoolReset()
         {
             onChanged = null;
+            _set.Clear();
+            if (_initialItems != null)
+            {
+                foreach (var item in _initialItems)
+                    _set.Add(item);
+            }
 #if UNITY_EDITOR
+            WriteSerializedSet();
             onChanged += UpdateSerializedSet;
 #endif
         }

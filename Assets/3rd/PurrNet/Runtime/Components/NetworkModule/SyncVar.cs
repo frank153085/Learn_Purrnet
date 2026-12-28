@@ -456,9 +456,11 @@ namespace PurrNet
 
         private void TriggerEvents(T oldValue)
         {
+            // A listener can write again before this change reaches onChangedWithOld.
+            var newValue = _value;
             try
             {
-                onChanged?.Invoke(value);
+                onChanged?.Invoke(newValue);
             }
             catch (Exception e)
             {
@@ -467,7 +469,7 @@ namespace PurrNet
 
             try
             {
-                onChangedWithOld?.Invoke(oldValue, value);
+                onChangedWithOld?.Invoke(oldValue, newValue);
             }
             catch (Exception e)
             {

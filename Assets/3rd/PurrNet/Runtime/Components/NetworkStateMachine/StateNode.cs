@@ -10,6 +10,12 @@ namespace PurrNet.StateMachine
             machine = stateMachine;
         }
 
+        internal void Detach(StateMachine stateMachine)
+        {
+            if (machine == stateMachine)
+                machine = null;
+        }
+
         /// <summary>
         /// This is called when the state is entered.
         /// </summary>

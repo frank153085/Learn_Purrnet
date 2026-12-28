@@ -32,6 +32,31 @@
 
 覆盖率脚本用源文件相对路径和行号合并多条 LCOV 记录。纯接口或未出现在 LCOV 中的文件在汇总表显示 0 / 0，不能据此断定已经覆盖。新增源文件需要在脚本中指明归属任务，原始清单保留不变。
 
+### 阶段 2 的同步回归
+
+将 `-PreviousResults` 指向阶段 1 通过的目录。保留冻结的原始专项。当前专项把 `SyncList.ToList()` 的旧别名行为改为验证独立浅拷贝，替换关系登记在 [Migrations.csv](Migrations.csv)。
+
+```powershell
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination obj/sync/tests -Stage Sync `
+    -PreviousResults obj/purr-phase1/final -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/sync/game -Baseline obj/purr-phase0/game
+```
+
+独立 UDP 用例由服务端修改数组和队列。旧服务端配新客户端仍应复现原来的错序，新服务端配任一客户端都应收敛。以下命令使用同一套探针重建两个版本，开始前校验输入一致。更多记录见[阶段 2 第一批验收](../../doc/purrnet-phase2-sync.md)。
+
+```powershell
+$old = & ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/sync/old
+$new = & ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/sync/new -WorkingTree
+if ((Get-FileHash obj/sync/old/fixture.csv).Hash -ne (Get-FileHash obj/sync/new/fixture.csv).Hash) { throw 'Fixture mismatch' }
+$probe = './tools/PurrNet/Udp/Run-UdpProbe.ps1'
+& $probe -ServerExe $old -ClientExe $new -Expect Baseline -Results obj/sync/old-server
+& $probe -ServerExe $new -ClientExe $old -Expect Fixed -Results obj/sync/new-server
+& $probe -ServerExe $new -ClientExe $new -Expect Fixed -Results obj/sync/new-pair
+& $probe -ServerExe $new -ClientExe $old -SecondClientExe $new -Expect Fixed -Weak -Results obj/sync/mixed-weak
+& $probe -ServerExe $new -ClientExe $new -Expect Fixed -Reorder -Results obj/sync/reorder
+& ./tools/PurrNet/Udp/Measure-Udp.ps1 -Player $new -Expect Fixed -Results obj/sync/measure
+```
+
 ## 0.02、0.04　协议与游戏构建
 
 ```powershell

@@ -10,6 +10,41 @@ using PurrNet.Profiler;
 
 namespace PurrNet
 {
+    // Transient routing state. It must not become a serializable module payload.
+    [DontPack, PackerDependencies]
+    internal sealed class ObserverSnapshots
+    {
+        private HashSet<PlayerID> _waiting;
+
+        internal PlayerID? transfer;
+        internal bool pending => transfer.HasValue || _waiting is { Count: > 0 };
+        internal bool IsJoining(PlayerID player) => _waiting?.Contains(player) == true;
+        internal void Add(PlayerID player) => (_waiting ??= new HashSet<PlayerID>()).Add(player);
+
+        internal void Remove(PlayerID player)
+        {
+            if (transfer == player) transfer = null;
+            _waiting?.Remove(player);
+        }
+
+        internal void Clear()
+        {
+            transfer = null;
+            _waiting?.Clear();
+        }
+
+        internal void ExcludePending(DisposableList<PlayerID> targets, PlayerID localPlayer)
+        {
+            for (int i = targets.Count - 1; i >= 0; --i)
+            {
+                var player = targets[i];
+                if (player == PlayerID.hostView) player = localPlayer;
+                if (transfer == player || IsJoining(player))
+                    targets.RemoveAt(i);
+            }
+        }
+    }
+
     [Serializable]
     [PackerDependencies(typeof(NetworkIdentity), typeof(byte))]
     public partial class NetworkModule
@@ -111,7 +146,7 @@ namespace PurrNet
 
         [UsedImplicitly]
         public bool IsController(bool ownerHasAuthority, bool asServer) =>
-            parent && parent.IsController(asServer, ownerHasAuthority);
+            parent && parent.IsController(ownerHasAuthority: ownerHasAuthority, asServer: asServer);
 
         [UsedByIL]
         public void Error(string message)
@@ -265,6 +300,10 @@ namespace PurrNet
             else PurrLogger.LogError($"Registering module '{moduleName}' failed since it is not spawned.");
         }
 
+        // Membership is already visible before the initial snapshot. When a state
+        // module flushes its backlog, exclude all outstanding joins in this batch.
+        internal virtual ObserverSnapshots awaitingSnapshot => null;
+
         [UsedByIL]
         protected void SendRPC(ChildRPCPacket packet, RPCSignature signature)
         {
@@ -279,6 +318,21 @@ namespace PurrNet
             if (signature.bufferLast)
                 module.AppendToBufferedRPCs(packet, signature);
 
+            if (signature.type == RPCType.ObserversRPC && isServer && awaitingSnapshot is { pending: true } waiting)
+            {
+                using var targets = GetObservers(signature);
+                waiting.ExcludePending(targets, networkManager.localPlayer);
+                if (targets.Count == 0) return;
+                signature.targetPlayerList = targets.list;
+                DispatchChild(module, packet, signature);
+                return;
+            }
+
+            DispatchChild(module, packet, signature);
+        }
+
+        private void DispatchChild(RPCModule module, ChildRPCPacket packet, RPCSignature signature)
+        {
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
             parent.SendRPCChild(_myType, module, packet, signature, ownerOnly);
 #else

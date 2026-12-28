@@ -106,6 +106,47 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator ModuleControlFollowsConnectedOwnerChangesOnHost()
+        {
+            BindHost();
+            var module = new NetworkModule();
+            _root.RegisterModuleInternal("role", nameof(NetworkModule), module, true);
+            Assert.IsTrue(module.isHost);
+            var players = _manager.GetModule<PlayersManager>(true);
+            var scenes = _manager.GetModule<ScenePlayersModule>(true);
+            var ownership = new SceneOwnership(true);
+            var bot = players.CreateBot();
+
+            void CheckOwner(PlayerID owner, bool local)
+            {
+                Assert.IsTrue(ownership.GiveOwnership(_root, owner));
+                _root.RecacheHasConnectedOwner();
+                Assert.IsTrue(module.hasConnectedOwner);
+                Assert.AreEqual(local, module.isOwner);
+                Assert.AreEqual(local, module.isController);
+                foreach (bool asServer in new[] { false, true })
+                {
+                    Assert.AreEqual(asServer, module.IsController(ownerHasAuthority: false, asServer: asServer));
+                    Assert.AreEqual(local, module.IsController(ownerHasAuthority: true, asServer: asServer));
+                }
+            }
+
+            try
+            {
+                if (!scenes.IsPlayerLoadedInScene(bot, _scene))
+                    scenes.AddPlayerToScene(bot, _scene);
+                CheckOwner(_manager.localPlayer, true);
+                CheckOwner(bot, false);
+                CheckOwner(_manager.localPlayer, true);
+            }
+            finally
+            {
+                players.KickPlayer(bot);
+            }
+            yield break;
+        }
+
+        [UnityTest]
         public IEnumerator SceneOwnershipKeepsBothIndexesAndRolesIndependent()
         {
             var server = new SceneOwnership(true);
