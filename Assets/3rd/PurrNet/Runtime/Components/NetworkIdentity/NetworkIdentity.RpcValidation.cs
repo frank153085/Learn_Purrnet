@@ -35,12 +35,11 @@ namespace PurrNet
                 }
 
                 var rules = networkManager.networkRules;
-                bool shouldIgnoreOwnership = rules && rules.ShouldIgnoreRequireOwner();
 
                 if (!networkManager.TryGetRpcModule(networkManager.isServer, out var module))
                     return false;
 
-                if (!shouldIgnoreOwnership && signature.requireOwnership && info.sender != owner)
+                if (RpcAdmission.RequiresOwner(signature, rules) && info.sender != owner)
                 {
                     RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.RequireOwnership);
                     return false;
@@ -55,9 +54,7 @@ namespace PurrNet
                 if (!asServer)
                     return true;
 
-                bool shouldIgnore = rules && rules.ShouldIgnoreRequireServer();
-
-                if (!shouldIgnore && signature.requireServer)
+                if (RpcAdmission.RequiresServer(signature, rules))
                 {
                     if (!isAwaitable)
                         PurrLogger.LogError(
@@ -70,21 +67,13 @@ namespace PurrNet
 
                 switch (signature.type)
                 {
-                    case RPCType.ServerRPC:
-                        throw new InvalidOperationException("ServerRPC should be handled by server.");
-
                     case RPCType.ObserversRPC:
                         return ForwardObserversRPC(module, in info, in signature, data, ownerOnly);
                     case RPCType.TargetRPC:
-                    {
                         if (ownerOnly && data.targetPlayerId != owner)
                             return !isClient;
 
-                        bool shouldExecute =
-                            SendToTargetOrServer(rules, module, data.targetPlayerId, data, signature, info, requestId, isAwaitable, asServer);
-                        AppendToBufferedRPCs(signature, data, module);
-                        return shouldExecute;
-                    }
+                        return ForwardTargetRPC(module, in info, in signature, data, requestId, isAwaitable);
                     default: throw new ArgumentOutOfRangeException(nameof(signature.type));
                 }
             }
@@ -167,34 +156,35 @@ namespace PurrNet
             }
         }
 
-        private bool SendToTargetOrServer<T>(NetworkRules rules, RPCModule module, PlayerID player, T data, RPCSignature signature, RPCInfo info, uint requestId, bool isAwaitable, bool asServer) where T : struct, IRpc
+        private bool ForwardTargetRPC<T>(RPCModule module, in RPCInfo info, in RPCSignature signature, T data,
+            uint requestId, bool isAwaitable) where T : struct, IRpc
         {
-            if (player == PlayerID.Server)
+            var player = data.targetPlayerId;
+            var error = RpcAdmission.CheckTarget(player, networkManager.networkRules, this);
+            if (error != RpcError.None)
             {
-                if (rules.CanTargetServerWithTargetRpc())
-                    return true;
-
                 if (!isAwaitable)
-                    PurrLogger.LogError($"Trying to send TargetRPC to server `{name}`" +
-                                        $" but `NetworkRules` don't allow for this.", this, filePath: RpcLogSource);
-                RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.TargetServerNotAllowed);
+                {
+                    var message = error == RpcError.TargetServerNotAllowed
+                        ? $"Trying to send TargetRPC to server `{name}` but `NetworkRules` don't allow for this."
+                        : $"Trying to send TargetRPC to player '{player}' which is not observing '{name}'.";
+                    PurrLogger.LogError(message, this, filePath: RpcLogSource);
+                }
+                RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, true, error);
                 return false;
             }
 
-            if (!IsObserver(player))
+            bool executeHere = player == PlayerID.Server;
+            if (!executeHere)
             {
-                if (!isAwaitable)
-                    PurrLogger.LogError($"Trying to send TargetRPC to player '{player}' which is not observing '{name}'.",
-                        this, filePath: RpcLogSource);
-                RPCModule.TrySendRejection(networkManager, info, signature, requestId, isAwaitable, asServer, RpcError.NotObserver);
-                return false;
+                if (signature.immediate)
+                    module.BatchToTarget(player, data, signature.channel, signature.mtuExceeded, immediate: true);
+                else
+                    Send(player, data, signature.channel, signature.mtuExceeded.AsOverride());
             }
 
-            if (signature.immediate)
-                module.BatchToTarget(player, data, signature.channel, signature.mtuExceeded, immediate: true);
-            else
-                Send<T>(player, data, signature.channel, signature.mtuExceeded.AsOverride());
-            return false;
+            AppendToBufferedRPCs(signature, data, module);
+            return executeHere;
         }
     }
 }

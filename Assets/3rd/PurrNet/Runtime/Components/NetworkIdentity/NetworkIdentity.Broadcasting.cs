@@ -214,9 +214,7 @@ namespace PurrNet
             }
 
             var rules = networkManager.networkRules;
-            bool shouldIgnoreOwnership = rules && rules.ShouldIgnoreRequireOwner();
-
-            if (!shouldIgnoreOwnership && signature.requireOwnership && !isOwner)
+            if (RpcAdmission.RequiresOwner(signature, rules) && !isOwner)
             {
                 if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                     PurrLogger.LogError(
@@ -225,9 +223,7 @@ namespace PurrNet
                 return RpcError.RequireOwnership;
             }
 
-            bool shouldIgnore = rules && rules.ShouldIgnoreRequireServer();
-
-            if (!shouldIgnore && signature.requireServer && !networkManager.isServer)
+            if (!networkManager.isServer && RpcAdmission.RequiresServer(signature, rules))
             {
                 if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
                     PurrLogger.LogError(

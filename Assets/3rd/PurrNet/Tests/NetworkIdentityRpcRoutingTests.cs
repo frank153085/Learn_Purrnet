@@ -50,6 +50,33 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void StaticAndInstanceAdmissionShareRulesButOnlyInstancesRequireAnObserver()
+        {
+            var rules = UnityEngine.ScriptableObject.CreateInstance<NetworkRules>();
+            var root = new UnityEngine.GameObject("RPC admission");
+            root.SetActive(false);
+            try
+            {
+                var identity = root.AddComponent<NetworkIdentity>();
+                var other = new PlayerID(32, false);
+                var signature = new RPCSignature { requireServer = true, requireOwnership = true };
+                Assert.IsTrue(RpcAdmission.RequiresServer(signature, null));
+                Assert.IsTrue(RpcAdmission.RequiresOwner(signature, null));
+                Assert.AreEqual(RpcError.None, RpcAdmission.CheckTarget(other, rules));
+                Assert.AreEqual(RpcError.NotObserver, RpcAdmission.CheckTarget(other, rules, identity));
+                identity.TryAddObserver(other);
+                Assert.AreEqual(RpcError.None, RpcAdmission.CheckTarget(other, rules, identity));
+                Assert.AreEqual(rules.CanTargetServerWithTargetRpc() ? RpcError.None : RpcError.TargetServerNotAllowed,
+                    RpcAdmission.CheckTarget(PlayerID.Server, rules, identity));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(root);
+                UnityEngine.Object.DestroyImmediate(rules);
+            }
+        }
+
+        [Test]
         public void OnlyAnExplicitServerTargetUsesTheHostClient()
         {
             var signature = new RPCSignature { type = RPCType.TargetRPC, targetPlayer = PlayerID.Server };

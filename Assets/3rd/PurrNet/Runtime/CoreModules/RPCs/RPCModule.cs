@@ -248,10 +248,7 @@ namespace PurrNet.Modules
             if (nm.isServer)
                 nm.BeforeServerRpc();
 
-            var rules = nm.networkRules;
-            bool shouldIgnore = rules && rules.ShouldIgnoreRequireServer();
-
-            if (!shouldIgnore && signature.requireServer && !nm.isServer)
+            if (!nm.isServer && RpcAdmission.RequiresServer(signature, nm.networkRules))
             {
                 PurrLogger.LogError(
                     $"Trying to send static RPC '{signature.rpcName}' of type {signature.type} without server.");
@@ -261,6 +258,11 @@ namespace PurrNet.Modules
             if (signature.bufferLast)
                 module.AppendToBufferedRPCs(packet, signature);
 
+            return module.RouteStaticSend(nm, ref packet, ref signature);
+        }
+
+        private RpcError RouteStaticSend(NetworkManager nm, ref StaticRPCPacket packet, ref RPCSignature signature)
+        {
             var route = StaticRpcRouting.Select(in signature, nm.isServer, nm.isClient);
             switch (route)
             {
@@ -269,6 +271,7 @@ namespace PurrNet.Modules
 
                 case StaticRpcRoute.HostClientToServer:
                 case StaticRpcRoute.ToServer:
+                    var module = this;
                     if (route == StaticRpcRoute.HostClientToServer && !nm.TryGetModule(false, out module))
                     {
                         PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", nm);
@@ -281,36 +284,38 @@ namespace PurrNet.Modules
                 case StaticRpcRoute.SingleTarget:
                     // Both RPC kinds use the same direct queue without renting a one-element list.
                     TrackStaticSend(packet, signature);
-                    module.BatchToTarget(signature.targetPlayer.Value, packet, signature.channel,
+                    BatchToTarget(signature.targetPlayer.Value, packet, signature.channel,
                         signature.mtuExceeded, signature.immediate);
                     return RpcError.None;
 
                 case StaticRpcRoute.ObserverGroup:
                 case StaticRpcRoute.AllObservers:
-                {
-                    bool all = route == StaticRpcRoute.AllObservers;
-                    var observers = all ? module._playersManager.players : (IReadOnlyList<PlayerID>)signature.targetPlayerList;
-                    if (all && observers.Count == 0)
-                        return RpcError.NotObserver;
-
-                    var filter = all ? StaticRpcRouting.AllObserversFilter(signature, nm.localPlayer) : default;
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                    if (Statistics.shouldTrack)
-                        TrackStaticObservers(packet, signature, observers, filter);
-#endif
-                    module.BatchToTargets(observers, packet, signature.channel, filter,
-                        signature.mtuExceeded, signature.immediate);
-                    return RpcError.None;
-                }
+                    return SendStaticObservers(packet, signature, route == StaticRpcRoute.AllObservers, nm.localPlayer);
 
                 case StaticRpcRoute.HostServerTarget:
                 case StaticRpcRoute.Targets:
                 case StaticRpcRoute.ForwardTargets:
-                    return module.SendStaticTargets(nm, ref packet, ref signature, route);
+                    return SendStaticTargets(nm, ref packet, ref signature, route);
 
                 default:
                     throw new ArgumentOutOfRangeException(nameof(route));
             }
+        }
+
+        private RpcError SendStaticObservers(in StaticRPCPacket packet, in RPCSignature signature, bool all,
+            PlayerID localPlayer)
+        {
+            var observers = all ? _playersManager.players : (IReadOnlyList<PlayerID>)signature.targetPlayerList;
+            if (all && observers.Count == 0)
+                return RpcError.NotObserver;
+
+            var filter = all ? StaticRpcRouting.AllObserversFilter(signature, localPlayer) : default;
+#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
+            if (Statistics.shouldTrack)
+                TrackStaticObservers(packet, signature, observers, filter);
+#endif
+            BatchToTargets(observers, packet, signature.channel, filter, signature.mtuExceeded, signature.immediate);
+            return RpcError.None;
         }
 
         private RpcError SendStaticTargets(NetworkManager nm, ref StaticRPCPacket packet, ref RPCSignature signature,
@@ -406,9 +411,7 @@ namespace PurrNet.Modules
                 return true;
             }
 
-            bool shouldIgnore = rules && rules.ShouldIgnoreRequireServer();
-
-            if (!shouldIgnore && signature.requireServer)
+            if (RpcAdmission.RequiresServer(signature, rules))
             {
                 if (!isAwaitable)
                     PurrLogger.LogError(
@@ -420,64 +423,61 @@ namespace PurrNet.Modules
 
             switch (signature.type)
             {
-                case RPCType.ServerRPC: throw new InvalidOperationException("ServerRPC should be handled by server.");
-
                 case RPCType.ObserversRPC:
-                {
-                    var playersManager = networkManager.GetModule<PlayersManager>(true);
-                    var finalList = DisposableList<PlayerID>.Create(playersManager.players.Count);
-
-                    for (var i = 0; i < networkManager.players.Count; ++i)
-                    {
-                        var observer = networkManager.players[i];
-
-                        bool ignoreSender = observer == info.sender && (signature.excludeSender || signature.runLocally);
-
-                        if (ignoreSender)
-                            continue;
-
-                        finalList.Add(observer);
-                    }
-
-                    if (signature.immediate && data is StaticRPCPacket immediateStatic)
-                        module.BatchToTargets(finalList, immediateStatic, signature.channel, signature.mtuExceeded, true);
-                    else
-                        playersManager.Send(finalList, data, signature.channel, signature.mtuExceeded.AsOverride());
-                    finalList.Dispose();
-
-                    if (data is StaticRPCPacket staticRpc)
-                        module.AppendToBufferedRPCs(staticRpc, signature);
+                    module.ForwardStaticObservers(in info, in signature, data);
                     return !networkManager.isClient;
-                }
                 case RPCType.TargetRPC:
-                {
-                    var playersManager = networkManager.GetModule<PlayersManager>(true);
-
-                    bool isTargetingServer = data.targetPlayerId == PlayerID.Server;
-                    bool canTargetServer = rules.CanTargetServerWithTargetRpc();
-                    bool shouldExecute = isTargetingServer && canTargetServer;
-
-                    if (isTargetingServer && !canTargetServer)
-                    {
-                        if (!isAwaitable)
-                            PurrLogger.LogError(
-                                $"Trying to send TargetRPC '{signature.rpcName}' to server but `NetworkRules` don't allow for this.");
-                        TrySendRejection(networkManager, info, signature, requestId, isAwaitable, true, RpcError.TargetServerNotAllowed);
-                    }
-                    else if (!isTargetingServer)
-                    {
-                        if (signature.immediate && data is StaticRPCPacket immediateStatic)
-                            module.BatchToTarget(data.targetPlayerId, immediateStatic, signature.channel, signature.mtuExceeded, true);
-                        else
-                            playersManager.Send(data.targetPlayerId, data, signature.channel, signature.mtuExceeded.AsOverride());
-                    }
-
-                    if (data is StaticRPCPacket staticRpc)
-                        module.AppendToBufferedRPCs(staticRpc, signature);
-                    return shouldExecute;
-                }
+                    return module.ForwardStaticTarget(in info, in signature, data, requestId, isAwaitable);
                 default: throw new ArgumentOutOfRangeException(nameof(signature.type));
             }
+        }
+
+        private void ForwardStaticObservers<T>(in RPCInfo info, in RPCSignature signature, T data) where T : struct, IRpc
+        {
+            var players = _playersManager.players;
+            var filter = StaticRpcRouting.AllObserversFilter(signature, info.sender);
+            using var recipients = DisposableList<PlayerID>.Create(players.Count);
+            for (int i = 0; i < players.Count; ++i)
+            {
+                if (!filter.ShouldSkip(players[i]))
+                    recipients.Add(players[i]);
+            }
+
+            if (signature.immediate && data is StaticRPCPacket immediate)
+                BatchToTargets(recipients, immediate, signature.channel, signature.mtuExceeded, true);
+            else
+                _playersManager.Send(recipients, data, signature.channel, signature.mtuExceeded.AsOverride());
+
+            if (data is StaticRPCPacket packet)
+                AppendToBufferedRPCs(packet, signature);
+        }
+
+        private bool ForwardStaticTarget<T>(in RPCInfo info, in RPCSignature signature, T data, uint requestId,
+            bool isAwaitable) where T : struct, IRpc
+        {
+            var target = data.targetPlayerId;
+            var error = RpcAdmission.CheckTarget(target, _manager.networkRules);
+            if (error != RpcError.None)
+            {
+                if (!isAwaitable)
+                    PurrLogger.LogError(
+                        $"Trying to send TargetRPC '{signature.rpcName}' to server but `NetworkRules` don't allow for this.");
+                TrySendRejection(_manager, info, signature, requestId, isAwaitable, true, error);
+                return false;
+            }
+
+            bool executeHere = target == PlayerID.Server;
+            if (!executeHere)
+            {
+                if (signature.immediate && data is StaticRPCPacket immediate)
+                    BatchToTarget(target, immediate, signature.channel, signature.mtuExceeded, true);
+                else
+                    _playersManager.Send(target, data, signature.channel, signature.mtuExceeded.AsOverride());
+            }
+
+            if (data is StaticRPCPacket packet)
+                AppendToBufferedRPCs(packet, signature);
+            return executeHere;
         }
 
         internal static void TrySendRejection(NetworkManager networkManager, RPCInfo info, RPCSignature signature, uint requestId, bool isAwaitable, bool asServer, RpcError error)

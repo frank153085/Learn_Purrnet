@@ -17,6 +17,25 @@ namespace PurrNet.Modules
         ForwardTargets
     }
 
+    // Admission is shared by static, identity and child calls. Caller-specific logging,
+    // rejection replies and buffering are intentionally outside these decisions.
+    internal static class RpcAdmission
+    {
+        public static bool RequiresServer(in RPCSignature signature, NetworkRules rules) =>
+            signature.requireServer && !(rules && rules.ShouldIgnoreRequireServer());
+
+        public static bool RequiresOwner(in RPCSignature signature, NetworkRules rules) =>
+            signature.requireOwnership && !(rules && rules.ShouldIgnoreRequireOwner());
+
+        public static RpcError CheckTarget(PlayerID target, NetworkRules rules, NetworkIdentity identity = null)
+        {
+            if (target == PlayerID.Server)
+                return rules.CanTargetServerWithTargetRpc() ? RpcError.None : RpcError.TargetServerNotAllowed;
+
+            return identity is null || identity.IsObserver(target) ? RpcError.None : RpcError.NotObserver;
+        }
+    }
+
     internal static class StaticRpcRouting
     {
         // Choose a route after validation and buffering. Do not enumerate caller-owned targets here.
