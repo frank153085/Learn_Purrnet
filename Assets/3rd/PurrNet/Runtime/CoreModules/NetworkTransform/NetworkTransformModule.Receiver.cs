@@ -286,7 +286,10 @@ namespace PurrNet.Modules
             {
                 var pending = stream.pendingNacks;
                 if (!pending.TryGetValue(nid, out var queued) || (short)(tick - queued) > 0)
+                {
                     pending[nid] = tick;
+                    stream.nackQueuedSinceSnapshot = true;
+                }
             }
 
             private void FlushNacks(PlayerID sender, NTUnreliableRecvStream stream)
@@ -294,21 +297,36 @@ namespace PurrNet.Modules
                 if (stream.pendingNacks.Count == 0)
                     return;
 
-                var ids = DisposableList<NetworkID>.Create(stream.pendingNacks.Count);
-                var ticks = DisposableList<ushort>.Create(stream.pendingNacks.Count);
+                using var ids = DisposableList<NetworkID>.Create(stream.pendingNacks.Count);
+                using var ticks = DisposableList<ushort>.Create(stream.pendingNacks.Count);
+                var idList = ids.list;
+                var tickList = ticks.list;
                 foreach (var (id, tick) in stream.pendingNacks)
                 {
-                    ids.Add(id);
-                    ticks.Add(tick);
+                    idList.Add(id);
+                    tickList.Add(tick);
                 }
-                stream.pendingNacks.Clear();
 
                 // Reliable: the NACK is the only per-entry correction against packet-granular acks;
                 // losing it while the ack lands wedges a resting object on a phantom baseline.
                 var nack = new NetworkTransformUnreliableNack { scene = _module._scene, ids = ids, ticks = ticks };
+                stream.nackQueuedSinceSnapshot = false;
                 _module._broadcaster.Send(sender, nack, Channel.ReliableUnordered);
-                ids.Dispose();
-                ticks.Dispose();
+
+                // Removing repaired entries during Send only shrinks this snapshot.
+                // Only a new NACK from a synchronous callback needs per-entry checks.
+                if (!stream.nackQueuedSinceSnapshot)
+                {
+                    stream.pendingNacks.Clear();
+                    return;
+                }
+
+                for (int i = 0; i < idList.Count; i++)
+                {
+                    var id = idList[i];
+                    if (stream.pendingNacks.TryGetValue(id, out var tick) && tick == tickList[i])
+                        stream.pendingNacks.Remove(id);
+                }
             }
 
             private void SendStandaloneAck(PlayerID sender, NTUnreliableRecvStream stream)
@@ -322,7 +340,16 @@ namespace PurrNet.Modules
                     seq = header.seq,
                     ackBits = header.ackBits
                 };
-                _module._broadcaster.Send(sender, ack, Channel.Unreliable);
+                try
+                {
+                    _module._broadcaster.Send(sender, ack, Channel.Unreliable);
+                }
+                catch
+                {
+                    if (!stream.retired)
+                        stream.acks.RetryAfterFailure(header);
+                    throw;
+                }
             }
 
             public void FlushAcks()

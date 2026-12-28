@@ -463,50 +463,9 @@ namespace PurrNet.Modules
             rpcModule.SendRejection(info.sender, requestId, error, signature.channel, signature.immediate);
         }
 
-        static readonly Dictionary<StaticGenericKey, MethodInfo> _staticGenericHandlers =
-            new Dictionary<StaticGenericKey, MethodInfo>();
-
         [UsedByIL]
         public static object CallStaticGeneric(RuntimeTypeHandle type, string methodName, GenericRPCHeader rpcHeader)
-        {
-            var targetType = Type.GetTypeFromHandle(type);
-            var key = new StaticGenericKey(type.Value, methodName, rpcHeader.types);
-
-            if (!_staticGenericHandlers.TryGetValue(key, out var gmethod))
-            {
-                var method = targetType.GetMethod(methodName,
-                    BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
-                gmethod = method?.MakeGenericMethod(rpcHeader.types);
-
-                _staticGenericHandlers[key.CloneForStorage()] = gmethod;
-            }
-
-            if (gmethod == null)
-            {
-                PurrLogger.LogError($"Calling generic static RPC failed. Method '{methodName}' not found.");
-                return null;
-            }
-
-            try
-            {
-                var res = gmethod.Invoke(null, rpcHeader.values);
-                PreciseArrayPool<Type>.Return(rpcHeader.types);
-                PreciseArrayPool<object>.Return(rpcHeader.values);
-                return res;
-            }
-            catch (TargetInvocationException e)
-            {
-                var actualException = e.InnerException;
-
-                if (actualException != null)
-                {
-                    PurrLogger.LogException(actualException);
-                    throw BypassLoggingException.instance;
-                }
-
-                throw;
-            }
-        }
+            => GenericRpcDispatch.Invoke(type, null, methodName, rpcHeader);
 
         private void SendAnyChildRPCs(PlayerID player, NetworkIdentity identity)
         {

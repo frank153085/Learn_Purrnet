@@ -27,9 +27,8 @@ namespace PurrNet.Modules
     internal struct OwnershipCallback
     {
         public PlayerID? oldOwner;
-        public PlayerID? newOwner;
+        public NetworkID id;
         public NetworkIdentity identity;
-        public bool isSpawner;
     }
 
     internal struct OwnershipChange : IDisposable
@@ -284,22 +283,28 @@ namespace PurrNet.Modules
             if (_asServer)
                 SendOwnershipSnapshot(player, scene, ownerships);
 
-            NotifyOwnerReconnected(player, scene, ownerships, asServer);
+            NotifyOwnerConnection(player, scene, ownerships, asServer, true);
         }
 
-        private void NotifyOwnerReconnected(PlayerID player, SceneID scene, SceneOwnership ownerships, bool asServer)
+        private void NotifyOwnerConnection(PlayerID player, SceneID scene, SceneOwnership ownerships, bool asServer,
+            bool connected)
         {
             var owned = ownerships.TryGetOwnedObjects(player);
             if (owned.Count == 0)
                 return;
 
-            // Reconnect callbacks can grant or transfer ownership. New grants
-            // are not reconnects and transferred identities must keep their new owner state.
+            // Earlier callbacks can grant or transfer ownership. A stale disconnect
+            // would clear the connected flag of the new owner, and vice versa.
             using var snapshot = DisposableList<NetworkID>.Create(owned);
             foreach (var id in snapshot)
             {
-                if (_hierarchy.TryGetIdentity(scene, id, out var identity) && identity.GetOwner(asServer) == player)
+                if (!_hierarchy.TryGetIdentity(scene, id, out var identity) || identity.GetOwner(asServer) != player)
+                    continue;
+
+                if (connected)
                     identity.TriggerOnOwnerReconnected(player, asServer);
+                else
+                    identity.TriggerOnOwnerDisconnected(player);
             }
         }
 
@@ -321,28 +326,11 @@ namespace PurrNet.Modules
 
         private void OnPlayerLeft(PlayerID player, bool asServer)
         {
-
             if (asServer)
                 return;
 
             foreach (var (scene, ownerships) in _sceneOwnerships)
-            {
-                var owned = ownerships.TryGetOwnedObjects(player);
-                if (owned.Count == 0)
-                    continue;
-
-                var ownedCache = ListPool<NetworkID>.Instantiate();
-                ownedCache.AddRange(owned);
-
-                for (var i = 0; i < ownedCache.Count; i++)
-                {
-                    var id = ownedCache[i];
-                    if (_hierarchy.TryGetIdentity(scene, id, out var identity))
-                        identity.TriggerOnOwnerDisconnected(player);
-                }
-
-                ListPool<NetworkID>.Destroy(ownedCache);
-            }
+                NotifyOwnerConnection(player, scene, ownerships, asServer, false);
         }
 
         private void OnPlayerJoined(PlayerID player, bool isReconnect, bool asServer)
@@ -351,26 +339,14 @@ namespace PurrNet.Modules
                 return;
 
             foreach (var (scene, ownerships) in _sceneOwnerships)
-                NotifyOwnerReconnected(player, scene, ownerships, false);
+                NotifyOwnerConnection(player, scene, ownerships, asServer, true);
         }
 
         private void OnPlayerUnloadedScene(PlayerID player, SceneID scene, bool asServer)
         {
             if (!_sceneOwnerships.TryGetValue(scene, out var ownerships)) return;
 
-            var preOwned = ownerships.TryGetOwnedObjects(player);
-            var ownedCache = ListPool<NetworkID>.Instantiate();
-            ownedCache.AddRange(preOwned);
-
-            for (var i = 0; i < ownedCache.Count; i++)
-            {
-                var id = ownedCache[i];
-                if (_hierarchy.TryGetIdentity(scene, id, out var identity))
-                    identity.TriggerOnOwnerDisconnected(player);
-            }
-
-            ListPool<NetworkID>.Destroy(ownedCache);
-
+            NotifyOwnerConnection(player, scene, ownerships, asServer, false);
             OnOwnerDisconnect(player, scene, ownerships, asServer);
         }
 
@@ -546,63 +522,62 @@ namespace PurrNet.Modules
             _sceneOwnerships.Remove(scene);
         }
 
-        public void GiveOwnership(NetworkIdentity nid, PlayerID player, bool? propagateToChildren = null,
-            bool? overrideExistingOwners = null, bool silent = false, bool isSpawner = false)
+        private bool TryPrepareGrant(NetworkIdentity nid, PlayerID player, bool silent, out SceneOwnership module)
         {
+            module = null;
             if (!nid)
-                return;
+                return false;
 
             if (!nid.id.HasValue)
             {
                 if (!silent)
                     PurrLogger.LogError(
                         $"Failed to give ownership of '{nid.gameObject.name}' to {player} because it isn't spawned.");
-                return;
+                return false;
             }
 
-            bool hadOwnerPreviously = nid.HasOwner(_asServer);
+            var owner = nid.GetOwner(_asServer);
+            if (owner == player)
+                return false;
 
-            switch (hadOwnerPreviously)
-            {
-                case true when nid.GetOwner(_asServer) == player:
-                {
-                    return;
-                }
-                case true when !nid.HasTransferOwnershipAuthority(_asServer):
-                case false when !nid.HasGiveOwnershipAuthority(_asServer):
-                {
-                    if (!silent)
-                        PurrLogger.LogError(
-                            $"Failed to give ownership of '{nid.gameObject.name}' to {player} because of missing authority.");
-                    return;
-                }
-            }
-
-            /*if (hadOwnerPreviously)
-                RemoveOwnership(nid);*/
-
-            if (!_sceneOwnerships.TryGetValue(nid.sceneId, out var module))
+            bool authorized = owner.HasValue
+                ? nid.HasTransferOwnershipAuthority(_asServer)
+                : nid.HasGiveOwnershipAuthority(_asServer);
+            if (!authorized)
             {
                 if (!silent)
                     PurrLogger.LogError(
-                        $"No ownership module avaible for scene {nid.sceneId} '{nid.gameObject.scene.name}'");
-                return;
+                        $"Failed to give ownership of '{nid.gameObject.name}' to {player} because of missing authority.");
+                return false;
             }
 
+            if (_sceneOwnerships.TryGetValue(nid.sceneId, out module))
+                return true;
+
+            if (!silent)
+                PurrLogger.LogError(
+                    $"No ownership module avaible for scene {nid.sceneId} '{nid.gameObject.scene.name}'");
+            return false;
+        }
+
+        public void GiveOwnership(NetworkIdentity nid, PlayerID player, bool? propagateToChildren = null,
+            bool? overrideExistingOwners = null, bool silent = false, bool isSpawner = false)
+        {
+            if (!TryPrepareGrant(nid, player, silent, out var module))
+                return;
+
             var shouldOverride = overrideExistingOwners ?? nid.ShouldOverrideExistingOwnership(_asServer);
-            var affectedIds = ListPool<NetworkIdentity>.Instantiate();
-            GetAllChildrenOrSelf(nid, affectedIds, propagateToChildren);
+            using var affected = DisposableList<NetworkIdentity>.Create();
+            GetAllChildrenOrSelf(nid, affected.list, propagateToChildren);
+            using var ids = DisposableList<NetworkID>.Create();
+            using var callbacks = DisposableList<OwnershipCallback>.Create();
 
-            using var _idsCache = DisposableList<NetworkID>.Create();
-            var callbacks = ListPool<OwnershipCallback>.Instantiate();
-
-            for (var i = 0; i < affectedIds.Count; i++)
+            foreach (var identity in affected)
             {
-                var identity = affectedIds[i];
-
                 if (!identity.id.HasValue) continue;
 
-                if (identity.HasOwner(_asServer))
+                var oldOwner = identity.GetOwner(_asServer);
+                if (oldOwner.HasValue)
                 {
                     if (!shouldOverride)
                         continue;
@@ -616,62 +591,41 @@ namespace PurrNet.Modules
                     }
                 }
 
-                var oldOwner = identity.GetOwner(_asServer);
-
-                bool addedCb = module.GiveOwnership(identity, player);
-                if (addedCb)
+                if (module.GiveOwnership(identity, player))
                 {
                     callbacks.Add(new OwnershipCallback
                     {
                         oldOwner = oldOwner,
-                        newOwner = player,
-                        identity = identity,
-                        isSpawner = isSpawner
+                        id = identity.id.Value,
+                        identity = identity
                     });
                 }
-                _idsCache.Add(identity.id.Value);
+                ids.Add(identity.id.Value);
             }
 
-            if (_idsCache.Count == 0)
+            if (ids.Count == 0)
             {
                 if (!silent)
                     PurrLogger.LogError(
                         $"Failed to give ownership of '{nid.gameObject.name}' to {player} because no identities were affected.");
-
-                ListPool<NetworkIdentity>.Destroy(affectedIds);
                 return;
             }
 
-            var data = new OwnershipChange
+            SendOwnershipChange(module, new OwnershipChange
             {
                 sceneId = nid.sceneId,
-                identities = _idsCache,
+                identities = ids,
                 isAdding = true,
                 player = player,
                 isSpawner = isSpawner
-            };
+            });
 
-            _manager.FlushBatchedRPCs();
-
-            if (_asServer)
+            // A parent's callback may already have transferred or despawned a child.
+            foreach (var info in callbacks)
             {
-                if (_scenePlayers.TryGetPlayersInScene(nid.sceneId, out var players))
-                    _playersManager.Send(players, data);
+                if (info.identity && info.identity.id == info.id && info.identity.GetOwner(_asServer) == player)
+                    info.identity.TriggerOnOwnerChanged(info.oldOwner, player, _asServer, isSpawner);
             }
-            else
-            {
-                _playersManager.SendToServer(data);
-            }
-
-            for (var i = 0; i < callbacks.Count; i++)
-            {
-                var info = callbacks[i];
-                if (info.identity)
-                    info.identity.TriggerOnOwnerChanged(info.oldOwner, info.newOwner, _asServer, info.isSpawner);
-            }
-
-            ListPool<OwnershipCallback>.Destroy(callbacks);
-            ListPool<NetworkIdentity>.Destroy(affectedIds);
         }
 
         /// <summary>
@@ -704,158 +658,105 @@ namespace PurrNet.Modules
         /// <summary>
         /// Clears all ownerships of the given identity and its children.
         /// </summary>
-        public void ClearOwnerships(NetworkIdentity id, bool supressErrorMessages = false)
-        {
-            if (!id.id.HasValue)
-            {
-                PurrLogger.LogError($"Failed to remove ownership of '{id.gameObject.name}' because it isn't spawned.");
-                return;
-            }
-
-            if (!id.HasOwner(_asServer))
-                return;
-
-            if (!id.HasTransferOwnershipAuthority(_asServer))
-            {
-                PurrLogger.LogError(
-                    $"Failed to remove ownership of '{id.gameObject.name}' because of missing authority.");
-                return;
-            }
-
-            if (!_sceneOwnerships.TryGetValue(id.sceneId, out var module))
-            {
-                PurrLogger.LogError($"No ownership module avaible for scene {id.sceneId} '{id.gameObject.scene.name}'");
-                return;
-            }
-
-            var children = ListPool<NetworkIdentity>.Instantiate();
-            GetAllChildrenOrSelf(id, children, true);
-
-            using var _idsCache = DisposableList<NetworkID>.Create();
-
-            for (var i = 0; i < children.Count; i++)
-            {
-                var identity = children[i];
-
-                if (!identity.id.HasValue) continue;
-                if (!identity.HasOwner(_asServer)) continue;
-                if (!identity.HasTransferOwnershipAuthority(_asServer))
-                {
-                    if (!supressErrorMessages)
-                        PurrLogger.LogError(
-                            $"Failed to override ownership of '{identity.gameObject.name}' because of missing authority.");
-                    continue;
-                }
-
-                _idsCache.Add(identity.id.Value);
-
-                var oldOwner = identity.GetOwner(_asServer);
-
-                if (module.RemoveOwnership(identity))
-                    identity.TriggerOnOwnerChanged(oldOwner, null, _asServer, false);
-            }
-
-            var data = new OwnershipChange
-            {
-                sceneId = id.sceneId,
-                identities = _idsCache,
-                isAdding = false,
-                player = default
-            };
-
-            _manager.FlushBatchedRPCs();
-
-            if (_asServer)
-            {
-                if (_scenePlayers.TryGetPlayersInScene(id.sceneId, out var players))
-                    _playersManager.Send(players, data);
-            }
-            else _playersManager.SendToServer(data);
-
-            ListPool<NetworkIdentity>.Destroy(children);
-        }
+        public void ClearOwnerships(NetworkIdentity id, bool supressErrorMessages = false) =>
+            RemoveOwnerships(id, true, clearAll: true, supressErrorMessages);
 
         /// <summary>
         /// Only removes ownership for the existing owner.
         /// This won't remove ownership of children with different owners.
         /// </summary>
         public void RemoveOwnership(NetworkIdentity id, bool? propagateToChildren = null,
-            bool supressErrorMessages = false)
+            bool supressErrorMessages = false) =>
+            RemoveOwnerships(id, propagateToChildren, clearAll: false, supressErrorMessages);
+
+        private void RemoveOwnerships(NetworkIdentity id, bool? propagateToChildren, bool clearAll,
+            bool suppressErrorMessages)
         {
+            // ClearOwnerships only suppresses errors on children, as before.
+            bool reportRootErrors = clearAll || !suppressErrorMessages;
             if (!id.id.HasValue)
             {
-                if (!supressErrorMessages)
+                if (reportRootErrors)
                     PurrLogger.LogError(
                         $"Failed to remove ownership of '{id.gameObject.name}' because it isn't spawned.");
                 return;
             }
 
-            if (!id.HasOwner(_asServer))
+            var originalOwner = id.GetOwner(_asServer);
+            if (!originalOwner.HasValue)
                 return;
 
             if (!id.HasTransferOwnershipAuthority(_asServer))
             {
-                if (!supressErrorMessages)
+                if (reportRootErrors)
                     PurrLogger.LogError(
                         $"Failed to remove ownership of '{id.gameObject.name}' because of missing authority.");
                 return;
             }
 
-            if (!_sceneOwnerships.TryGetValue(id.sceneId, out var module))
+            var scene = id.sceneId;
+            if (!_sceneOwnerships.TryGetValue(scene, out var module))
             {
-                if (!supressErrorMessages)
+                if (reportRootErrors)
                     PurrLogger.LogError(
                         $"No ownership module avaible for scene {id.sceneId} '{id.gameObject.scene.name}'");
                 return;
             }
 
-            var originalOwner = id.GetOwner(_asServer).Value;
-            var children = ListPool<NetworkIdentity>.Instantiate();
-            GetAllChildrenOrSelf(id, children, propagateToChildren);
+            RemoveOwnerships(id, module, propagateToChildren, clearAll ? null : originalOwner, suppressErrorMessages);
+        }
 
-            using var _idsCache = DisposableList<NetworkID>.Create();
-
-            for (var i = 0; i < children.Count; i++)
+        private void RemoveOwnerships(NetworkIdentity root, SceneOwnership module, bool? propagateToChildren,
+            PlayerID? onlyOwner, bool suppressErrorMessages)
+        {
+            var scene = root.sceneId;
+            using var children = DisposableList<NetworkIdentity>.Create();
+            GetAllChildrenOrSelf(root, children.list, propagateToChildren);
+            using var removed = DisposableList<NetworkID>.Create();
+            foreach (var identity in children)
             {
-                var identity = children[i];
-
-                if (!identity.id.HasValue) continue;
-                if (!module.TryGetOwner(identity, out var player) || player != originalOwner) continue;
+                if (!identity || !identity.id.HasValue) continue;
+                var oldOwner = identity.GetOwner(_asServer);
+                if (!oldOwner.HasValue) continue;
+                if (onlyOwner.HasValue && (!module.TryGetOwner(identity, out var owner) || owner != onlyOwner)) continue;
                 if (!identity.HasTransferOwnershipAuthority(_asServer))
                 {
-                    if (!supressErrorMessages)
+                    if (!suppressErrorMessages)
                         PurrLogger.LogError(
                             $"Failed to override ownership of '{identity.gameObject.name}' because of missing authority.");
                     continue;
                 }
 
-                var oldOwner = identity.GetOwner(_asServer);
-
                 if (module.RemoveOwnership(identity))
                 {
+                    removed.Add(identity.id.Value);
                     identity.TriggerOnOwnerChanged(oldOwner, null, _asServer, false);
-                    _idsCache.Add(identity.id.Value);
                 }
             }
 
-            var data = new OwnershipChange
-            {
-                sceneId = id.sceneId,
-                identities = _idsCache,
-                isAdding = false,
-                player = default
-            };
+            SendOwnershipChange(module, new OwnershipChange { sceneId = scene, identities = removed, isAdding = false });
+        }
 
+        private void SendOwnershipChange(SceneOwnership module, OwnershipChange data)
+        {
             _manager.FlushBatchedRPCs();
+
+            if (!_sceneOwnerships.TryGetValue(data.sceneId, out var current) || current != module)
+                return;
+
+            // Each removal callback runs immediately. A later one can regrant
+            // an earlier identity and send that grant before this batch leaves.
+            if (!data.isAdding)
+                module.ExcludeReassigned(data.identities.list);
+            if (data.identities.Count == 0)
+                return;
 
             if (_asServer)
             {
-                if (_scenePlayers.TryGetPlayersInScene(id.sceneId, out var players))
+                if (_scenePlayers.TryGetPlayersInScene(data.sceneId, out var players))
                     _playersManager.Send(players, data);
             }
             else _playersManager.SendToServer(data);
-
-            ListPool<NetworkIdentity>.Destroy(children);
         }
 
         public bool TryGetOwner(NetworkIdentity id, out PlayerID player)

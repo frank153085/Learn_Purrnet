@@ -342,44 +342,7 @@ namespace PurrNet
 
         [UsedByIL]
         protected object CallGeneric(string methodName, GenericRPCHeader rpcHeader)
-        {
-            var key = new NetworkIdentity.InstanceGenericKey(methodName, GetType(), rpcHeader.types);
-
-            if (!NetworkIdentity.genericMethods.TryGetValue(key, out var gmethod))
-            {
-                var method = GetType().GetMethod(methodName,
-                    BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
-                gmethod = method?.MakeGenericMethod(rpcHeader.types);
-
-                NetworkIdentity.genericMethods.Add(key.CloneForStorage(), gmethod);
-            }
-
-            if (gmethod == null)
-            {
-                PurrLogger.LogError($"Calling generic RPC failed. Method '{methodName}' not found.");
-                return null;
-            }
-
-            try
-            {
-                var res = gmethod.Invoke(this, rpcHeader.values);
-                PreciseArrayPool<Type>.Return(rpcHeader.types);
-                PreciseArrayPool<object>.Return(rpcHeader.values);
-                return res;
-            }
-            catch (TargetInvocationException e)
-            {
-                var actualException = e.InnerException;
-
-                if (actualException != null)
-                {
-                    PurrLogger.LogException(actualException);
-                    throw BypassLoggingException.instance;
-                }
-
-                throw;
-            }
-        }
+            => GenericRpcDispatch.Invoke(GetType().TypeHandle, this, methodName, rpcHeader);
 
         [UsedByIL]
         protected ChildRPCPacket BuildRPC(int rpcId, BitPacker data)

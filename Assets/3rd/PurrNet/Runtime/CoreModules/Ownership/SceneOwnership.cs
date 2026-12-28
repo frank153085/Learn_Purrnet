@@ -91,6 +91,18 @@ namespace PurrNet.Modules
             return true;
         }
 
+        internal void ExcludeReassigned(List<NetworkID> removed)
+        {
+            var retained = 0;
+            for (int i = 0; i < removed.Count; i++)
+            {
+                var id = removed[i];
+                if (!_owners.ContainsKey(id))
+                    removed[retained++] = id;
+            }
+            removed.RemoveRange(retained, removed.Count - retained);
+        }
+
         public bool RemoveOwnership(NetworkIdentity identity)
         {
             if (identity.id.HasValue && _owners.Remove(identity.id.Value, out var oldOwner))

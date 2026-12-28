@@ -328,6 +328,193 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator OwnershipReentryDuringSceneUnloadKeepsTheNewOwnerConnected() =>
+            TransferDuringDisconnect(true);
+
+        [UnityTest]
+        public IEnumerator OwnershipReentryDuringClientDepartureSkipsTransferredObjects() =>
+            TransferDuringDisconnect(false);
+
+        private IEnumerator TransferDuringDisconnect(bool server)
+        {
+            var players = _manager.GetModule<PlayersManager>(true);
+            var client = _manager.GetModule<PlayersManager>(false);
+            var scenes = _manager.GetModule<ScenePlayersModule>(true);
+            var ownership = _manager.GetModule<GlobalOwnershipModule>(server);
+            Assert.IsTrue(_manager.GetModule<HierarchyFactory>(server).TryGetHierarchy(_scene, out var hierarchy));
+            var bot = players.CreateBot();
+            var local = _manager.localPlayer;
+            var second = CreateProbe("Second disconnect");
+            var third = CreateProbe("Third disconnect");
+            var probes = new[] { _root, second, third };
+            var disconnected = new List<NetworkIdentity>();
+            NetworkIdentity transferred = null;
+
+            try
+            {
+                yield return WaitFor(() => client.IsValidPlayer(bot), "bot join");
+                for (int i = 0; i < probes.Length; i++)
+                {
+                    var probe = probes[i];
+                    hierarchy.ManualEarlySpawn(probe, new NetworkID(RootId, (ulong)i));
+                    if (!server) hierarchy.ManualSetOwner(probe, bot);
+                    hierarchy.ManualFinalizeSpawn(probe);
+                    if (server) ownership.GiveOwnership(probe, bot);
+
+                    probe.onPhase = (phase, _) =>
+                    {
+                        if (phase != "disconnect") return;
+                        disconnected.Add(probe);
+                        if (disconnected.Count != 1) return;
+                        transferred = probe == _root ? second : _root;
+                        if (server)
+                            ownership.GiveOwnership(transferred, local, false, true);
+                        else
+                            ownership.ApplyManualOwner(transferred, local);
+                    };
+                }
+
+                if (server)
+                    scenes.RemovePlayerFromScene(bot, _scene);
+                else
+                {
+                    players.KickPlayer(bot);
+                    yield return WaitFor(() => !client.IsValidPlayer(bot), "bot departure");
+                }
+
+                Assert.NotNull(transferred);
+                Assert.AreEqual(local, transferred.GetOwner(server));
+                Assert.IsTrue(ownership.TryGetOwner(transferred, out var owner));
+                Assert.AreEqual(local, owner);
+                if (server) Assert.IsTrue(transferred.hasConnectedOwner);
+                CollectionAssert.DoesNotContain(disconnected, transferred);
+                CollectionAssert.AllItemsAreUnique(disconnected);
+                Assert.AreEqual(2, disconnected.Count);
+            }
+            finally
+            {
+                foreach (var probe in probes)
+                {
+                    probe.onPhase = null;
+                    if (probe.isSpawned)
+                        hierarchy.ManualDespawn(probe);
+                }
+                Object.DestroyImmediate(second.gameObject);
+                Object.DestroyImmediate(third.gameObject);
+                if (players.IsValidPlayer(bot))
+                    players.KickPlayer(bot);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator OwnershipReentryDuringBatchGrantSkipsSupersededChildCallbacks()
+        {
+            var child = CreateProbe("Transferred child");
+            child.transform.SetParent(_root.transform);
+            _root.RecalculateDirectChildren();
+            _server.ManualEarlySpawn(_root, RootId);
+            _server.ManualEarlySpawn(child, new NetworkID(7102));
+            try
+            {
+                _server.ManualFinalizeSpawn(_root);
+                _server.ManualFinalizeSpawn(child);
+                var ownership = _manager.GetModule<GlobalOwnershipModule>(true);
+                var local = _manager.localPlayer;
+                var seen = new List<(PlayerID? from, PlayerID? to, PlayerID? current)>();
+                child.onChange = (before, after, server) =>
+                {
+                    if (server) seen.Add((before, after, child.GetOwner(true)));
+                };
+                _root.onChange = (_, _, server) =>
+                {
+                    if (server) ownership.GiveOwnership(child, local, false, true);
+                };
+
+                ownership.GiveOwnership(_root, Remote, true, true);
+                Assert.AreEqual(Remote, _root.GetOwner(true));
+                Assert.AreEqual(local, child.GetOwner(true));
+                Assert.IsTrue(child.hasConnectedOwner);
+                CollectionAssert.AreEqual(new (PlayerID?, PlayerID?, PlayerID?)[] { (Remote, local, local) }, seen);
+            }
+            finally
+            {
+                _root.onChange = null;
+                child.onChange = null;
+                _server.ManualDespawn(child);
+                _server.ManualDespawn(_root);
+            }
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator OwnershipReentryDuringRemovalKeepsTheClientsNewGrant() =>
+            RegrantWhileRemoving(false);
+
+        [UnityTest]
+        public IEnumerator OwnershipReentryDuringClearKeepsTheClientsNewGrant() =>
+            RegrantWhileRemoving(true);
+
+        private IEnumerator RegrantWhileRemoving(bool clear)
+        {
+            Assert.IsTrue(_manager.GetModule<HierarchyFactory>(false).TryGetHierarchy(_scene, out var client));
+            var ownership = _manager.GetModule<GlobalOwnershipModule>(true);
+            var receiver = _manager.GetModule<PlayersManager>(false);
+            var sender = _manager.GetModule<PlayersManager>(true);
+            var local = _manager.localPlayer;
+            var child = CreateProbe("Regrant on removal");
+            child.transform.SetParent(_root.transform);
+            _root.RecalculateDirectChildren();
+            var clientRoot = CreateProbe("Client grant");
+            var clientChild = CreateProbe("Client removal");
+            var childId = new NetworkID(7102);
+            bool delivered = false;
+            void AfterRemoval(PlayerID _, int marker, bool __) => delivered = marker == 7102;
+
+            try
+            {
+                _server.ManualEarlySpawn(_root, RootId);
+                _server.ManualEarlySpawn(child, childId);
+                _server.ManualFinalizeSpawn(_root);
+                _server.ManualFinalizeSpawn(child);
+                client.ManualEarlySpawn(clientRoot, RootId);
+                client.ManualEarlySpawn(clientChild, childId);
+                client.ManualFinalizeSpawn(clientRoot);
+                client.ManualFinalizeSpawn(clientChild);
+                ownership.GiveOwnership(_root, Remote, true, true);
+                yield return WaitFor(() => clientChild.GetOwner(false) == Remote && clientRoot.GetOwner(false) == Remote,
+                    "initial client grant");
+
+                child.onChange = (_, next, server) =>
+                {
+                    if (server && !next.HasValue)
+                        ownership.GiveOwnership(_root, local, false, true);
+                };
+                receiver.Subscribe<int>(AfterRemoval);
+                if (clear) ownership.ClearOwnerships(_root);
+                else ownership.RemoveOwnership(_root, true);
+
+                // The ordered marker comes after both the nested grant and the outer removal.
+                sender.Send(local, 7102);
+                yield return WaitFor(() => delivered, "ownership removal marker");
+                Assert.AreEqual(local, _root.GetOwner(true));
+                Assert.IsNull(child.GetOwner(true));
+                Assert.IsNull(clientChild.GetOwner(false));
+                Assert.AreEqual(local, clientRoot.GetOwner(false));
+            }
+            finally
+            {
+                receiver.Unsubscribe<int>(AfterRemoval);
+                child.onChange = null;
+                if (clientChild.isSpawned) client.ManualDespawn(clientChild);
+                if (clientRoot.isSpawned) client.ManualDespawn(clientRoot);
+                if (child.isSpawned) _server.ManualDespawn(child);
+                if (_root.isSpawned) _server.ManualDespawn(_root);
+                Object.DestroyImmediate(clientChild.gameObject);
+                Object.DestroyImmediate(clientRoot.gameObject);
+            }
+        }
+
+        [UnityTest]
         public IEnumerator BatchGrantAndTransferUpdateBothIndexesBeforeFirstCallbackButRemovalIsPerIdentity()
         {
             var childObject = new GameObject("Ownership child");

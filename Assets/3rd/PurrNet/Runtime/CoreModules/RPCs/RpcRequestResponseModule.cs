@@ -1,9 +1,9 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using PurrNet.Logging;
 using PurrNet.Packing;
+using PurrNet.Pooling;
 using PurrNet.Transports;
 using UnityEngine;
 using Channel = PurrNet.Transports.Channel;
@@ -123,7 +123,7 @@ namespace PurrNet.Modules
     }
 
     [PackerDependencies]
-    public class RpcRequestResponseModule : INetworkModule, IFixedUpdate, IPromoteToServerModule, IConnectionStateListener
+    public partial class RpcRequestResponseModule : INetworkModule, IFixedUpdate, IPromoteToServerModule, IConnectionStateListener
     {
         private readonly NetworkManager _manager;
         private readonly PlayersManager _playersManager;
@@ -141,6 +141,7 @@ namespace PurrNet.Modules
 
         public void PromoteToServerModule()
         {
+            EndSession();
             _asServer = true;
             _sessionEnded = false;
         }
@@ -185,14 +186,15 @@ namespace PurrNet.Modules
                 return;
 
             _sessionEnded = true;
+            InvalidateReplies();
             if (_requests.Count == 0)
                 return;
 
             // Completions can run user code synchronously, including another disconnect,
             // a late response, or a reconnect that reuses this module during migration.
-            var pending = _requests.ToArray();
+            using var pending = DisposableList<RpcRequest>.Create(_requests);
             _requests.Clear();
-            foreach (var request in pending)
+            foreach (var request in pending.list)
                 FailDisconnected(request);
         }
 
@@ -212,16 +214,60 @@ namespace PurrNet.Modules
 
         private void OnPlayerLeft(PlayerID player, bool asServer)
         {
+            InvalidateReplies(player);
+            if (player.isServer || _requests.Count == 0)
+                return;
+
+            // A synchronous continuation may start the next login or process a timeout.
+            // Detach the entire old batch first, preserving the order of both groups.
+            List<RpcRequest> leaving = null;
+            int keep = 0;
             for (int i = 0; i < _requests.Count; i++)
             {
                 var request = _requests[i];
-                if (!request.target.HasValue || request.target.Value.isServer || request.target.Value != player)
+                if (request.target == player)
+                    (leaving ??= ListPool<RpcRequest>.Instantiate()).Add(request);
+                else
+                {
+                    if (keep != i)
+                        _requests[keep] = request;
+                    keep++;
+                }
+            }
+
+            if (leaving == null)
+                return;
+
+            _requests.RemoveRange(keep, leaving.Count);
+            try
+            {
+                foreach (var request in leaving)
+                    FailDisconnected(request);
+            }
+            finally
+            {
+                ListPool<RpcRequest>.Destroy(leaving);
+            }
+        }
+
+        // Responses and rejections must match exactly the same sender and consume the request once.
+        private bool TryTakeRequest(uint id, PlayerID connection, PlayerID? sender, out RpcRequest request)
+        {
+            var actualSender = sender ?? connection;
+            for (int i = 0; i < _requests.Count; i++)
+            {
+                var candidate = _requests[i];
+                if (candidate.id != id || (candidate.target.HasValue && candidate.target != actualSender &&
+                                          (sender.HasValue || !candidate.target.Value.isServer)))
                     continue;
 
                 _requests.RemoveAt(i);
-                i--;
-                FailDisconnected(request);
+                request = candidate;
+                return true;
             }
+
+            request = default;
+            return false;
         }
 
         private void OnRpcResponse(PlayerID conn, RpcResponse data, bool asServer)
@@ -249,32 +295,30 @@ namespace PurrNet.Modules
                     break;
             }
 
-            var actualSender = data.sender ?? conn;
+            CompleteResponse(data.id, conn, data.sender, data.data);
+        }
 
-            for (int i = 0; i < _requests.Count; i++)
+        private void CompleteResponse(uint id, PlayerID connection, PlayerID? sender, ByteData data,
+            BitPacker localStream = null)
+        {
+            if (!TryTakeRequest(id, connection, sender, out var request))
+                return;
+
+            try
             {
-                var request = _requests[i];
-                if (request.id == data.id && (!request.target.HasValue || request.target == actualSender ||
-                                              !data.sender.HasValue && request.target.Value.isServer))
-                {
-                    _requests.RemoveAt(i);
-
-                    try
-                    {
-                        using var stream = RPCModule.AllocStream(false);
-                        stream.WriteBytes(data.data);
-                        stream.ResetPositionAndMode(true);
-
-                        request.completer.Respond(stream);
-                    }
-                    catch (Exception e)
-                    {
-                        PurrLogger.LogError($"Error while processing RPC response: {e}");
-                        request.completer.Fail(e);
-                    }
-
-                    break;
-                }
+                // A loopback caller still owns its encoded result. Decode in place and let
+                // that caller return it to the pool, even if the request continuation throws.
+                using var rented = localStream == null ? RPCModule.AllocStream(false) : null;
+                var stream = localStream ?? rented;
+                if (rented != null)
+                    rented.WriteBytes(data);
+                stream.ResetPositionAndMode(true);
+                request.completer.Respond(stream);
+            }
+            catch (Exception e)
+            {
+                PurrLogger.LogError($"Error while processing RPC response: {e}");
+                request.completer.Fail(e);
             }
         }
 
@@ -303,27 +347,16 @@ namespace PurrNet.Modules
                     break;
             }
 
-            var actualSender = data.sender ?? conn;
+            if (!TryTakeRequest(data.id, conn, data.sender, out var request))
+                return;
 
-            for (int i = 0; i < _requests.Count; i++)
+            try
             {
-                var request = _requests[i];
-                if (request.id == data.id && (!request.target.HasValue || request.target == actualSender ||
-                                              !data.sender.HasValue && request.target.Value.isServer))
-                {
-                    _requests.RemoveAt(i);
-
-                    try
-                    {
-                        request.completer.Fail(new RpcRejectedException(data.error));
-                    }
-                    catch (Exception e)
-                    {
-                        PurrLogger.LogError($"Error while processing RPC rejection: {e}");
-                    }
-
-                    break;
-                }
+                request.completer.Fail(new RpcRejectedException(data.error));
+            }
+            catch (Exception e)
+            {
+                PurrLogger.LogError($"Error while processing RPC rejection: {e}");
             }
         }
 
@@ -339,9 +372,9 @@ namespace PurrNet.Modules
 
             if (_asServer)
             {
-                if (originalSender.isServer || _manager.isHost && originalSender == _manager.localPlayer)
+                if (originalSender.isServer)
                 {
-                    OnRpcRejection(_manager.localPlayer, rejection, true);
+                    OnRpcRejection(PlayerID.Server, rejection, true);
                     return;
                 }
 
@@ -352,7 +385,8 @@ namespace PurrNet.Modules
                 return;
             }
 
-            rejection.forward = originalSender;
+            if (!originalSender.isServer)
+                rejection.forward = originalSender;
 
             if (immediate)
                 SendImmediateRejection(null, rejection, channel);
@@ -373,93 +407,61 @@ namespace PurrNet.Modules
                 rpcModule.MarkImmediateContentPending();
         }
 
+        private static bool TryResolveStaticRequest(RPCType rpcType, ref PlayerID? target,
+            out RpcRequestResponseModule module, out InvalidOperationException error)
+        {
+            var manager = NetworkManager.main;
+            if (!manager)
+            {
+                module = null;
+                error = new InvalidOperationException(
+                    "NetworkManager is not initialized. Make sure you have a NetworkManager active.");
+                return false;
+            }
+
+            bool asServer = NetworkIdentityRpcRouting.RequestAsServer(rpcType, manager.isClient, manager.isServer);
+            if (!manager.TryGetModule(asServer, out module))
+            {
+                error = new InvalidOperationException("RpcRequestResponseModule is not initialized.");
+                return false;
+            }
+
+            if (rpcType == RPCType.ServerRPC)
+                target = PlayerID.Server;
+            error = null;
+            return true;
+        }
+
         [UsedByIL]
         public static Task GetNextIdStatic(PlayerID? target, RPCType rpcType, float timeout, out RpcRequest request)
         {
-            var networkManager = NetworkManager.main;
             request = default;
+            if (!TryResolveStaticRequest(rpcType, ref target, out var module, out var error))
+                return Task.FromException(error);
 
-            if (!networkManager)
-            {
-                return Task.FromException(new InvalidOperationException(
-                    "NetworkManager is not initialized. Make sure you have a NetworkManager active."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule(out RpcRequestResponseModule rpcModule, asServer))
-            {
-                return Task.FromException(new InvalidOperationException(
-                    "RpcRequestResponseModule is not initialized.."));
-            }
-
-            return rpcModule.GetNextId(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextId(target, timeout, out request);
         }
 
         [UsedByIL]
         public static Task<T> GetNextIdStatic<T>(PlayerID? target, RPCType rpcType, float timeout,
             out RpcRequest request)
         {
-            var networkManager = NetworkManager.main;
             request = default;
+            if (!TryResolveStaticRequest(rpcType, ref target, out var module, out var error))
+                return Task.FromException<T>(error);
 
-            if (!networkManager)
-            {
-                return Task.FromException<T>(new InvalidOperationException(
-                    "NetworkManager is not initialized. Make sure you have a NetworkManager active."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule(out RpcRequestResponseModule rpcModule, asServer))
-            {
-                return Task.FromException<T>(new InvalidOperationException(
-                    "RpcRequestResponseModule is not initialized.."));
-            }
-
-            return rpcModule.GetNextId<T>(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextId<T>(target, timeout, out request);
         }
 
         [UsedByIL]
         public static RawTask GetNextIdUniTaskStatic(PlayerID? target, RPCType rpcType, float timeout,
             out RpcRequest request)
         {
-            var networkManager = NetworkManager.main;
             request = default;
+            if (!TryResolveStaticRequest(rpcType, ref target, out var module, out var error))
+                return RawTask.FromException(error);
 
-            if (!networkManager)
-            {
-                return RawTask.FromException(new InvalidOperationException(
-                    "NetworkManager is not initialized. Make sure you have a NetworkManager active."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule(out RpcRequestResponseModule rpcModule, asServer))
-            {
-                return RawTask.FromException(new InvalidOperationException(
-                    "RpcRequestResponseModule is not initialized.."));
-            }
-
-            return rpcModule.GetNextIdUniTask(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextIdUniTask(target, timeout, out request);
         }
 
         [UsedByIL]
@@ -471,30 +473,11 @@ namespace PurrNet.Modules
         GetNextIdUniTaskStatic<T>(PlayerID? target, RPCType rpcType, float timeout,
             out RpcRequest request)
         {
-            var networkManager = NetworkManager.main;
             request = default;
+            if (!TryResolveStaticRequest(rpcType, ref target, out var module, out var error))
+                return RawTask.FromException<T>(error);
 
-            if (!networkManager)
-            {
-                return RawTask.FromException<T>(new InvalidOperationException(
-                    "NetworkManager is not initialized. Make sure you have a NetworkManager active."));
-            }
-
-            bool asServer = rpcType switch
-            {
-                RPCType.ServerRPC => !networkManager.isClient,
-                RPCType.TargetRPC => networkManager.isServer,
-                RPCType.ObserversRPC => networkManager.isServer,
-                _ => throw new ArgumentOutOfRangeException(nameof(rpcType), rpcType, null)
-            };
-
-            if (!networkManager.TryGetModule(out RpcRequestResponseModule rpcModule, asServer))
-            {
-                return RawTask.FromException<T>(new InvalidOperationException(
-                    "RpcRequestResponseModule is not initialized.."));
-            }
-
-            return rpcModule.GetNextIdUniTask<T>(rpcType == RPCType.ServerRPC ? PlayerID.Server : target, timeout, out request);
+            return module.GetNextIdUniTask<T>(target, timeout, out request);
         }
 
         public Task GetNextId(PlayerID? target, float timeout, out RpcRequest request)
@@ -562,30 +545,6 @@ namespace PurrNet.Modules
             }
         }
 
-        private void SendResponseToSender(RpcResponse responsePacket, RPCInfo info, Channel channel)
-        {
-            // Server responding to its own RPC - direct loopback since
-            // BroadcastModule.SendToServer is a no-op on the server side
-            if (info.asServer && info.sender.isServer)
-            {
-                OnRpcResponse(info.sender, responsePacket, true);
-                return;
-            }
-
-            var mtuOverride = info.compileTimeSignature.mtuExceeded.AsOverride();
-
-            if (info.compileTimeSignature.immediate)
-            {
-                SendImmediateResponse(info.asServer ? info.sender : (PlayerID?)null, responsePacket, channel, mtuOverride);
-                return;
-            }
-
-            if (info.asServer)
-                _playersManager.Send(info.sender, responsePacket, channel, mtuOverride);
-            else
-                _playersManager.SendToServer(responsePacket, channel, mtuOverride);
-        }
-
         private void SendImmediateResponse(PlayerID? target, RpcResponse responsePacket, Channel channel,
             MTUExceededBehaviour? mtuOverride)
         {
@@ -600,380 +559,6 @@ namespace PurrNet.Modules
             // to still force a transport send this frame
             if (_manager.TryGetModule<RPCModule>(_asServer, out var rpcModule))
                 rpcModule.MarkImmediateContentPending();
-        }
-
-        private static void SendEmptyResponse(RPCInfo info, uint reqId, NetworkManager manager)
-        {
-            try
-            {
-                if (!manager.TryGetModule<RpcRequestResponseModule>(info.asServer, out var rpcModule))
-                    return;
-
-                var isForwarded = info is { asServer: false, sender: { isServer: false } };
-
-                var responsePacket = new RpcResponse
-                {
-                    id = reqId,
-                    data = ByteData.empty,
-                    forward = isForwarded ? info.sender : null,
-                    channel = isForwarded ? info.compileTimeSignature.channel : null
-                };
-
-                var channel = info.compileTimeSignature.channel;
-                rpcModule.SendResponseToSender(responsePacket, info, channel);
-            }
-            catch (Exception e)
-            {
-                PurrLogger.LogError($"Failed to send empty RPC response: {e}");
-            }
-        }
-
-        static IEnumerator WaitThen(IEnumerator coroutine, Action action, Action onError)
-        {
-            Exception caught = null;
-
-            while (true)
-            {
-                try
-                {
-                    if (!coroutine.MoveNext())
-                        break;
-                }
-                catch (Exception ex)
-                {
-                    caught = ex;
-                    break;
-                }
-
-                yield return coroutine.Current;
-            }
-
-            if (caught != null)
-            {
-                PurrLogger.LogError($"Error while processing RPC coroutine: {caught}");
-                onError?.Invoke();
-                yield break;
-            }
-
-            try
-            {
-                action();
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-                onError?.Invoke();
-            }
-        }
-
-        [UsedByIL]
-        public static void CompleteRequestWithCoroutine(IEnumerator response, RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-            try
-            {
-                manager.StartCoroutine(WaitThen(response, () =>
-                {
-                    SendEmptyResponse(info, reqId, manager);
-                },
-                () =>
-                {
-                    SendEmptyResponse(info, reqId, manager);
-                }));
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-                SendEmptyResponse(info, reqId, manager);
-            }
-        }
-
-        [UsedByIL]
-        public static async void CompleteRequestWithEmptyResponse(Task response, RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-            try
-            {
-                await response;
-                SendEmptyResponse(info, reqId, manager);
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-                SendEmptyResponse(info, reqId, manager);
-            }
-        }
-
-        private static Type GetTaskResultType(object maybeTask)
-        {
-            if (maybeTask == null)
-                return null;
-
-            var type = maybeTask.GetType();
-
-            // Handle generic like Task<T>, UniTask<T>
-            if (type.IsGenericType)
-                return type.GetGenericArguments()[0];
-
-            // Non-generic Task/UniTask (void)
-            return null;
-        }
-
-        static async Task<object> AwaitAnyTaskAsync(object maybeTask)
-        {
-            if (maybeTask == null)
-                return null;
-
-            var type = maybeTask.GetType();
-            var getAwaiter = type.GetMethod("GetAwaiter");
-            if (getAwaiter == null)
-                return null;
-
-            var awaiter = getAwaiter.Invoke(maybeTask, null);
-            if (awaiter == null)
-                return null;
-
-            var isCompletedProp = awaiter.GetType().GetProperty("IsCompleted");
-            var isCompleted = (bool)(isCompletedProp?.GetValue(awaiter) ?? false);
-
-            var getResult = awaiter.GetType().GetMethod("GetResult");
-            var onCompleted = awaiter.GetType().GetMethod("OnCompleted");
-
-            if (!isCompleted)
-            {
-                var tcs = new TaskCompletionSource<bool>();
-                onCompleted?.Invoke(awaiter, new object[]
-                {
-                    (Action)(() => tcs.TrySetResult(true))
-                });
-                await tcs.Task;
-            }
-
-            // This will throw if the awaited task failed — which is what we want
-            return getResult?.Invoke(awaiter, null);
-        }
-
-        [UsedByIL]
-        public static void CompleteRequestWithResponseObject(object task, RPCInfo info, uint reqId, NetworkManager manager)
-        {
-            CompleteRequestWithResponse(task, info, reqId, manager);
-        }
-
-        [UsedByIL]
-        public static async void CompleteRequestWithResponse(object task, RPCInfo info, uint reqId, NetworkManager manager)
-        {
-            try
-            {
-                var taskResultType = GetTaskResultType(task);
-                object result = await AwaitAnyTaskAsync(task);
-
-                if (manager.TryGetModule<RpcRequestResponseModule>(info.asServer, out var rpcModule))
-                {
-                    var isForwarded = info is { asServer: false, sender: { isServer: false } };
-
-                    using var tmpStream = RPCModule.AllocStream(false);
-
-                    Packer.Write(tmpStream, taskResultType, result);
-
-                    var responsePacket = new RpcResponse
-                    {
-                        id = reqId,
-                        data = tmpStream.ToByteData(),
-                        forward = isForwarded ? info.sender : null,
-                        channel = isForwarded ? info.compileTimeSignature.channel : null
-                    };
-
-                    var channel = info.compileTimeSignature.channel;
-                    rpcModule.SendResponseToSender(responsePacket, info, channel);
-                }
-                else
-                {
-                    PurrLogger.LogError("Failed to get module, response won't be sent and receiver will timeout.");
-                }
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-            }
-        }
-
-        [UsedByIL]
-        public static void CompleteRequestWithUniTaskObject(object task, RPCInfo info, uint reqId, NetworkManager manager)
-        {
-            CompleteRequestWithUniTask(task, info, reqId, manager);
-        }
-
-        [UsedByIL]
-        public static async void CompleteRequestWithUniTask(object task, RPCInfo info, uint reqId, NetworkManager manager)
-        {
-            try
-            {
-                var taskResultType = GetTaskResultType(task);
-                object result = await AwaitAnyTaskAsync(task);
-
-                if (manager.TryGetModule<RpcRequestResponseModule>(info.asServer, out var rpcModule))
-                {
-                    var isForwarded = info is { asServer: false, sender: { isServer: false } };
-                    using var tmpStream = RPCModule.AllocStream(false);
-
-                    Packer.Write(tmpStream, taskResultType, result);
-
-                    var responsePacket = new RpcResponse
-                    {
-                        id = reqId,
-                        data = tmpStream.ToByteData(),
-                        forward = isForwarded ? info.sender : null,
-                        channel = isForwarded ? info.compileTimeSignature.channel : null
-                    };
-
-                    var channel = info.compileTimeSignature.channel;
-                    rpcModule.SendResponseToSender(responsePacket, info, channel);
-                }
-                else
-                {
-                    PurrLogger.LogError("Failed to get module, response won't be sent and receiver will timeout.");
-                }
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-            }
-        }
-
-        [UsedByIL]
-        public static void CompleteRequestWithResponseObject<T>(object task, RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-            if (task is not Task<T> response)
-            {
-                PurrLogger.LogError("Task is not UniTask<T>, response won't be sent and receiver will timeout.");
-                return;
-            }
-
-            CompleteRequestWithResponse(response, info, reqId, manager);
-        }
-
-        [UsedByIL]
-        public static async void CompleteRequestWithResponse<T>(Task<T> response, RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-            try
-            {
-                var result = await response;
-
-                if (manager.TryGetModule<RpcRequestResponseModule>(info.asServer, out var rpcModule))
-                {
-                    var isForwarded = info is { asServer: false, sender: { isServer: false } };
-                    using var tmpStream = RPCModule.AllocStream(false);
-
-                    Packer<T>.Write(tmpStream, result);
-
-                    var responsePacket = new RpcResponse
-                    {
-                        id = reqId,
-                        data = tmpStream.ToByteData(),
-                        forward = isForwarded ? info.sender : null,
-                        channel = isForwarded ? info.compileTimeSignature.channel : null
-                    };
-
-                    var channel = info.compileTimeSignature.channel;
-                    rpcModule.SendResponseToSender(responsePacket, info, channel);
-                }
-                else
-                {
-                    PurrLogger.LogError("Failed to get module, response won't be sent and receiver will timeout.");
-                }
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-            }
-        }
-
-        [UsedByIL]
-        public static async void CompleteRequestWithUniTaskEmptyResponse(RawTask response, RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-            try
-            {
-                await response;
-                SendEmptyResponse(info, reqId, manager);
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-                SendEmptyResponse(info, reqId, manager);
-            }
-        }
-
-        [UsedByIL]
-        public static void CompleteRequestWithUniTaskObject<T>(object task, RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-#if !UNITASK_PURRNET_SUPPORT
-            if (task is not Task<T> response)
-#else
-            if (task is not UniTask<T> response)
-#endif
-            {
-                PurrLogger.LogError("Task is not UniTask<T>, response won't be sent and receiver will timeout.");
-                return;
-            }
-
-            CompleteRequestWithUniTask(response, info, reqId, manager);
-        }
-
-        [UsedByIL]
-        public static async void CompleteRequestWithUniTask<T>(
-#if !UNITASK_PURRNET_SUPPORT
-            Task<T> response
-#else
-            UniTask<T> response
-#endif
-            , RPCInfo info, uint reqId,
-            NetworkManager manager)
-        {
-            try
-            {
-                var result = await response;
-
-                if (manager.TryGetModule<RpcRequestResponseModule>(info.asServer, out var rpcModule))
-                {
-                    var isForwarded = info is { asServer: false, sender: { isServer: false } };
-                    using var tmpStream = RPCModule.AllocStream(false);
-
-                    Packer<T>.Write(tmpStream, result);
-
-                    var responsePacket = new RpcResponse
-                    {
-                        id = reqId,
-                        data = tmpStream.ToByteData(),
-                        forward = isForwarded ? info.sender : null,
-                        channel = isForwarded ? info.compileTimeSignature.channel : null
-                    };
-
-                    var channel = info.compileTimeSignature.channel;
-                    rpcModule.SendResponseToSender(responsePacket, info, channel);
-                }
-                else
-                {
-                    PurrLogger.LogError("Failed to get module, response won't be sent and receiver will timeout.");
-                }
-            }
-            catch (Exception ex)
-            {
-                PurrLogger.LogError($"Error while processing RPC response: {ex}");
-            }
-        }
-
-        [UsedByIL]
-        public static IEnumerator WaitForTask(Task task)
-        {
-            while (task is { IsCompleted: false })
-                yield return null;
-
-            if (task is { IsFaulted: true, Exception: not null })
-                throw task.Exception;
         }
     }
 }

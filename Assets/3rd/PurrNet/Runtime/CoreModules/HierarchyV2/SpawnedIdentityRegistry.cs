@@ -11,7 +11,8 @@ namespace PurrNet.Modules
 
         private readonly Dictionary<NetworkIdentity, int> _indices = new(ReferenceIdentityComparer.instance);
         private readonly Dictionary<NetworkID, NetworkIdentity> _byId = new();
-        private HashSet<NetworkIdentity> _destroying;
+        private NetworkIdentity _destroying;
+        private HashSet<NetworkIdentity> _nestedDestructions;
         private int _holes;
 
         private sealed class ReferenceIdentityComparer : IEqualityComparer<NetworkIdentity>
@@ -34,13 +35,27 @@ namespace PurrNet.Modules
         // Guard the actual instance, including Unity objects whose native instance is gone.
         public bool TryBeginDestroy(NetworkID id, NetworkIdentity identity)
         {
-            if (!IsRegistered(id, identity))
+            if (ReferenceEquals(_destroying, identity) || !IsRegistered(id, identity))
                 return false;
-            _destroying ??= new HashSet<NetworkIdentity>(ReferenceIdentityComparer.instance);
-            return _destroying.Add(identity);
+
+            // Only nested removals need a set. Keep accepting out-of-order exits
+            // when a callback removes an old instance and registers a replacement.
+            if (_destroying is null && _nestedDestructions is not { Count: > 0 })
+            {
+                _destroying = identity;
+                return true;
+            }
+            _nestedDestructions ??= new HashSet<NetworkIdentity>(ReferenceIdentityComparer.instance);
+            return _nestedDestructions.Add(identity);
         }
 
-        public void EndDestroy(NetworkIdentity identity) => _destroying.Remove(identity);
+        public void EndDestroy(NetworkIdentity identity)
+        {
+            if (ReferenceEquals(_destroying, identity))
+                _destroying = null;
+            else
+                _nestedDestructions.Remove(identity);
+        }
 
         public void Add(NetworkID id, NetworkIdentity identity)
         {

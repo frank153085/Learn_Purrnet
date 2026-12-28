@@ -508,6 +508,7 @@ namespace PurrNet.Modules
         public bool sendsRepairs;
         // Transforms to NACK at the end of this tick.
         public readonly Dictionary<NetworkID, ushort> pendingNacks = new();
+        public bool nackQueuedSinceSnapshot;
         public readonly NTUnreliableSlot[] ring = new NTUnreliableSlot[NTUnreliable.RING_SIZE];
     }
 

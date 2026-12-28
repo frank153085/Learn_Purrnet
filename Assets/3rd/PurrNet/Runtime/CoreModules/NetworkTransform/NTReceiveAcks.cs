@@ -108,5 +108,16 @@ namespace PurrNet.Modules
             packetsSinceAck = 0;
             return new NetworkTransformUnreliableAckHeader { seq = window.latestSeq, ackBits = window.ackBits };
         }
+
+        public void RetryAfterFailure(in NetworkTransformUnreliableAckHeader failed)
+        {
+            // Keep any packets received during Send. If a nested send has already
+            // consumed that newer window, there is nothing left to acknowledge.
+            if (!window.dirty && (window.latestSeq != failed.seq || window.ackBits != failed.ackBits))
+                return;
+
+            window.dirty = true;
+            _delayTicks = NTUnreliable.ACK_INTERVAL_TICKS - 1;
+        }
     }
 }

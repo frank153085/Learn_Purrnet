@@ -27,13 +27,21 @@ namespace PurrNet.Tests
             public new event OnConnected onConnected;
             public new event OnDisconnected onDisconnected;
 
-            public void Login(Connection connection)
+            public Action<Connection, ByteData, Channel> sent;
+
+            void ITransport.SendToClient(Connection target, ByteData data, Channel channel)
+            {
+                sent?.Invoke(target, data, channel);
+                SendToClient(target, data, channel);
+            }
+
+            public void Login(Connection connection, string cookie = "transform-lifecycle-peer")
             {
                 onConnected?.Invoke(connection, true);
                 Receive(connection, new AuthenticationRequest
                 {
                     version = NetworkManager.version,
-                    cookie = "transform-lifecycle-peer"
+                    cookie = cookie
                 });
             }
 
@@ -70,6 +78,53 @@ namespace PurrNet.Tests
             _transport.Receive(connection, new ClientFinishedLoadingScene { scene = _scene });
             Assert.IsTrue(scenes.IsPlayerLoadedInScene(player, _scene));
             return player;
+        }
+
+        [UnityTest]
+        public IEnumerator RpcSessionRelayPreservesFailureOriginRequestAndLane()
+        {
+            yield return StartServer(30);
+            var origin = new Connection(87);
+            var handler = new Connection(88);
+            _transport.Login(origin, "rpc-origin");
+            _transport.Login(handler, "rpc-handler");
+            var players = _manager.GetModule<PlayersManager>(true);
+            Assert.IsTrue(players.TryGetPlayer(origin, out var caller));
+            Assert.IsTrue(players.TryGetPlayer(handler, out var callee));
+            Assert.AreNotEqual(caller, callee);
+            var replies = new System.Collections.Generic.List<(Connection target, Channel channel, RpcRejection rejection, bool immediate)>();
+            _transport.sent = (target, bytes, channel) =>
+            {
+                using var packet = BitPackerPool.Get(bytes);
+                packet.ResetPositionAndMode(true);
+                var type = Packer<uint>.Read(packet);
+                if (type == Hasher.GetStableHashU32<RpcRejection>())
+                    replies.Add((target, channel, Packer<RpcRejection>.Read(packet), false));
+                if (type == Hasher.GetStableHashU32<ImmediateRpcRejection>())
+                    replies.Add((target, channel, Packer<ImmediateRpcRejection>.Read(packet).rejection, true));
+            };
+            var rejection = new RpcRejection
+            {
+                sender = caller, forward = caller, error = RpcError.HandlerFailed,
+                id = 151, channel = Channel.ReliableUnordered
+            };
+            _transport.Receive(handler, rejection);
+            rejection.id = 152;
+            _transport.Receive(handler, new ImmediateRpcRejection { rejection = rejection });
+            _transport.sent = null;
+            Assert.AreEqual(2, replies.Count);
+            for (int i = 0; i < replies.Count; i++)
+            {
+                var reply = replies[i];
+                Assert.AreEqual(origin, reply.target);
+                Assert.AreEqual(callee, reply.rejection.sender);
+                Assert.AreEqual((uint)(151 + i), (uint)reply.rejection.id);
+                Assert.AreEqual(RpcError.HandlerFailed, reply.rejection.error);
+                Assert.AreEqual(Channel.ReliableUnordered, reply.channel);
+                Assert.AreEqual(i == 1, reply.immediate);
+            }
+            _transport.Drop(handler);
+            _transport.Drop(origin);
         }
 
         private void Spawn(NetworkID id)

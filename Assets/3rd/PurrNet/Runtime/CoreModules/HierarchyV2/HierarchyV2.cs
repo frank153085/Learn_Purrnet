@@ -2580,30 +2580,59 @@ namespace PurrNet.Modules
         }
 
         /// <summary>
-        /// For manual despawning of identities.
+        /// Despawns this hierarchy's registration once. Repeated calls for an old
+        /// instance do not affect a new registration that uses the same ID.
         /// </summary>
         public void ManualDespawn(NetworkIdentity identity)
         {
-            if (_asServer)
-            {
-                var observersCopy = ListPool<PlayerID>.Instantiate();
-                observersCopy.AddRange(identity.observers);
-                for (var i = 0; i < observersCopy.Count; i++)
-                    ManualRemoveObserver(identity, observersCopy[i]);
-                ListPool<PlayerID>.Destroy(observersCopy);
-            }
-            else if (!identity.IsSpawned(false))
-            {
-                // Clients mirror server-driven manual spawns; an identity the client never
-                // spawned has nothing to tear down.
+            if (!_asServer && !identity.IsSpawned(false))
                 return;
+
+            var id = identity.GetNetworkID(_asServer) ?? identity.id;
+            if (!id.HasValue || !_registry.TryBeginDestroy(id.Value, identity))
+                return;
+
+            // OnDespawned runs before the role's spawned flag is cleared. A nested
+            // call must not decrement the shared spawn count a second time.
+            try
+            {
+                if (_asServer)
+                {
+                    // A single player is already a value snapshot, even if a callback adds more.
+                    var observers = identity.observers;
+                    int count = observers.Count;
+                    if (count > 1 || identity.hasPendingObservers)
+                        RemoveManualObservers(identity);
+                    else if (count == 1)
+                        ManualRemoveObserver(identity, observers[0]);
+                }
+                TriggerDespawnEvent(identity);
+            }
+            finally
+            {
+                _registry.EndDestroy(identity);
             }
 
-            TriggerDespawnEvent(identity);
-            UnregisterIdentity(identity);
+            // A removal listener may immediately spawn this instance again.
+            if (_registry.IsRegistered(id.Value, identity))
+                UnregisterIdentity(identity, id.Value);
+        }
 
-            identity.SetIsSpawned(false, false);
-            onIdentityRemoved?.Invoke(identity);
+        private void RemoveManualObservers(NetworkIdentity identity)
+        {
+            var snapshot = ListPool<PlayerID>.Instantiate();
+            try
+            {
+                snapshot.AddRange(identity.observers);
+                if (identity.hasPendingObservers)
+                    snapshot.AddRange(identity.pendingObservers);
+                for (int i = 0; i < snapshot.Count; i++)
+                    ManualRemoveObserver(identity, snapshot[i]);
+            }
+            finally
+            {
+                ListPool<PlayerID>.Destroy(snapshot);
+            }
         }
 
         /// <summary>
@@ -2668,66 +2697,47 @@ namespace PurrNet.Modules
             if (!_asServer)
                 return;
 
-            if (!_asyncObservers.HasActive)
-            {
-                if (identity.TryRemoveObserver(player))
-                {
-                    _observerEvents.Remove(player, identity);
-                    identity.TriggerOnObserverRemoved(player);
-                    onObserverRemoved?.Invoke(player, identity);
-                }
-                return;
-            }
-
-            var identities = ListPool<NetworkIdentity>.Instantiate();
-            var cancelledRoots = ListPool<NetworkIdentity>.Instantiate();
-            var confirmedRemoved = ListPool<NetworkIdentity>.Instantiate();
-            var failedRoots = ListPool<NetworkIdentity>.Instantiate();
-            identity.gameObject.GetComponents(identities);
-            _asyncObservers.ConsumeFailedRoots(player, identities, failedRoots);
-            _asyncObservers.CancelIntersecting(player, identities, null, cancelledRoots, confirmedRemoved);
-
-            bool identityHandled = false;
-            for (var i = 0; i < cancelledRoots.Count; i++)
-            {
-                var root = cancelledRoots[i];
-                if (!root)
-                    continue;
-                identityHandled |= identity.transform.IsChildOf(root.transform);
-                SendDespawnPacket(player, root, false);
-            }
-            for (var i = 0; i < failedRoots.Count; i++)
-            {
-                var root = failedRoots[i];
-                if (root)
-                    identityHandled |= identity.transform.IsChildOf(root.transform);
-            }
-
-            ListPool<NetworkIdentity>.Destroy(identities);
-            ListPool<NetworkIdentity>.Destroy(cancelledRoots);
-            ListPool<NetworkIdentity>.Destroy(failedRoots);
-
-            for (var i = 0; i < confirmedRemoved.Count; i++)
-            {
-                var removed = confirmedRemoved[i];
-                if (!removed)
-                    continue;
-                identityHandled |= removed == identity;
-                _observerEvents.Remove(player, removed);
-                removed.TriggerOnObserverRemoved(player);
-                onObserverRemoved?.Invoke(player, removed);
-            }
-            ListPool<NetworkIdentity>.Destroy(confirmedRemoved);
-
-            if (identityHandled)
+            if (_asyncObservers.HasActive && CancelManualObserverTransactions(identity, player))
                 return;
 
             if (identity.TryRemoveObserver(player))
+                OnObserverChanged(player, identity, false);
+        }
+
+        private bool CancelManualObserverTransactions(NetworkIdentity identity, PlayerID player)
+        {
+            using var confirmedRemoved = DisposableList<NetworkIdentity>.Create();
+            bool identityHandled = false;
             {
-                _observerEvents.Remove(player, identity);
-                identity.TriggerOnObserverRemoved(player);
-                onObserverRemoved?.Invoke(player, identity);
+                using var identities = DisposableList<NetworkIdentity>.Create();
+                using var cancelledRoots = DisposableList<NetworkIdentity>.Create();
+                using var failedRoots = DisposableList<NetworkIdentity>.Create();
+                identity.gameObject.GetComponents(identities.list);
+                _asyncObservers.ConsumeFailedRoots(player, identities.list, failedRoots.list);
+                _asyncObservers.CancelIntersecting(player, identities.list, null, cancelledRoots.list, confirmedRemoved.list);
+
+                foreach (var root in cancelledRoots.list)
+                {
+                    if (!root)
+                        continue;
+                    identityHandled |= identity.transform.IsChildOf(root.transform);
+                    SendDespawnPacket(player, root, false);
+                }
+                foreach (var root in failedRoots.list)
+                {
+                    if (root)
+                        identityHandled |= identity.transform.IsChildOf(root.transform);
+                }
             }
+
+            foreach (var removed in confirmedRemoved.list)
+            {
+                if (!removed)
+                    continue;
+                identityHandled |= removed == identity;
+                OnObserverChanged(player, removed, false);
+            }
+            return identityHandled;
         }
 
         /// <summary>
@@ -2771,12 +2781,15 @@ namespace PurrNet.Modules
         private void UnregisterIdentity(NetworkIdentity identity)
         {
             if (identity.id.HasValue)
-            {
-                _asyncObservers.RemoveFailedRoot(identity.id.Value);
-                _registry.Remove(identity.id.Value, identity);
-                using (UnregisterCallbacksMarker.Auto())
-                    onIdentityRemoved?.Invoke(identity);
-            }
+                UnregisterIdentity(identity, identity.id.Value);
+        }
+
+        private void UnregisterIdentity(NetworkIdentity identity, NetworkID id)
+        {
+            _asyncObservers.RemoveFailedRoot(id);
+            _registry.Remove(id, identity);
+            using (UnregisterCallbacksMarker.Auto())
+                onIdentityRemoved?.Invoke(identity);
         }
 
         internal void CleanupDestroyedIdentity(NetworkIdentity identity)

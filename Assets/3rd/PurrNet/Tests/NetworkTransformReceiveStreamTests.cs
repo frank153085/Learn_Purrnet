@@ -1,11 +1,192 @@
 using System;
+using System.Reflection;
 using NUnit.Framework;
 using PurrNet.Modules;
 using PurrNet.Packing;
 using PurrNet.Pooling;
+using PurrNet.Transports;
+using UnityEngine;
 
 namespace PurrNet.Tests
 {
+    public sealed class NetworkTransformFeedbackTests
+    {
+        private sealed class FeedbackTransport : LocalTransport, ITransport
+        {
+            public Action<ByteData, Channel> onSend;
+            public int attempts;
+
+            void ITransport.SendToServer(ByteData data, Channel method)
+            {
+                attempts++;
+                onSend?.Invoke(data, method);
+            }
+        }
+
+        private GameObject _host;
+        private FeedbackTransport _transport;
+        private NetworkTransformModule _module;
+        private NTUnreliableRecvStream _stream;
+        private Action _flush;
+        private Action<NTUnreliableRecvStream, NetworkID, ushort> _queueNack;
+
+        [OneTimeSetUp]
+        public void RegisterPackers() => NetworkManager.CallAllRegisters();
+
+        [SetUp]
+        public void SetUp()
+        {
+            _host = new GameObject("Transform feedback");
+            _host.SetActive(false);
+            _transport = _host.AddComponent<FeedbackTransport>();
+            var manager = _host.AddComponent<NetworkManager>();
+            manager.transport = _transport;
+            var messages = new PlayersBroadcaster(new BroadcastModule(manager, false), null);
+            _module = new NetworkTransformModule(manager, messages, null, default, null);
+            _stream = _module.GetRecvStream(PlayerID.Server);
+            var receiver = typeof(NetworkTransformModule).GetField("_receiver",
+                BindingFlags.NonPublic | BindingFlags.Instance).GetValue(_module);
+            _flush = (Action)Delegate.CreateDelegate(typeof(Action), receiver, "FlushAcks");
+            _queueNack = (Action<NTUnreliableRecvStream, NetworkID, ushort>)Delegate.CreateDelegate(
+                typeof(Action<NTUnreliableRecvStream, NetworkID, ushort>), receiver.GetType(), "SendNack");
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            _module.TransferToNewServer();
+            UnityEngine.Object.DestroyImmediate(_host);
+        }
+
+        private static T ReadFeedback<T>(ByteData data)
+        {
+            using var body = BitPackerPool.Get(data);
+            body.ResetPositionAndMode(true);
+            Assert.AreEqual(Utils.Hasher.GetStableHashU32<T>(), Packer<uint>.Read(body));
+            return Packer<T>.Read(body);
+        }
+
+        [Test]
+        public void NackFailureReturnsBothListsAndRetriesOnlyOutstandingTicks()
+        {
+            var id = new NetworkID(8);
+            var repaired = new NetworkID(9);
+            var newer = new NetworkID(10);
+            _stream.pendingNacks.Add(id, 3);
+            _stream.pendingNacks.Add(repaired, 4);
+            _stream.pendingNacks.Add(newer, ushort.MaxValue);
+            ListPool<NetworkID>.Destroy(ListPool<NetworkID>.Instantiate(3));
+            ListPool<ushort>.Destroy(ListPool<ushort>.Instantiate(3));
+            int ids = ListPool<NetworkID>.GetCount();
+            int ticks = ListPool<ushort>.GetCount();
+            _transport.onSend = (_, channel) =>
+            {
+                Assert.AreEqual(Channel.ReliableUnordered, channel);
+                _stream.pendingNacks.Remove(repaired);
+                _queueNack(_stream, newer, 0);
+                throw new InvalidOperationException();
+            };
+            Assert.Throws<InvalidOperationException>(() => _flush());
+            Assert.AreEqual(ids, ListPool<NetworkID>.GetCount());
+            Assert.AreEqual(ticks, ListPool<ushort>.GetCount());
+            Assert.AreEqual(2, _stream.pendingNacks.Count);
+            _transport.onSend = (data, _) =>
+            {
+                var nack = ReadFeedback<NetworkTransformUnreliableNack>(data);
+                using var sentIds = nack.ids;
+                using var sentTicks = nack.ticks;
+                CollectionAssert.AreEquivalent(new[] { id, newer }, sentIds.list);
+                Assert.AreEqual(3, sentTicks[sentIds.IndexOf(id)]);
+                Assert.AreEqual(0, sentTicks[sentIds.IndexOf(newer)]);
+                _queueNack(_stream, id, 7);
+            };
+            _flush();
+            Assert.AreEqual(1, _stream.pendingNacks.Count);
+            Assert.AreEqual(7, _stream.pendingNacks[id]);
+            _transport.onSend = null;
+            _flush();
+            _flush();
+            Assert.AreEqual(3, _transport.attempts);
+            Assert.IsEmpty(_stream.pendingNacks);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void AckFailureRetriesTheLatestWindowNextTick(bool receiveDuringSend)
+        {
+            _stream.acks.window.MarkReceived(ushort.MaxValue, out _);
+            _stream.acks.Commit(NTUnreliable.BASELINE_ANCHOR_TICKS);
+            _transport.onSend = (data, channel) =>
+            {
+                Assert.AreEqual(Channel.Unreliable, channel);
+                if (receiveDuringSend)
+                {
+                    _stream.acks.window.MarkReceived(0, out _);
+                    _stream.acks.Commit(1);
+                }
+                throw new InvalidOperationException();
+            };
+            Assert.Throws<InvalidOperationException>(() => _flush());
+            Assert.IsTrue(_stream.acks.hasPending);
+            _transport.onSend = (data, _) =>
+            {
+                var ack = ReadFeedback<NetworkTransformUnreliableAck>(data);
+                Assert.AreEqual(receiveDuringSend ? 0 : ushort.MaxValue, ack.seq);
+                Assert.AreEqual(receiveDuringSend ? 1u : 0u, ack.ackBits);
+            };
+            _flush();
+            Assert.AreEqual(2, _transport.attempts);
+            Assert.IsFalse(_stream.acks.hasPending);
+            _flush();
+            Assert.AreEqual(2, _transport.attempts);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FailedAckDoesNotRepeatANewerPiggybackedWindow(bool outOfOrder)
+        {
+            _stream.acks.window.MarkReceived(9, out _);
+            _stream.acks.Commit(NTUnreliable.BASELINE_ANCHOR_TICKS);
+            _transport.onSend = (_, _) =>
+            {
+                Assert.IsTrue(_stream.acks.window.MarkReceived((ushort)(outOfOrder ? 8 : 10), out _));
+                _stream.acks.Commit(1);
+                _stream.acks.TakeHeader();
+                throw new InvalidOperationException();
+            };
+            Assert.Throws<InvalidOperationException>(() => _flush());
+            Assert.IsFalse(_stream.acks.hasPending);
+            _flush();
+            Assert.AreEqual(1, _transport.attempts);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void FailedFeedbackCannotReopenARetiredStream(bool nack)
+        {
+            if (nack)
+                _stream.pendingNacks.Add(new NetworkID(8), 4);
+            else
+            {
+                _stream.acks.window.MarkReceived(9, out _);
+                _stream.acks.Commit(NTUnreliable.BASELINE_ANCHOR_TICKS);
+            }
+            _transport.onSend = (_, _) =>
+            {
+                _module.TransferToNewServer();
+                _module.GetRecvStream(PlayerID.Server);
+                throw new InvalidOperationException();
+            };
+            Assert.Throws<InvalidOperationException>(() => _flush());
+            var fresh = _module.GetRecvStream(PlayerID.Server);
+            Assert.AreNotSame(_stream, fresh);
+            Assert.IsEmpty(fresh.pendingNacks);
+            Assert.IsFalse(fresh.acks.hasPending);
+            _flush();
+            Assert.AreEqual(1, _transport.attempts);
+        }
+    }
+
     public sealed class NetworkTransformReceiveStreamTests
     {
         [OneTimeSetUp]

@@ -131,6 +131,128 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void ManualDespawnIgnoresAnUnregisteredInstanceWithTheSameId()
+        {
+            RegisterRoot();
+            var id = _identity.id.Value;
+            var other = _identity.gameObject.AddComponent<NetworkIdentity>();
+            other.SetID(id);
+            other.TryAddObserver(A);
+            _hierarchy.onIdentityRemoved += _ => _events.Add("removed");
+
+            _hierarchy.ManualDespawn(other);
+
+            Assert.IsTrue(_hierarchy.TryGetIdentity(id, out var current));
+            Assert.AreSame(_identity, current);
+            Assert.IsTrue(other.IsObserver(A));
+            Assert.IsEmpty(_events);
+        }
+
+        [Test]
+        public void ManualDespawnDoesNotRemoveAReplacementOnRetry()
+        {
+            RegisterRoot();
+            var id = _identity.id.Value;
+            var replacement = _identity.gameObject.AddComponent<NetworkIdentity>();
+            _hierarchy.onIdentityRemoved += removed =>
+            {
+                if (!ReferenceEquals(removed, _identity)) return;
+                _events.Add("removed");
+                if (_events.Count != 1) return;
+                Assert.IsFalse(removed.isSpawned);
+                Assert.IsFalse(_hierarchy.TryGetIdentity(id, out _));
+                _hierarchy.ManualEarlySpawn(replacement, id);
+                _hierarchy.ManualFinalizeSpawn(replacement);
+            };
+
+            _hierarchy.ManualDespawn(_identity);
+            _hierarchy.ManualDespawn(_identity);
+            Assert.IsTrue(_hierarchy.TryGetIdentity(id, out var current));
+            Assert.AreSame(replacement, current);
+            CollectionAssert.AreEqual(new[] { "removed" }, _events);
+            _hierarchy.ManualDespawn(replacement);
+        }
+
+        [Test]
+        public void ManualDespawnReentryPreservesCallbackOrderAndNextSpawnCount()
+        {
+            var probe = _identity.gameObject.AddComponent<NetworkIdentityOwnershipProbe>();
+            var id = new NetworkID(7102);
+            _hierarchy.ManualEarlySpawn(probe, id);
+            _hierarchy.ManualFinalizeSpawn(probe);
+            probe.TryAddObserver(A);
+            bool nested = false;
+            _hierarchy.onObserverRemoved += (_, _) => _events.Add("observer");
+            probe.onPhase = (phase, _) =>
+            {
+                if (phase != "despawn") return;
+                _events.Add("despawn");
+                if (nested) return;
+                nested = true;
+                _hierarchy.ManualDespawn(probe);
+            };
+            _hierarchy.onIdentityRemoved += removed =>
+                _events.Add($"removed spawned={removed.isSpawned} registered={_hierarchy.TryGetIdentity(id, out _)}");
+
+            _hierarchy.ManualDespawn(probe);
+            CollectionAssert.AreEqual(new[] { "observer", "despawn", "removed spawned=False registered=False" }, _events);
+            _hierarchy.ManualEarlySpawn(probe, id);
+            _hierarchy.ManualFinalizeSpawn(probe);
+            Assert.IsTrue(probe.isFullySpawned);
+            _hierarchy.ManualDespawn(probe);
+            Assert.IsFalse(probe.isFullySpawned);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ManualDespawnCancelsUnconfirmedObserversBeforeReuse(bool failed)
+        {
+            RegisterRoot();
+            var sibling = _identity.gameObject.AddComponent<NetworkIdentity>();
+            var tracker = StageObservers(sibling, A, false);
+            if (failed)
+                tracker.ReceiveReady(A, new SpawnID(12, A, default), false);
+            _hierarchy.onObserverRemoved += (_, _) => _events.Add("unexpected");
+            _hierarchy.onIdentityRemoved += _ => _events.Add("removed");
+
+            _hierarchy.ManualDespawn(_identity);
+
+            Assert.IsFalse(tracker.HasActive);
+            Assert.IsFalse(_identity.IsObserverOrPending(A));
+            Assert.IsFalse(sibling.IsObserverOrPending(A));
+            CollectionAssert.AreEqual(new[] { "removed" }, _events);
+        }
+
+        [Test]
+        public void ManualDespawnReturnsObserverListsWhenRemovalThrowsAndCanBeRetried()
+        {
+            RegisterRoot();
+            var sibling = _identity.gameObject.AddComponent<NetworkIdentity>();
+            sibling.SetIdentity(_manager, _hierarchy, _id, true, false);
+            StageObservers(sibling, A, true);
+            _events.Clear();
+            _hierarchy.onIdentityRemoved += _ => _events.Add("removed");
+            ObserverAction fail = (_, _) => throw new InvalidOperationException("observer");
+            _hierarchy.onObserverRemoved += fail;
+            var warm = new List<NetworkIdentity>[5];
+            for (int i = 0; i < warm.Length; i++)
+                warm[i] = ListPool<NetworkIdentity>.Instantiate();
+            foreach (var list in warm)
+                ListPool<NetworkIdentity>.Destroy(list);
+            ListPool<PlayerID>.Destroy(ListPool<PlayerID>.Instantiate());
+            var players = ListPool<PlayerID>.GetCount();
+            var identities = ListPool<NetworkIdentity>.GetCount();
+
+            Assert.Throws<InvalidOperationException>(() => _hierarchy.ManualDespawn(_identity));
+            Assert.AreEqual(players, ListPool<PlayerID>.GetCount());
+            Assert.AreEqual(identities, ListPool<NetworkIdentity>.GetCount());
+            Assert.IsTrue(_hierarchy.TryGetIdentity(_identity.id.Value, out _));
+            _hierarchy.onObserverRemoved -= fail;
+            _hierarchy.ManualDespawn(_identity);
+            CollectionAssert.AreEqual(new[] { "removed" }, _events);
+        }
+
+        [Test]
         public void DestroyCallbackCanReplaceTheRegistrationWithoutAStaleCleanupRemovingIt()
         {
             RegisterRoot();
@@ -242,8 +364,7 @@ namespace PurrNet.Tests
             CollectionAssert.AreEqual(new[] { "unregistered" }, _events);
         }
 
-        [UnityTest]
-        public IEnumerator DestroyOnHostUnregistersEachRoleAfterBothDespawn()
+        private IEnumerator StartHostClient()
         {
             _identity.skipSceneAutoSpawning = true;
             _manager.StartClient();
@@ -253,7 +374,48 @@ namespace PurrNet.Tests
                 Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, "host login");
                 yield return null;
             }
+        }
 
+        [UnityTest]
+        public IEnumerator ManualDespawnKeepsAnIndependentlyRegisteredHostRoleAlive()
+        {
+            yield return StartHostClient();
+            // These isolated hierarchies register each role separately. The server
+            // has no implicit mirror in the client's scene factory.
+            var client = new HierarchyV2(_manager, _id, _scene, _manager.GetModule<ScenePlayersModule>(false),
+                _manager.GetModule<PlayersManager>(false), false);
+            try
+            {
+                RegisterRoot();
+                var id = _identity.id.Value;
+                client.ManualEarlySpawn(_identity, id);
+                client.ManualFinalizeSpawn(_identity);
+                _hierarchy.onIdentityRemoved += _ => _events.Add("server");
+                client.onIdentityRemoved += _ => _events.Add("client");
+
+                _hierarchy.ManualDespawn(_identity);
+                Assert.IsFalse(_identity.IsSpawned(true));
+                Assert.IsTrue(_identity.IsSpawned(false));
+                Assert.IsTrue(_identity.isFullySpawned);
+                Assert.IsTrue(client.TryGetIdentity(id, out _));
+                client.ManualDespawn(_identity);
+                Assert.IsFalse(_identity.isSpawned);
+                Assert.IsFalse(_identity.isFullySpawned);
+                Assert.IsFalse(client.TryGetIdentity(id, out _));
+                CollectionAssert.AreEqual(new[] { "server", "client" }, _events);
+            }
+            finally
+            {
+                client.Cleanup();
+                _manager.StopClient();
+            }
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator DestroyOnHostUnregistersEachRoleAfterBothDespawn()
+        {
+            yield return StartHostClient();
             var client = new HierarchyV2(_manager, _id, _scene, _manager.GetModule<ScenePlayersModule>(false),
                 _manager.GetModule<PlayersManager>(false), false);
             try

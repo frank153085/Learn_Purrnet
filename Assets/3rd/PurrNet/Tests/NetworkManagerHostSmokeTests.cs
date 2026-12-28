@@ -12,7 +12,7 @@ using Object = UnityEngine.Object;
 
 namespace PurrNet.Tests
 {
-    public sealed class NetworkManagerHostSmokeTests
+    public sealed partial class NetworkManagerHostSmokeTests
     {
         private bool _runInBackground;
         private GameObject _host;

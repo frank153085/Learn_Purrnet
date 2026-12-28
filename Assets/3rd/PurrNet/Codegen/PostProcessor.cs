@@ -843,6 +843,40 @@ namespace PurrNet.Codegen
             code.Append(Instruction.Create(OpCodes.Brfalse, end));
         }
 
+        // A handler can throw before handing the responder an awaitable. Protect only
+        // invocation: validation and completion own their own replies. Rethrowing
+        // preserves the existing dispatch diagnostics.
+        private static void EmitRpcInvocation(ModuleDefinition module, ILProcessor code, TypeDefinition requests,
+            int argumentStart, MethodReference target, Action loadRequest)
+        {
+            code.Append(Instruction.Create(OpCodes.Call, target));
+            // Older runtime assemblies lack the failure helper. Keep their original call.
+            if (loadRequest == null || !requests.TryGetMethod("RejectFailedInvocation", false, out var reject))
+                return;
+
+            // Both the try entry and leave target require an empty evaluation stack.
+            var result = new VariableDefinition(target.ReturnType);
+            code.Body.Variables.Add(result);
+            var resume = Instruction.Create(OpCodes.Ldloc, result);
+            code.Append(Instruction.Create(OpCodes.Stloc, result));
+            code.Append(Instruction.Create(OpCodes.Leave, resume));
+
+            var handler = Instruction.Create(OpCodes.Pop);
+            code.Append(handler);
+            loadRequest();
+            code.Append(Instruction.Create(OpCodes.Call, reject.Import(module)));
+            code.Append(Instruction.Create(OpCodes.Rethrow));
+            code.Append(resume);
+            code.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = module.ImportReference(typeof(Exception)),
+                TryStart = code.Body.Instructions[argumentStart],
+                TryEnd = handler,
+                HandlerStart = handler,
+                HandlerEnd = resume
+            });
+        }
+
         private static void HandleNonGenericRPCReceiver(
             ModuleDefinition module,
             RPCMethod rpcMethod,
@@ -975,21 +1009,21 @@ namespace PurrNet.Codegen
             EmitRecordCall(module, code, rpcMethod, newMethod.IsStatic, info, newMethod.Parameters[2],
                 p => Instruction.Create(OpCodes.Ldloc, parameterVariables[p]));
 
+            void LoadRequest()
+            {
+                code.Append(Instruction.Create(OpCodes.Ldarg, info));
+                code.Append(Instruction.Create(OpCodes.Ldloc, reqId));
+            }
+
+            int argumentStart = code.Body.Instructions.Count;
             if (!originalMethod.IsStatic)
                 code.Append(Instruction.Create(OpCodes.Ldarg_0));
 
-            var vars = newMethod.Body.Variables;
-            int startIdx;
-            if (useDeltaPacking)
-                startIdx = (reqId == null ? 1 : 2);
-            else startIdx = (reqId == null ? 0 : 1);
+            foreach (var variable in parameterVariables)
+                code.Append(Instruction.Create(OpCodes.Ldloc, variable));
 
-            for (var j = startIdx + 2; j < vars.Count; j++)
-            {
-                code.Append(Instruction.Create(OpCodes.Ldloc, vars[j]));
-            }
-
-            code.Append(Instruction.Create(OpCodes.Call, GetOriginalMethod(originalMethod)));
+            EmitRpcInvocation(module, code, rpcReqRespType, argumentStart, GetOriginalMethod(originalMethod),
+                reqId == null ? null : LoadRequest);
 
             if (reqId != null)
             {
@@ -1002,8 +1036,7 @@ namespace PurrNet.Codegen
                         return;
                     }
 
-                    code.Append(Instruction.Create(OpCodes.Ldarg, info));
-                    code.Append(Instruction.Create(OpCodes.Ldloc, reqId));
+                    LoadRequest();
                     // load networkManager
                     PushNetworkManager(module, code, isNetworkClass, newMethod.IsStatic);
 
@@ -1014,8 +1047,7 @@ namespace PurrNet.Codegen
                 }
                 else
                 {
-                    code.Append(Instruction.Create(OpCodes.Ldarg, info));
-                    code.Append(Instruction.Create(OpCodes.Ldloc, reqId));
+                    LoadRequest();
 
                     // load networkManager
                     if (newMethod.IsStatic)
@@ -1160,6 +1192,15 @@ namespace PurrNet.Codegen
                 invokeIl.Append(Instruction.Create(OpCodes.Stfld, paramFields[p].Import(module)));
             }
 
+            void LoadRequest()
+            {
+                invokeIl.Append(Instruction.Create(OpCodes.Ldarg_0));
+                invokeIl.Append(Instruction.Create(OpCodes.Ldfld, infoField.Import(module)));
+                invokeIl.Append(Instruction.Create(OpCodes.Ldarg_0));
+                invokeIl.Append(Instruction.Create(OpCodes.Ldfld, reqIdStateField.Import(module)));
+            }
+
+            int argumentStart = invokeIl.Body.Instructions.Count;
             if (!originalMethod.IsStatic)
             {
                 invokeIl.Append(Instruction.Create(OpCodes.Ldarg_0));
@@ -1170,14 +1211,12 @@ namespace PurrNet.Codegen
                 invokeIl.Append(Instruction.Create(OpCodes.Ldarg_0));
                 invokeIl.Append(Instruction.Create(OpCodes.Ldfld, paramFields[p].Import(module)));
             }
-            invokeIl.Append(Instruction.Create(OpCodes.Call, GetOriginalMethod(originalMethod)));
+            EmitRpcInvocation(module, invokeIl, rpcReqRespType, argumentStart, GetOriginalMethod(originalMethod),
+                reqIdStateField == null ? null : LoadRequest);
 
             if (reqIdStateField != null)
             {
-                invokeIl.Append(Instruction.Create(OpCodes.Ldarg_0));
-                invokeIl.Append(Instruction.Create(OpCodes.Ldfld, infoField.Import(module)));
-                invokeIl.Append(Instruction.Create(OpCodes.Ldarg_0));
-                invokeIl.Append(Instruction.Create(OpCodes.Ldfld, reqIdStateField.Import(module)));
+                LoadRequest();
                 var getNetworkManager = identityType.GetProperty("networkManager").GetMethod.Import(module);
                 var getNetworkManagerModule = networkModule.GetProperty("networkManager").GetMethod.Import(module);
                 if (originalMethod.IsStatic)
@@ -1698,14 +1737,22 @@ namespace PurrNet.Codegen
                 }
             }
 
+            void LoadRequest()
+            {
+                code.Append(Instruction.Create(OpCodes.Ldarg, info));
+                code.Append(Instruction.Create(OpCodes.Ldloc, requestId));
+            }
+
             // call 'CallGeneric'
+            int argumentStart = code.Body.Instructions.Count;
             code.Append(!rpcMethod.Signature.isStatic
                 ? Instruction.Create(OpCodes.Ldarg_0)
                 : Instruction.Create(OpCodes.Ldtoken, originalMethod.DeclaringType));
 
             code.Append(Instruction.Create(OpCodes.Ldstr, originalMethod.Name)); // methodName
             code.Append(Instruction.Create(OpCodes.Ldloc, headerValue)); // rpcHeader
-            code.Append(Instruction.Create(OpCodes.Call, callGenericMethod)); // CallGeneric
+            EmitRpcInvocation(module, code, rpcReqRespType, argumentStart, callGenericMethod,
+                requestId == null ? null : LoadRequest);
 
             if (requestId != null)
             {
@@ -1718,8 +1765,7 @@ namespace PurrNet.Codegen
                         return;
                     }
 
-                    code.Append(Instruction.Create(OpCodes.Ldarg, info));
-                    code.Append(Instruction.Create(OpCodes.Ldloc, requestId));
+                    LoadRequest();
                     PushNetworkManager(newMethod, isNetworkClass, code, mainManagerGetter, getNetworkManagerModule, getNetworkManager);
 
                     var taskType = genericInstance.GenericArguments[0];
@@ -1750,8 +1796,7 @@ namespace PurrNet.Codegen
                 }
                 else if (originalMethod.ReturnType != module.TypeSystem.Void)
                 {
-                    code.Append(Instruction.Create(OpCodes.Ldarg, info));
-                    code.Append(Instruction.Create(OpCodes.Ldloc, requestId));
+                    LoadRequest();
 
                     // load networkManager
                     if (newMethod.IsStatic)
