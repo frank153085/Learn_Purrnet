@@ -103,13 +103,14 @@ namespace PurrNet.Modules
         public readonly bool hasOnly;
 
         public ObserverFilter(PlayerID skipA, bool hasSkipA, PlayerID skipB, bool hasSkipB)
+            : this(skipA, hasSkipA, skipB, hasSkipB, default, false) { }
+
+        // Owner-only sends with no owner are rejected before building the recipient list.
+        internal ObserverFilter(in RPCSignature signature, PlayerID sender, PlayerID? owner, bool ownerOnly = false)
+            : this(sender, signature.runLocally || signature.excludeSender,
+                owner.GetValueOrDefault(), signature.excludeOwner && owner.HasValue,
+                owner.GetValueOrDefault(), ownerOnly)
         {
-            this.skipA = skipA;
-            this.hasSkipA = hasSkipA;
-            this.skipB = skipB;
-            this.hasSkipB = hasSkipB;
-            only = default;
-            hasOnly = false;
         }
 
         public ObserverFilter(PlayerID skipA, bool hasSkipA, PlayerID skipB, bool hasSkipB, PlayerID only, bool hasOnly)

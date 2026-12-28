@@ -16,20 +16,27 @@ namespace PurrNet
     {
         private HashSet<PlayerID> _waiting;
 
-        internal PlayerID? transfer;
-        internal bool pending => transfer.HasValue || _waiting is { Count: > 0 };
-        internal bool IsJoining(PlayerID player) => _waiting?.Contains(player) == true;
-        internal void Add(PlayerID player) => (_waiting ??= new HashSet<PlayerID>()).Add(player);
+        private PlayerID? _transfer;
+        internal bool pending => _transfer.HasValue || _waiting is { Count: > 0 };
+
+        // An admission already promises a full snapshot, even if ownership changes mid-callback.
+        internal bool HasAdmissionSnapshot(PlayerID player) => _waiting?.Contains(player) == true;
+
+        internal void Add(PlayerID player, bool ownershipChange = false)
+        {
+            if (ownershipChange) _transfer = player;
+            else (_waiting ??= new HashSet<PlayerID>()).Add(player);
+        }
 
         internal void Remove(PlayerID player)
         {
-            if (transfer == player) transfer = null;
+            if (_transfer == player) _transfer = null;
             _waiting?.Remove(player);
         }
 
         internal void Clear()
         {
-            transfer = null;
+            _transfer = null;
             _waiting?.Clear();
         }
 
@@ -39,7 +46,7 @@ namespace PurrNet
             {
                 var player = targets[i];
                 if (player == PlayerID.hostView) player = localPlayer;
-                if (transfer == player || IsJoining(player))
+                if (_transfer == player || HasAdmissionSnapshot(player))
                     targets.RemoveAt(i);
             }
         }

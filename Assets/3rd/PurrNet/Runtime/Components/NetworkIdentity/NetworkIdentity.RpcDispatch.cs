@@ -106,11 +106,7 @@ namespace PurrNet
             if (observers.Count == 0)
                 return;
 
-            var ownerId = cachedOwner.GetValueOrDefault();
-            var filter = new ObserverFilter(
-                networkManager.localPlayer, signature.runLocally || signature.excludeSender,
-                ownerId, signature.excludeOwner && cachedOwner.HasValue,
-                ownerId, ownerOnly);
+            var filter = new ObserverFilter(in signature, networkManager.localPlayer, cachedOwner, ownerOnly);
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
             if (Statistics.shouldTrack)
             {

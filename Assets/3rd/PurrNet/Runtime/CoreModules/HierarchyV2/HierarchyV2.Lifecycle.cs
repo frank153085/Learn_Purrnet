@@ -80,12 +80,16 @@ namespace PurrNet.Modules
             public float msPerFrame;
         }
 
-        private void DeferDespawn(NetworkIdentity identity, GameObject tree, List<NetworkIdentity> children,
+        private bool TryDeferDespawn(NetworkIdentity identity, GameObject tree, List<NetworkIdentity> children,
             bool bypassPermissions = false, bool bypassBroadcast = false, bool destroyAsync = false, float msPerFrame = 0)
         {
+            if (_lifecycleDepth == 0)
+                return false;
+
+            // During callbacks an obsolete or duplicate request is consumed, never run inline.
             var id = identity.GetNetworkID(_asServer) ?? identity.id;
             if (!id.HasValue || !_registry.IsRegistered(id.Value, identity))
-                return;
+                return true;
 
             _deferredDespawns ??= new List<DespawnRequest>();
             int index = _deferredDespawns.Count;
@@ -93,7 +97,7 @@ namespace PurrNet.Modules
             {
                 var previous = _deferredDespawns[i].identity;
                 if (ReferenceEquals(previous, identity))
-                    return;
+                    return true;
 
                 // A parent goes first. Keep the child's request until unregister
                 // in case a later callback moves it out of this network tree.
@@ -106,6 +110,7 @@ namespace PurrNet.Modules
                 id = id.Value, identity = identity, tree = tree, bypassPermissions = bypassPermissions,
                 bypassBroadcast = bypassBroadcast, destroyAsync = destroyAsync, msPerFrame = msPerFrame
             });
+            return true;
         }
 
         // Called before removal listeners. A listener may re-register even the

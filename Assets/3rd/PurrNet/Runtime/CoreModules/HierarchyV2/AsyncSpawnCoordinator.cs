@@ -220,23 +220,20 @@ namespace PurrNet.Modules
                 return;
             }
 
-            var reserved = ListPool<NetworkID>.Instantiate();
             for (var i = 0; i < data.prototype.framework.Count; i++)
             {
                 var id = data.prototype.framework[i].id;
                 if (_registry.Contains(id) || !_reservedIds.Add(id))
                 {
-                    for (var j = 0; j < reserved.Count; j++)
-                        _reservedIds.Remove(reserved[j]);
-                    ListPool<NetworkID>.Destroy(reserved);
+                    // Only the prefix belongs to this attempt. The conflicting ID may belong to another spawn.
+                    for (var j = 0; j < i; j++)
+                        _reservedIds.Remove(data.prototype.framework[j].id);
                     PurrLogger.LogError($"Async spawn packet {data.packetIdx} contains an identity id that is already active or pending: {id}.",
                         filePath: HierarchyV2.SpawnLogSource);
                     Reject(data);
                     return;
                 }
-                reserved.Add(id);
             }
-            ListPool<NetworkID>.Destroy(reserved);
 
             var prefabId = data.prototype.framework[0].pid.prefabId;
             if (!_host.TryGetPrefabData(prefabId, out var prefabData) || !prefabData.prefab)

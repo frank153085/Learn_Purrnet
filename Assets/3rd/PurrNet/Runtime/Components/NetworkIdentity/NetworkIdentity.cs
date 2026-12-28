@@ -1256,12 +1256,9 @@ namespace PurrNet
         internal void TriggerOnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer, bool isSpawner)
         {
             RecacheHasConnectedOwner();
-            if (asServer && !isSpawner && newOwner.HasValue && IsObserver(newOwner.Value))
-            {
-                foreach (var module in _moduleRegistry.registered)
-                    if (module.awaitingSnapshot is { } snapshots && module.ownerOnly)
-                        snapshots.transfer = newOwner;
-            }
+            bool transfer = asServer && !isSpawner;
+            if (transfer && newOwner.HasValue && IsObserver(newOwner.Value))
+                BeginObserverSnapshots(newOwner.Value, ownershipChange: true);
 
             try
             {
@@ -1304,7 +1301,7 @@ namespace PurrNet
 
             // ownerOnly modules scope visibility by ownership, but the identity observer set doesn't
             // change on transfer, so no add/remove fires. Emulate it so their catch-up logic runs.
-            if (asServer && !isSpawner)
+            if (transfer)
             {
                 for (int i = 0; i < _moduleRegistry.registered.Count; i++)
                 {
@@ -1328,7 +1325,7 @@ namespace PurrNet
                     if (newOwner.HasValue && IsObserver(newOwner.Value))
                     {
                         // Giving ownership inside OnObserverAdded must not send two snapshots.
-                        if (module.awaitingSnapshot?.IsJoining(newOwner.Value) == true)
+                        if (module.awaitingSnapshot?.HasAdmissionSnapshot(newOwner.Value) == true)
                             continue;
                         try
                         {

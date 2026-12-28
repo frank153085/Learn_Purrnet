@@ -351,90 +351,47 @@ namespace PurrNet.Modules
             }
 
             bool isAnyVisible = false;
+            bool added = false;
+            bool removed = false;
             Span<sbyte> changes = stackalloc sbyte[identities.Length];
 
             for (var i = 0; i < identities.Length; i++)
             {
+                changes[i] = 0;
                 var identity = identities[i];
                 if (!identity)
                     continue;
 
-                if (identity.whitelist.Contains(player))
+                // Explicit lists bypass rule inheritance. The whitelist takes precedence.
+                bool visible = identity.whitelist.Contains(player);
+                if (!visible && !identity.blacklist.Contains(player))
                 {
-                    // A player that still has to load this identity's prefab does not see it yet,
-                    // and so not its children either: a child sent ahead would have no parent there.
-                    if (ShouldAddObserver(player, identity))
-                    {
-                        isAnyVisible = true;
-                        if (identity.TryAddObserver(player))
-                            changes[i] = 1;
-                    }
-                    continue;
+                    var rule = identity.GetOverrideOrDefault(rules);
+                    if (rule && rule.childrenInherit)
+                        rules = rule;
+                    visible = !rule || identity.owner == player || rule.CanSee(player, identity);
                 }
 
-                if (identity.blacklist.Contains(player))
+                if (!visible)
                 {
                     if (identity.TryRemoveObserver(player))
+                    {
+                        removed = true;
                         changes[i] = -1;
-                    continue;
-                }
-
-                var r = identity.GetOverrideOrDefault(rules);
-
-                if (r && r.childrenInherit)
-                    rules = r;
-
-                if (!r)
-                {
-                    // A player that still has to load this identity's prefab does not see it yet,
-                    // and so not its children either: a child sent ahead would have no parent there.
-                    if (ShouldAddObserver(player, identity))
-                    {
-                        isAnyVisible = true;
-                        if (identity.TryAddObserver(player))
-                            changes[i] = 1;
                     }
                     continue;
                 }
 
-                if (identity.owner == player)
-                {
-                    // A player that still has to load this identity's prefab does not see it yet,
-                    // and so not its children either: a child sent ahead would have no parent there.
-                    if (ShouldAddObserver(player, identity))
-                    {
-                        isAnyVisible = true;
-                        if (identity.TryAddObserver(player))
-                            changes[i] = 1;
-                    }
+                // Even a whitelisted owner must load the prefab before receiving its children.
+                if (!ShouldAddObserver(player, identity))
                     continue;
-                }
 
-                if (!r.CanSee(player, identity))
+                isAnyVisible = true;
+                if (identity.TryAddObserver(player))
                 {
-                    if (identity.TryRemoveObserver(player))
-                        changes[i] = -1;
+                    added = true;
+                    changes[i] = 1;
                 }
-                else
-                {
-                    // A player that still has to load this identity's prefab does not see it yet,
-                    // and so not its children either: a child sent ahead would have no parent there.
-                    if (ShouldAddObserver(player, identity))
-                    {
-                        isAnyVisible = true;
-                        if (identity.TryAddObserver(player))
-                            changes[i] = 1;
-                    }
-                }
-            }
-
-            bool added = false;
-            bool removed = false;
-
-            for (var i = 0; i < changes.Length; i++)
-            {
-                added |= changes[i] > 0;
-                removed |= changes[i] < 0;
             }
 
             if (!added && !removed)

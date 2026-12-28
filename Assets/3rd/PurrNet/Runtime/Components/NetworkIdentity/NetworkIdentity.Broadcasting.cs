@@ -120,17 +120,15 @@ namespace PurrNet
                 return players;
             }
 
-            var cachedOwner = owner;
             var cachedLocalPlayer = networkManager.localPlayer;
+            var filter = new ObserverFilter(in signature, cachedLocalPlayer, owner);
 
             for (var i = 0; i < observers.Count; i++)
             {
                 var player = observers[i];
-                bool isLocalPlayer = player == cachedLocalPlayer;
-
-                if (NetworkIdentityRpcRouting.ExcludesObserver(in signature, in player, in cachedOwner, isLocalPlayer))
+                if (filter.ShouldSkip(player))
                 {
-                    if (isLocalPlayer && isServer && networkManager.keepsHostView)
+                    if (player == cachedLocalPlayer && isServer && networkManager.keepsHostView)
                         players.Add(PlayerID.hostView);
                     continue;
                 }

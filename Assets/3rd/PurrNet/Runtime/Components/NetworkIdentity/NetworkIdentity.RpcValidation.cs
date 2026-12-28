@@ -136,15 +136,13 @@ namespace PurrNet
             if (ownerOnly && !cachedOwner.HasValue)
                 return !isClient;
 
+            var filter = new ObserverFilter(in signature, info.sender, cachedOwner, ownerOnly);
             using var players = DisposableList<PlayerID>.Create(observers.Count);
             for (int i = 0; i < observers.Count; ++i)
             {
                 var observer = observers[i];
-                if (NetworkIdentityRpcRouting.ExcludesObserver(in signature, in observer, in cachedOwner, observer == info.sender))
-                    continue;
-                if (ownerOnly && observer != cachedOwner.Value)
-                    continue;
-                players.Add(observer);
+                if (!filter.ShouldSkip(observer))
+                    players.Add(observer);
             }
 
             if (signature.immediate)

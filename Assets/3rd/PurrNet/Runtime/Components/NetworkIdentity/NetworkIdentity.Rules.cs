@@ -228,9 +228,12 @@ namespace PurrNet
             return rules && rules.HasRemoveOwnershipAuthority(this, player, asServer);
         }
 
-        internal bool TryAddObserver(PlayerID player)
+        internal bool TryAddObserver(PlayerID player) =>
+            _observerState.pending?.Contains(player) != true && AddActiveObserver(player);
+
+        private bool AddActiveObserver(PlayerID player)
         {
-            if (_observerState.members.Contains(player) || _observerState.pending?.Contains(player) == true)
+            if (!_observerState.members.Add(player))
                 return false;
 
             if (_observerState.active.Count == 0 && networkManager)
@@ -241,7 +244,6 @@ namespace PurrNet
             }
 
             _observerState.active.Add(player);
-            _observerState.members.Add(player);
             BeginObserverSnapshots(player);
             observersVersion++;
             return true;
@@ -249,30 +251,27 @@ namespace PurrNet
 
         // The entire batch may already be visible when the first user callback writes.
         // Mark each recipient at admission, before even the pre-add callbacks run.
-        private void BeginObserverSnapshots(PlayerID player)
+        private void BeginObserverSnapshots(PlayerID player, bool ownershipChange = false)
         {
             foreach (var module in _moduleRegistry.registered)
-                module.awaitingSnapshot?.Add(player);
+                if (module.awaitingSnapshot is { } snapshots && (!ownershipChange || module.ownerOnly))
+                    snapshots.Add(player, ownershipChange);
         }
 
-        private void EndObserverSnapshots(PlayerID player)
+        private bool RemoveActiveObserver(PlayerID player)
         {
+            if (!_observerState.members.Remove(player))
+                return false;
+
+            _observerState.active.Remove(player);
             foreach (var module in _moduleRegistry.registered)
                 module.awaitingSnapshot?.Remove(player);
+            observersVersion++;
+            return true;
         }
 
-        internal bool TryRemoveObserver(PlayerID player)
-        {
-            if (_observerState.members.Remove(player))
-            {
-                _observerState.active.Remove(player);
-                EndObserverSnapshots(player);
-                observersVersion++;
-                return true;
-            }
-
-            return TryRemovePendingObserver(player);
-        }
+        internal bool TryRemoveObserver(PlayerID player) =>
+            RemoveActiveObserver(player) || TryRemovePendingObserver(player);
 
         internal void SetMutedObserver(PlayerID player, bool muted) => _observerState.SetMuted(player, muted);
 
@@ -280,12 +279,9 @@ namespace PurrNet
 
         internal bool TryMoveObserverToPending(PlayerID player)
         {
-            if (!_observerState.members.Remove(player))
+            if (!RemoveActiveObserver(player))
                 return false;
 
-            _observerState.active.Remove(player);
-            EndObserverSnapshots(player);
-            observersVersion++;
             _observerState.AddPending(player);
             return true;
         }
@@ -295,12 +291,7 @@ namespace PurrNet
             if (!_observerState.TryRemovePending(player))
                 return false;
 
-            if (_observerState.members.Add(player))
-            {
-                _observerState.active.Add(player);
-                BeginObserverSnapshots(player);
-                observersVersion++;
-            }
+            AddActiveObserver(player);
             return true;
         }
 

@@ -21,13 +21,6 @@ namespace PurrNet
         public static bool ShouldLogSendFailure(in RPCSignature signature) =>
             !signature.runLocally && signature.channel is Channel.ReliableOrdered or Channel.ReliableUnordered;
 
-        public static bool ExcludesObserver(in RPCSignature signature, in PlayerID observer,
-            in PlayerID? owner, bool isSender)
-        {
-            return (isSender && (signature.runLocally || signature.excludeSender))
-                   || (signature.excludeOwner && observer == owner);
-        }
-
         // GetTargets returns an independent pooled list. The signature can hold a caller-owned list.
         public static void RetainOwner(DisposableList<PlayerID> players, PlayerID owner)
         {

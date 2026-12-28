@@ -118,6 +118,39 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void VisibilityOverridesChangeOnlyTheAffectedSiblingUntilTheLastObserverLeaves()
+        {
+            var go = _identity.gameObject;
+            var sibling = go.AddComponent<NetworkIdentity>();
+            var visibility = new Modules.VisilityV2(go.AddComponent<NetworkManager>());
+            var allow = (Collections.PurrHashSet<PlayerID>)_identity.whitelist;
+            var deny = (Collections.PurrHashSet<PlayerID>)_identity.blacklist;
+            var events = new System.Collections.Generic.List<string>();
+            visibility.visibilityChanged += (_, _, visible) => events.Add(visible ? "show" : "hide");
+            visibility.observerChanged += (_, member, added) =>
+            {
+                Assert.AreSame(_identity, member);
+                events.Add(added ? "add" : "remove");
+            };
+
+            deny.Add(A);
+            allow.Add(A);
+            visibility.RefreshVisibilityForGameObject(A, _identity);
+            Assert.IsTrue(_identity.IsObserver(A));
+            Assert.IsTrue(sibling.IsObserver(A));
+            allow.Remove(A);
+            visibility.RefreshVisibilityForGameObject(A, _identity);
+            visibility.RefreshVisibilityForGameObject(A, _identity);
+            Assert.IsFalse(_identity.IsObserver(A));
+            allow.Add(A);
+            visibility.RefreshVisibilityForGameObject(A, _identity);
+            allow.Remove(A);
+            ((Collections.PurrHashSet<PlayerID>)sibling.blacklist).Add(A);
+            visibility.RefreshVisibilityForGameObject(A, _identity);
+            CollectionAssert.AreEqual(new[] { "show", "remove", "add", "hide" }, events);
+        }
+
+        [Test]
         public void VisibilityOverridesAreIndependentOfMembership()
         {
             var observers = new IdentityObservers(4);

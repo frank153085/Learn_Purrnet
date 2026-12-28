@@ -114,13 +114,15 @@ namespace PurrNet.Tests
                 };
                 foreach (var owner in owners)
                 {
-                    var filter = new ObserverFilter(sender, signature.runLocally || signature.excludeSender,
-                        owner.GetValueOrDefault(), signature.excludeOwner && owner.HasValue);
+                    var filter = new ObserverFilter(in signature, sender, owner);
+                    var ownerOnly = new ObserverFilter(in signature, sender, owner, true);
                     foreach (var observer in observers)
                     {
-                        bool excluded = NetworkIdentityRpcRouting.ExcludesObserver(in signature,
-                            in observer, in owner, observer == sender);
-                        Assert.AreEqual(filter.ShouldSkip(observer), excluded);
+                        bool excluded = (observer == sender && (flags & 3) != 0)
+                                     || (observer == owner && flags >= 4);
+                        Assert.AreEqual(excluded, filter.ShouldSkip(observer));
+                        if (owner.HasValue)
+                            Assert.AreEqual(excluded || observer != owner, ownerOnly.ShouldSkip(observer));
                     }
                 }
             }

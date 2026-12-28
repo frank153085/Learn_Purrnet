@@ -1363,12 +1363,7 @@ namespace PurrNet.Modules
 
                     using var _ = _preObserverMarker.Auto();
                     for (var i = 0; i < children.Count; i++)
-                    {
-                        var nid = children[i];
-                        onObserverAdded?.Invoke(player, nid);
-                        nid.TriggerOnPreObserverAdded(player, false);
-                        _observerEvents.Add(player, nid, false);
-                    }
+                        OnObserverChanged(player, children[i], true);
                 }
                 else PurrLogger.LogError($"Failed to get prototype for '{scope.name}'.", scope);
                 return;
@@ -1502,89 +1497,66 @@ namespace PurrNet.Modules
         {
             using var _ = _visibilityLostMarker.Auto();
 
-            if (!_asyncObservers.HasActive)
+            bool trackAsync = _asyncObservers.HasActive;
+            var unconfirmed = trackAsync ? HashSetPool<NetworkIdentity>.Instantiate() : null;
+            var cancelled = trackAsync ? ListPool<NetworkIdentity>.Instantiate() : null;
+            var removed = trackAsync ? ListPool<NetworkIdentity>.Instantiate() : null;
+            var failed = trackAsync ? ListPool<NetworkIdentity>.Instantiate() : null;
+            try
             {
-                for (var i = 0; i < children.Count; i++)
+                if (trackAsync)
                 {
-                    var child = children[i];
-                    if (child.TryRemoveMutedObserver(player))
-                        continue;
-                    _observerEvents.Remove(player, child);
-                    child.TriggerOnObserverRemoved(player);
-                    onObserverRemoved?.Invoke(player, child);
+                    _asyncObservers.CancelIntersecting(player, children, unconfirmed, cancelled, removed);
+                    _asyncObservers.ConsumeFailedRoots(player, children, failed, unconfirmed);
                 }
 
+                foreach (var child in children)
+                    if (!child.TryRemoveMutedObserver(player) && unconfirmed?.Contains(child) != true)
+                        OnObserverChanged(player, child, false);
 
-                if (_scenePlayers.IsPlayerLoadedInScene(player, _sceneId))
-                {
-                    if (_manager.HasPendingBatchedRPCs())
-                        _manager.FlushBatchedRPCs();
-                    SendDespawnPacket(player, identity, true);
-                }
-                return;
-            }
+                if (trackAsync)
+                    foreach (var member in removed)
+                        if (member && !children.Contains(member))
+                            OnObserverChanged(player, member, false);
 
-            var unconfirmed = HashSetPool<NetworkIdentity>.Instantiate();
-            var cancelledRoots = ListPool<NetworkIdentity>.Instantiate();
-            var confirmedRemoved = ListPool<NetworkIdentity>.Instantiate();
-            var failedRoots = ListPool<NetworkIdentity>.Instantiate();
-            _asyncObservers.CancelIntersecting(player, children, unconfirmed, cancelledRoots, confirmedRemoved);
-            _asyncObservers.ConsumeFailedRoots(player, children, failedRoots, unconfirmed);
-
-            for (var i = 0; i < children.Count; i++)
-            {
-                var child = children[i];
-
-                if (child.TryRemoveMutedObserver(player) || unconfirmed.Contains(child))
-                    continue;
-
-                _observerEvents.Remove(player, child);
-                child.TriggerOnObserverRemoved(player);
-                onObserverRemoved?.Invoke(player, child);
-            }
-
-            for (var i = 0; i < confirmedRemoved.Count; i++)
-            {
-                var removed = confirmedRemoved[i];
-                if (!removed || children.Contains(removed))
-                    continue;
-                _observerEvents.Remove(player, removed);
-                removed.TriggerOnObserverRemoved(player);
-                onObserverRemoved?.Invoke(player, removed);
-            }
-
-            HashSetPool<NetworkIdentity>.Destroy(unconfirmed);
-            ListPool<NetworkIdentity>.Destroy(confirmedRemoved);
-
-            if (_scenePlayers.IsPlayerLoadedInScene(player, _sceneId))
-            {
+                if (!_scenePlayers.IsPlayerLoadedInScene(player, _sceneId))
+                    return;
                 if (_manager.HasPendingBatchedRPCs())
                     _manager.FlushBatchedRPCs();
-                bool identityCovered = false;
-                for (var i = 0; i < cancelledRoots.Count; i++)
-                {
-                    var cancelledRoot = cancelledRoots[i];
-                    if (!cancelledRoot)
-                        continue;
-                    identityCovered |= identity.transform.IsChildOf(cancelledRoot.transform);
-                    SendDespawnPacket(player, cancelledRoot, true);
-
-                    if (cancelledRoot != identity)
-                        _asyncObservers.ScheduleRetry(player, cancelledRoot);
-                }
-
-                for (var i = 0; i < failedRoots.Count; i++)
-                {
-                    var failedRoot = failedRoots[i];
-                    if (failedRoot)
-                        identityCovered |= identity.transform.IsChildOf(failedRoot.transform);
-                }
-
-                if (!identityCovered)
+                if (!trackAsync || !SendCancelledRoots(player, identity, cancelled, failed, batched: true))
                     SendDespawnPacket(player, identity, true);
             }
-            ListPool<NetworkIdentity>.Destroy(cancelledRoots);
-            ListPool<NetworkIdentity>.Destroy(failedRoots);
+            finally
+            {
+                if (trackAsync)
+                {
+                    HashSetPool<NetworkIdentity>.Destroy(unconfirmed);
+                    ListPool<NetworkIdentity>.Destroy(cancelled);
+                    ListPool<NetworkIdentity>.Destroy(removed);
+                    ListPool<NetworkIdentity>.Destroy(failed);
+                }
+            }
+        }
+
+        // A negative Ready already despawned the failed roots. Only visibility loss
+        // retries cancelled subtrees that can still become visible independently.
+        private bool SendCancelledRoots(PlayerID player, NetworkIdentity identity,
+            List<NetworkIdentity> cancelled, List<NetworkIdentity> failed, bool batched)
+        {
+            bool covered = false;
+            foreach (var root in cancelled)
+            {
+                if (!root) continue;
+                covered |= identity.transform.IsChildOf(root.transform);
+                SendDespawnPacket(player, root, batched);
+                if (batched && root != identity)
+                    _asyncObservers.ScheduleRetry(player, root);
+            }
+
+            foreach (var root in failed)
+                if (root && identity.transform.IsChildOf(root.transform))
+                    return true;
+            return covered;
         }
 
         private void SendDespawnPacket(PlayerID player, NetworkIdentity identity, bool batched)
@@ -2027,11 +1999,8 @@ namespace PurrNet.Modules
                     return;
                 }
 
-                if (_lifecycleDepth != 0)
-                {
-                    DeferDespawn(root, gameObject, children, bypassPermissions, bypassBroadcast, destroyAsync, msPerFrame);
+                if (TryDeferDespawn(root, gameObject, children, bypassPermissions, bypassBroadcast, destroyAsync, msPerFrame))
                     return;
-                }
 
                 // CompleteBeforeDespawn can run user callbacks too. Keep their requests
                 // pending until this entire tree has been unregistered and returned.
@@ -2613,11 +2582,8 @@ namespace PurrNet.Modules
             if (!_asServer && !identity.IsSpawned(false))
                 return;
 
-            if (_lifecycleDepth != 0)
-            {
-                DeferDespawn(identity, null, null);
+            if (TryDeferDespawn(identity, null, null))
                 return;
-            }
 
             var id = identity.GetNetworkID(_asServer) ?? identity.id;
             if (!id.HasValue || !_registry.TryBeginDestroy(id.Value, identity))
@@ -2755,18 +2721,7 @@ namespace PurrNet.Modules
                 _asyncObservers.ConsumeFailedRoots(player, identities.list, failedRoots.list);
                 _asyncObservers.CancelIntersecting(player, identities.list, null, cancelledRoots.list, confirmedRemoved.list);
 
-                foreach (var root in cancelledRoots.list)
-                {
-                    if (!root)
-                        continue;
-                    identityHandled |= identity.transform.IsChildOf(root.transform);
-                    SendDespawnPacket(player, root, false);
-                }
-                foreach (var root in failedRoots.list)
-                {
-                    if (root)
-                        identityHandled |= identity.transform.IsChildOf(root.transform);
-                }
+                identityHandled = SendCancelledRoots(player, identity, cancelledRoots.list, failedRoots.list, batched: false);
             }
 
             foreach (var removed in confirmedRemoved.list)
@@ -2846,8 +2801,7 @@ namespace PurrNet.Modules
             // Keep the registration visible until notifications finish, even on a host.
             try
             {
-                var observers = new DestroyedObservers(this, identity);
-                observers.Notify(id.Value);
+                NotifyDestroyedObservers(identity, id.Value);
             }
             finally
             {
