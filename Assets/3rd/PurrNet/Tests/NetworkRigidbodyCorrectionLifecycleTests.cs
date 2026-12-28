@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using NUnit.Framework;
+using static PurrNet.NetworkRigidbodyBase.CorrectionSolver;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -42,9 +43,6 @@ namespace PurrNet.Tests
 #endif
     public sealed class NetworkRigidbodyCorrectionLifecycleTests
     {
-        private delegate bool Check(in RigidbodyCorrectionData context);
-        private delegate void ApplyOverride(in RigidbodyCorrectionData context, bool recovering);
-
         private sealed class RecordingCorrection : IRigidbodyCorrectionInstance
         {
             public readonly List<string> calls = new();
@@ -138,10 +136,6 @@ namespace PurrNet.Tests
             field.SetValue(_receiver, group);
         }
 
-        // Exercise the receiver with a fixed sequence of samples, without advancing the physics world.
-        private Check Bind(string method) => (Check)Delegate.CreateDelegate(
-            typeof(Check), _receiver, typeof(NetworkRigidbodyBase).GetMethod(method, Flags));
-
         private static readonly FieldInfo Correction = typeof(NetworkRigidbodyBase).GetField("_correction", Flags);
 
         private void InstallOverride()
@@ -162,9 +156,7 @@ namespace PurrNet.Tests
             InstallOverride();
             _override.snap = snap;
             _data.positionError = 1f;
-            var apply = (ApplyOverride)Delegate.CreateDelegate(typeof(ApplyOverride), _receiver,
-                typeof(NetworkRigidbodyBase).GetMethod("ApplyOverrideCorrection", Flags));
-            apply(in _data, recovering);
+            ApplyOverrideCorrection(_receiver, in _data, recovering);
 
             CollectionAssert.AreEqual(order.Split(','), _override.calls);
             Assert.AreEqual(reason, ((RigidbodyCorrectionState)Correction.GetValue(_receiver)).lastReason);
@@ -175,12 +167,11 @@ namespace PurrNet.Tests
         public void SettledStallResetsTheOverrideBeforeNotifyingTeleportListeners()
         {
             InstallOverride();
-            var snap = Bind("TryStallSnapRecovery");
             _data.positionError = 0.25f;
             _data.targetPosition = Vector3.right * _data.positionError;
-            Assert.IsFalse(snap(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             Assert.IsEmpty(_override.calls);
-            Assert.IsTrue(snap(in _data));
+            Assert.IsTrue(TryFinishSettledStep(_receiver, in _data));
             CollectionAssert.AreEqual(new[] { "hard", "reset", "notify" }, _override.calls);
             Assert.AreEqual(1, _teleports);
         }
@@ -188,44 +179,42 @@ namespace PurrNet.Tests
         [Test]
         public void Resting_RequiresPositionRotationAndVelocityWithinTolerance()
         {
-            var resting = Bind("IsRestingAtSettledTarget");
             _data.positionError = 0.125f * 0.25f;
             _data.rotationError = 0.25f;
-            Assert.IsTrue(resting(in _data));
+            Assert.IsTrue(TryFinishSettledStep(_receiver, in _data));
             _data.positionError += 0.001f;
-            Assert.IsFalse(resting(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             _data.positionError = 0f;
             _data.rotationError += 0.001f;
-            Assert.IsFalse(resting(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             Configure("_snap.acceptableRotationError", -1f);
-            Assert.IsTrue(resting(in _data));
+            Assert.IsTrue(TryFinishSettledStep(_receiver, in _data));
             _data.useKinematicRotation = true;
-            Assert.IsFalse(resting(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             _data.rotationError = 0f;
             _data.targetLinearVelocity = Vector3.right * 0.021f;
-            Assert.IsFalse(resting(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
         }
 
         [Test]
         public void HardSnap_RequiresConsecutiveSettledStepsAndNotifiesAfterMoving()
         {
-            var snap = Bind("TryStallSnapRecovery");
             _data.positionError = 0.125f;
             _data.targetPosition = Vector3.right * _data.positionError;
-            Assert.IsFalse(snap(in _data));
-            Assert.IsFalse(snap(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
 
             _data.positionError = 0.25f;
             _data.targetPosition = Vector3.right * _data.positionError;
-            Assert.IsFalse(snap(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             _data.targetLinearVelocity = Vector3.right;
-            Assert.IsFalse(snap(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             _data.targetLinearVelocity = Vector3.zero;
-            Assert.IsFalse(snap(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             _receiver.TeleportLocal(Vector3.zero);
-            Assert.IsFalse(snap(in _data));
+            Assert.IsFalse(TryFinishSettledStep(_receiver, in _data));
             Assert.AreEqual(0, _teleports);
-            Assert.IsTrue(snap(in _data));
+            Assert.IsTrue(TryFinishSettledStep(_receiver, in _data));
             Assert.AreEqual(1, _teleports);
             Assert.AreEqual(_data.targetPosition.x, _positionAtTeleport, 0.0001f);
         }
@@ -233,30 +222,29 @@ namespace PurrNet.Tests
         [Test]
         public void RotationRecovery_EntersAboveThresholdAndResetsOnConvergenceAndTeleport()
         {
-            var recover = Bind("UpdateRotationStallRecovery");
             _data.rotationError = 20f;
             _data.targetRotation = Quaternion.Euler(0f, 0f, 20f);
-            Assert.IsFalse(recover(in _data));
-            Assert.IsFalse(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
             _data.rotationError = 30f;
             _data.targetRotation = Quaternion.Euler(0f, 0f, 30f);
-            Assert.IsFalse(recover(in _data));
-            Assert.IsTrue(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
+            Assert.IsTrue(UpdateRotationStallRecovery(_receiver, in _data));
             _data.rotationError = 2f;
-            Assert.IsTrue(recover(in _data));
+            Assert.IsTrue(UpdateRotationStallRecovery(_receiver, in _data));
             _data.rotationError = 1f;
-            Assert.IsFalse(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
 
             _data.rotationError = 30f;
-            Assert.IsFalse(recover(in _data));
-            Assert.IsTrue(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
+            Assert.IsTrue(UpdateRotationStallRecovery(_receiver, in _data));
             _receiver.TeleportLocal(Vector3.zero, Quaternion.identity);
-            Assert.IsFalse(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
             _data.useKinematicRotation = true;
-            Assert.IsFalse(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
             _data.useKinematicRotation = false;
-            Assert.IsFalse(recover(in _data));
-            Assert.IsTrue(recover(in _data));
+            Assert.IsFalse(UpdateRotationStallRecovery(_receiver, in _data));
+            Assert.IsTrue(UpdateRotationStallRecovery(_receiver, in _data));
             Assert.AreEqual(0, _teleports);
         }
     }

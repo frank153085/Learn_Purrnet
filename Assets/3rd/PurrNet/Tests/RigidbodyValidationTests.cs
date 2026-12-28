@@ -24,6 +24,33 @@ namespace PurrNet.Tests
         [TearDown]
         public void TearDown() => Object.DestroyImmediate(_body.gameObject);
 
+        private sealed class CountingOrigin : INetworkRigidbodyPositionTransform
+        {
+            public int captures;
+
+            public double3 ToAbsolute(NetworkRigidbodyBase self, Vector3 localWorldPos) =>
+                new double3(++captures + 0.125, 0, 0);
+
+            public Vector3 ToLocal(NetworkRigidbodyBase self, double3 absolutePosition) => Vector3.zero;
+        }
+
+        [Test]
+        public void ChangeDetectionValidationAndEncodingUseTheSameAbsoluteSample()
+        {
+            var origin = new CountingOrigin();
+            _body.SetPositionTransform(origin);
+            var sample = new NetworkRigidbodyBase.ControllerSample(_body);
+            var send = RigidbodySendState.Create();
+            Assert.IsTrue(send.HasChanged(in sample.sync, RigidbodySyncThresholds.Default));
+            Assert.IsTrue(_validator.ValidateLocal(_body, in sample, "test", out bool zero));
+            Assert.IsFalse(zero);
+            var wire = sample.sync.Encode(sample.identity, sample.soft, 1, 7);
+            Assert.AreEqual(1, origin.captures);
+            Assert.AreEqual(RigidbodyPositionFrame.Absolute, wire.positionFrame);
+            Assert.AreEqual(1.125, wire.absolutePosition.x);
+            Assert.AreEqual(7u, wire.sequence);
+        }
+
         private static RigidbodyStateData Sample() => new()
         {
             positionFrame = RigidbodyPositionFrame.World,
@@ -104,18 +131,25 @@ namespace PurrNet.Tests
         public void AnInvalidCorrectionDoesNotPermanentlyDisableCorrections()
         {
             LogAssert.Expect(LogType.Error, new Regex("Rejected NetworkRigidbody correction"));
-            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.positiveInfinity, Quaternion.identity,
-                default, default, out _, out _));
-            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.right, new Quaternion(0, 0, 0, float.NaN),
-                default, default, out _, out _));
-            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.right, Quaternion.identity,
-                Vector3.negativeInfinity, default, out _, out _));
-            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.right, Quaternion.identity,
-                default, Vector3.positiveInfinity, out _, out _));
-            Assert.IsTrue(_body.TryGetCorrectionErrors(Vector3.right, Quaternion.identity,
-                default, default, out float positionError, out float rotationError));
-            Assert.AreEqual(1, positionError, 0.001);
-            Assert.AreEqual(0, rotationError, 0.001);
+            var ctx = new RigidbodyCorrectionData
+            {
+                targetPosition = Vector3.positiveInfinity,
+                targetRotation = Quaternion.identity
+            };
+            Assert.IsFalse(_body.TryGetCorrectionErrors(ref ctx));
+            ctx.targetPosition = Vector3.right;
+            ctx.targetRotation = new Quaternion(0, 0, 0, float.NaN);
+            Assert.IsFalse(_body.TryGetCorrectionErrors(ref ctx));
+            ctx.targetRotation = Quaternion.identity;
+            ctx.targetLinearVelocity = Vector3.negativeInfinity;
+            Assert.IsFalse(_body.TryGetCorrectionErrors(ref ctx));
+            ctx.targetLinearVelocity = default;
+            ctx.targetAngularVelocity = Vector3.positiveInfinity;
+            Assert.IsFalse(_body.TryGetCorrectionErrors(ref ctx));
+            ctx.targetAngularVelocity = default;
+            Assert.IsTrue(_body.TryGetCorrectionErrors(ref ctx));
+            Assert.AreEqual(1, ctx.positionError, 0.001);
+            Assert.AreEqual(0, ctx.rotationError, 0.001);
         }
     }
 }

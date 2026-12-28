@@ -36,6 +36,15 @@ namespace PurrNet
             this.parent = parent;
         }
 
+        public readonly bool HasChanged(in RigidbodySyncTarget sample, in RigidbodySyncThresholds thresholds)
+        {
+            return sample.parent != parent
+                || math.distance(sample.position, position) > thresholds.positionChangeThreshold
+                || Quaternion.Angle(sample.rotation, rotation) > thresholds.rotationChangeThreshold
+                || Vector3.Distance(sample.linearVelocity, linearVelocity) > thresholds.velocityStopThreshold
+                || Vector3.Distance(sample.angularVelocity, angularVelocity) > thresholds.velocityStopThreshold;
+        }
+
         public void ResetForceSyncWindow()
         {
             forceSyncOneShot = false;

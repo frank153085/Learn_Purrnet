@@ -25,92 +25,95 @@ namespace PurrNet
         {
             return IsFinite(bodyPosition)
                    && IsFinite(bodyRotation)
-                   && IsFinite(GetLinearVelocity())
+                   && IsFinite(bodyLinearVelocity)
                    && IsFinite(bodyAngularVelocity);
         }
 
-        private bool ValidateLocalStateForSync(string source, out bool zeroVelocities)
+        // One controller decision uses one pose, including the parent motion and converter output.
+        // Keep full precision for the baseline. Quantization only happens after local validation.
+        [DontPack]
+        internal readonly struct ControllerSample
         {
-            zeroVelocities = false;
-            var parentIdentity = GetSyncParentIdentity(out var isSoftParent);
-            var parent = parentIdentity ? parentIdentity.transform : null;
-            var localPosition = bodyPosition;
-            var localRotation = bodyRotation;
-            var localLinearVelocity = GetLinearVelocity();
-            var localAngularVelocity = bodyAngularVelocity;
-            var syncPosition = ReadSyncPosition(parent);
-            var syncRotation = ReadRotation(parent);
-            var syncLinearVelocity = ReadLinearVelocity(parent);
-            var syncAngularVelocity = ReadAngularVelocity(parent);
+            public readonly NetworkIdentity identity;
+            public readonly bool soft;
+            public readonly Vector3 position;
+            public readonly Quaternion rotation;
+            public readonly Vector3 linear;
+            public readonly Vector3 angular;
+            public readonly RigidbodySyncTarget sync;
 
-            bool finite = IsFinite(localPosition)
-                          && HasFiniteRotationAndVelocities(localRotation, localLinearVelocity, localAngularVelocity)
-                          && IsFinite(syncPosition)
-                          && HasFiniteRotationAndVelocities(syncRotation, syncLinearVelocity, syncAngularVelocity);
-            bool packable = RigidbodyStateValidator.IsHalfPackable(syncLinearVelocity) && RigidbodyStateValidator.IsHalfPackable(syncAngularVelocity);
+            public bool finite => IsFinite(position) && HasFiniteRotationAndVelocities(rotation, linear, angular);
 
-            if (finite && !packable && bodyIsKinematic)
+            public bool ShouldSend(NetworkRigidbodyBase body, bool forceReliable, out bool reliable, out bool settled)
             {
-                zeroVelocities = true;
-                packable = true;
+                bool slow = sync.IsSettled(body._thresholds.velocityStopThreshold);
+                bool sleeping = body.bodyIsSleeping;
+                settled = body.bodyIsKinematic || sleeping || slow;
+                reliable = forceReliable || (settled && !body._send.wasSettled);
+                return reliable || body.isInForceSyncWindow || (slow && !sleeping)
+                    || body._send.HasChanged(in sync, in body._thresholds);
             }
 
-            if (!finite || !packable)
+            public ControllerSample(NetworkRigidbodyBase body)
             {
-                if (_validator.CanReportLocalError)
+                identity = body.GetSyncParentIdentity(out soft);
+                bool present = body.hasBody;
+                position = present ? body.bodyPosition : body.transform.position;
+                rotation = present ? body.bodyRotation : body.transform.rotation;
+                linear = present ? body.bodyLinearVelocity : Vector3.zero;
+                angular = present ? body.bodyAngularVelocity : Vector3.zero;
+                var parent = identity ? identity.transform : null;
+                var frame = body.GetPositionFrame(parent);
+                var velocity = linear;
+                var spin = angular;
+                var orientation = rotation;
+                double3 point;
+                if (parent)
                 {
-                    string reason = finite
-                        ? "velocity exceeds HalfVector3 range"
-                        : "state contains NaN or Infinity";
-                    PurrLogger.LogError(
-                        $"Rejected {GetType().Name} state before sync because {reason}.\n" +
-                        $"source={source} {GetNetworkContext(parentIdentity, isSoftParent)}\n" +
-                        $"local: pos={localPosition} rot={localRotation} velocity={localLinearVelocity} angularVelocity={localAngularVelocity}\n" +
-                        $"sync: pos={syncPosition} rot={syncRotation} velocity={syncLinearVelocity} angularVelocity={syncAngularVelocity}\n" +
-                        _validator.GetPreviousControllerSample(), this);
+                    body.GetParentPose(parent, out var origin, out var basis);
+                    var scale = parent.lossyScale;
+                    var inverse = Quaternion.Inverse(basis);
+                    point = ToD3(NetworkRigidbodyFrameMath.InverseScale(inverse * (position - origin), scale));
+                    orientation = inverse * rotation;
+                    if (present)
+                    {
+                        Vector3 pointVelocity = default, parentSpin = default;
+                        if (body.TryGetParentBodyMotion(parent, out var speed, out var parentAngular, out var center))
+                        {
+                            pointVelocity = NetworkRigidbodyFrameMath.GetPointVelocity(speed, parentAngular, center, position);
+                            parentSpin = parentAngular;
+                        }
+                        velocity = NetworkRigidbodyFrameMath.ToParentLinearVelocity(linear, pointVelocity, basis, scale);
+                        spin = NetworkRigidbodyFrameMath.ToParentAngularVelocity(angular, parentSpin, basis);
+                    }
+                }
+                else
+                {
+                    point = body.WorldToSyncNoParent(position);
                 }
 
-                _validator.MarkLocalError();
-                return false;
+                sync = new RigidbodySyncTarget
+                {
+                    parent = parent, positionFrame = frame, position = point, rotation = orientation,
+                    linearVelocity = PlausibleOrZero(velocity, maxPlausibleLinearSpeed),
+                    angularVelocity = PlausibleOrZero(spin, maxPlausibleAngularSpeed)
+                };
             }
-
-            if (_validator.BeginValidLocalSample(syncLinearVelocity, syncAngularVelocity, out bool largePackedVelocity))
-            {
-                PurrLogger.LogWarning(
-                    $"{GetType().Name} velocity is approaching HalfVector3 range.\n" +
-                    $"source={source} {GetNetworkContext(parentIdentity, isSoftParent)}\n" +
-                    $"local: pos={localPosition} velocity={localLinearVelocity} angularVelocity={localAngularVelocity}\n" +
-                    $"sync: pos={syncPosition} velocity={syncLinearVelocity} angularVelocity={syncAngularVelocity}\n" +
-                    _validator.GetPreviousControllerSample(), this);
-            }
-
-            _validator.RememberLocal(localPosition, syncPosition, localLinearVelocity, localAngularVelocity,
-                largePackedVelocity);
-            return true;
         }
 
-        internal bool TryGetCorrectionErrors(
-            Vector3 worldTargetPosition,
-            Quaternion worldTargetRotation,
-            Vector3 worldTargetLinearVelocity,
-            Vector3 worldTargetAngularVelocity,
-            out float positionError,
-            out float rotationError)
+        internal bool TryGetCorrectionErrors(ref RigidbodyCorrectionData ctx)
         {
-            positionError = 0f;
-            rotationError = 0f;
-
             bool valid = IsFinite(_target.position)
                          && HasFiniteRotationAndVelocities(_target.rotation, _target.linearVelocity, _target.angularVelocity)
-                         && IsFinite(worldTargetPosition)
-                         && HasFiniteRotationAndVelocities(worldTargetRotation, worldTargetLinearVelocity, worldTargetAngularVelocity)
+                         && IsFinite(ctx.targetPosition)
+                         && HasFiniteRotationAndVelocities(ctx.targetRotation, ctx.targetLinearVelocity, ctx.targetAngularVelocity)
                          && IsCurrentRigidbodyStateFinite();
 
             if (valid)
             {
-                positionError = GetPositionError(worldTargetPosition);
-                rotationError = Quaternion.Angle(bodyRotation, NormalizeQuaternion(worldTargetRotation));
-                valid = IsFinite(positionError) && IsFinite(rotationError);
+                ctx.positionError = GetPositionError(ctx.targetPosition);
+                ctx.rotationError = Quaternion.Angle(bodyRotation, NormalizeQuaternion(ctx.targetRotation));
+                valid = IsFinite(ctx.positionError) && IsFinite(ctx.rotationError);
             }
 
             if (valid)
@@ -125,7 +128,7 @@ namespace PurrNet
                     $"Rejected {GetType().Name} correction because its state contains NaN or Infinity.\n" +
                     $"{GetNetworkContext(_target.parent ? _target.parent.GetComponent<NetworkIdentity>() : null, _parentBinding.soft != null)}\n" +
                     $"target sync: pos={_target.position} rot={_target.rotation} velocity={_target.linearVelocity} angularVelocity={_target.angularVelocity}\n" +
-                    $"target world: pos={worldTargetPosition} rot={worldTargetRotation} velocity={worldTargetLinearVelocity} angularVelocity={worldTargetAngularVelocity}\n" +
+                    $"target world: pos={ctx.targetPosition} rot={ctx.targetRotation} velocity={ctx.targetLinearVelocity} angularVelocity={ctx.targetAngularVelocity}\n" +
                     $"buffer={_playback.count}/{RigidbodySnapshotBuffer.Capacity} sample={_playback.diagnostics.FormatMode()} latestRaw={_playback.diagnostics.rawPosition}\n" +
                     GetCurrentRigidbodyState(), this);
             }
@@ -139,15 +142,8 @@ namespace PurrNet
         {
             ClearBuffer();
 
-            var parentIdentity = GetSyncParentIdentity(out _);
-            var parent = parentIdentity ? parentIdentity.transform : null;
-            _target.position = ReadSyncPosition(parent);
-            _target.rotation = ReadRotation(parent);
-            _target.linearVelocity = ReadLinearVelocity(parent);
-            _target.angularVelocity = ReadAngularVelocity(parent);
-            _target.parent = parent;
-            _target.positionFrame = GetPositionFrame(parent);
-            _playback.diagnostics.Reject(_target.position, parent, _target.positionFrame);
+            _target = new ControllerSample(this).sync;
+            _playback.diagnostics.Reject(_target.position, _target.parent, _target.positionFrame);
             _correction.lastReason = "Invalid state rejected";
         }
 
@@ -166,7 +162,7 @@ namespace PurrNet
             if (!hasBody)
                 return "rigidbody=<null>";
 
-            return $"rigidbody: pos={bodyPosition} rot={bodyRotation} velocity={GetLinearVelocity()} angularVelocity={bodyAngularVelocity} kinematic={bodyIsKinematic} sleeping={bodyIsSleeping}";
+            return $"rigidbody: pos={bodyPosition} rot={bodyRotation} velocity={bodyLinearVelocity} angularVelocity={bodyAngularVelocity} kinematic={bodyIsKinematic} sleeping={bodyIsSleeping}";
         }
 
         private static Vector3 PlausibleOrZero(Vector3 velocity, float maxSpeed)

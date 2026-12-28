@@ -53,14 +53,62 @@ namespace PurrNet
             _previousControllerFixedTime = Time.fixedTime;
         }
 
+        public bool ValidateLocal(NetworkRigidbodyBase body, in ControllerSample sample, string source, out bool zeroVelocities)
+        {
+            zeroVelocities = false;
+            ref readonly var sync = ref sample.sync;
+            bool finite = sample.finite && IsFinite(sync.position)
+                          && HasFiniteRotationAndVelocities(sync.rotation, sync.linearVelocity, sync.angularVelocity);
+            bool packable = IsHalfPackable(sync.linearVelocity) && IsHalfPackable(sync.angularVelocity);
+
+            if (finite && !packable && body.isKinematic)
+            {
+                zeroVelocities = true;
+                packable = true;
+            }
+
+            if (!finite || !packable)
+            {
+                if (CanReportLocalError)
+                {
+                    string reason = finite
+                        ? "velocity exceeds HalfVector3 range"
+                        : "state contains NaN or Infinity";
+                    PurrLogger.LogError(
+                        $"Rejected {body.GetType().Name} state before sync because {reason}.\n" +
+                        $"source={source} {body.GetNetworkContext(sample.identity, sample.soft)}\n" +
+                        $"local: pos={sample.position} rot={sample.rotation} velocity={sample.linear} angularVelocity={sample.angular}\n" +
+                        $"sync: pos={sync.position} rot={sync.rotation} velocity={sync.linearVelocity} angularVelocity={sync.angularVelocity}\n" +
+                        GetPreviousControllerSample(), body, filePath: LogSource);
+                }
+
+                MarkLocalError();
+                return false;
+            }
+
+            if (BeginValidLocalSample(sync.linearVelocity, sync.angularVelocity, out bool largePackedVelocity))
+            {
+                PurrLogger.LogWarning(
+                    $"{body.GetType().Name} velocity is approaching HalfVector3 range.\n" +
+                    $"source={source} {body.GetNetworkContext(sample.identity, sample.soft)}\n" +
+                    $"local: pos={sample.position} velocity={sample.linear} angularVelocity={sample.angular}\n" +
+                    $"sync: pos={sync.position} velocity={sync.linearVelocity} angularVelocity={sync.angularVelocity}\n" +
+                    GetPreviousControllerSample(), body, filePath: LogSource);
+            }
+
+            RememberLocal(sample.position, sync.position, sample.linear, sample.angular,
+                largePackedVelocity);
+            return true;
+        }
+
         public bool ValidateSnapshot(NetworkRigidbodyBase body, in RigidbodyStateData data, string source, bool incoming)
         {
-            bool validFrame = IsValidFrame(data.positionFrame);
+            ref bool reported = ref (incoming ? ref _invalidInboundStateReported : ref _invalidOutboundStateReported);
             var syncPosition = body.ExtractSyncPosition(data.positionFrame, data.position, data.absolutePosition);
             Quaternion rotation = data.rotation;
             Vector3 linearVelocity = data.linearVelocity;
             Vector3 angularVelocity = data.angularVelocity;
-            bool valid = validFrame
+            bool valid = IsValidFrame(data.positionFrame)
                          && IsFinite(syncPosition)
                          && HasFiniteRotationAndVelocities(rotation, linearVelocity, angularVelocity)
                          && IsFinite(data.time);
@@ -71,15 +119,11 @@ namespace PurrNet
 
             if (valid)
             {
-                if (incoming)
-                    _invalidInboundStateReported = false;
-                else
-                    _invalidOutboundStateReported = false;
+                reported = false;
                 return true;
             }
 
             bool resynced = incoming && DeltaModule.RejectLastRead<RigidbodyStateData>();
-            bool reported = incoming ? _invalidInboundStateReported : _invalidOutboundStateReported;
             if (!reported)
             {
                 string direction = incoming ? "incoming" : "outgoing";
@@ -96,10 +140,7 @@ namespace PurrNet
                     PurrLogger.LogError(message, body, filePath: LogSource);
             }
 
-            if (incoming)
-                _invalidInboundStateReported = true;
-            else
-                _invalidOutboundStateReported = true;
+            reported = true;
             return false;
         }
 
