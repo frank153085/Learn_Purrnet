@@ -269,123 +269,123 @@ namespace PurrNet
                 return syncController && applyTransformPosition;
             }
 #endif
-        }
 
-        private const float POSE_VECTOR_EPSILON_SQR = DEFAULT_POSITION_TOLERANCE * DEFAULT_POSITION_TOLERANCE;
+            private const float POSE_VECTOR_EPSILON_SQR = DEFAULT_POSITION_TOLERANCE * DEFAULT_POSITION_TOLERANCE;
 #if UNITY_PHYSICS_2D
-        private const float RIGIDBODY_2D_ROTATION_EPSILON = 0.005f;
+            private const float RIGIDBODY_2D_ROTATION_EPSILON = 0.005f;
 #endif
 
-        private static bool HasRotationChanged(Quaternion current, Quaternion target, float tolerance)
-        {
-            float dot = Mathf.Abs(Quaternion.Dot(current, target));
-            if (tolerance <= 0f)
-                return dot <= 0.999999f;
-            float cosHalf = Mathf.Cos(tolerance * 0.5f * Mathf.Deg2Rad);
-            return dot < cosHalf;
-        }
+            private static bool HasRotationChanged(Quaternion current, Quaternion target, float tolerance)
+            {
+                float dot = Mathf.Abs(Quaternion.Dot(current, target));
+                if (tolerance <= 0f)
+                    return dot <= 0.999999f;
+                float cosHalf = Mathf.Cos(tolerance * 0.5f * Mathf.Deg2Rad);
+                return dot < cosHalf;
+            }
 
 #if UNITY_PHYSICS_3D
-        private static void SetPosition(Rigidbody body, Vector3 targetPosition, float positionToleranceSqr)
-        {
-            if ((body.position - targetPosition).sqrMagnitude > positionToleranceSqr)
-                body.position = targetPosition;
-        }
-
-        private static void SetRotation(Rigidbody body, Quaternion targetRotation, float rotationTolerance)
-        {
-            if (HasRotationChanged(body.rotation, targetRotation, rotationTolerance))
-                body.rotation = targetRotation;
-        }
-
-        internal static void ApplyObserverRigidbodyPose(
-            Rigidbody body, bool applyPosition, Vector3 targetPosition,
-            bool applyRotation, Quaternion targetRotation,
-            float positionToleranceSqr = POSE_VECTOR_EPSILON_SQR, float rotationTolerance = 0f)
-        {
-            if (!body)
-                return;
-
-            if (applyPosition)
-                SetPosition(body, targetPosition, positionToleranceSqr);
-            if (applyRotation)
-                SetRotation(body, targetRotation, rotationTolerance);
-
-            if (body.isKinematic)
-                return;
-
-            if (applyPosition)
+            private static void SetPosition(Rigidbody body, Vector3 targetPosition, float positionToleranceSqr)
             {
-                NetworkRigidbodyPhysics.SetLinearVelocity(body, Vector3.zero);
-
-                var accumulatedForce = body.GetAccumulatedForce();
-                body.AddForce(-accumulatedForce, ForceMode.Force);
-                if (body.useGravity)
-                    body.AddForce(-Physics.gravity, ForceMode.Acceleration);
+                if ((body.position - targetPosition).sqrMagnitude > positionToleranceSqr)
+                    body.position = targetPosition;
             }
 
-            if (applyRotation)
+            private static void SetRotation(Rigidbody body, Quaternion targetRotation, float rotationTolerance)
             {
-                NetworkRigidbodyPhysics.SetAngularVelocity(body, Vector3.zero);
-
-                var accumulatedTorque = body.GetAccumulatedTorque();
-                body.AddTorque(-accumulatedTorque, ForceMode.Force);
+                if (HasRotationChanged(body.rotation, targetRotation, rotationTolerance))
+                    body.rotation = targetRotation;
             }
-        }
+
+            private static void ApplyObserverRigidbodyPose(
+                Rigidbody body, bool applyPosition, Vector3 targetPosition,
+                bool applyRotation, Quaternion targetRotation,
+                float positionToleranceSqr = POSE_VECTOR_EPSILON_SQR, float rotationTolerance = 0f)
+            {
+                if (!body)
+                    return;
+
+                if (applyPosition)
+                    SetPosition(body, targetPosition, positionToleranceSqr);
+                if (applyRotation)
+                    SetRotation(body, targetRotation, rotationTolerance);
+
+                if (body.isKinematic)
+                    return;
+
+                if (applyPosition)
+                {
+                    NetworkRigidbodyPhysics.SetLinearVelocity(body, Vector3.zero);
+
+                    var accumulatedForce = body.GetAccumulatedForce();
+                    body.AddForce(-accumulatedForce, ForceMode.Force);
+                    if (body.useGravity)
+                        body.AddForce(-Physics.gravity, ForceMode.Acceleration);
+                }
+
+                if (applyRotation)
+                {
+                    NetworkRigidbodyPhysics.SetAngularVelocity(body, Vector3.zero);
+
+                    var accumulatedTorque = body.GetAccumulatedTorque();
+                    body.AddTorque(-accumulatedTorque, ForceMode.Force);
+                }
+            }
 #endif
 
 #if UNITY_PHYSICS_2D
-        private static void SetPosition(Rigidbody2D body, Vector3 targetPosition, float positionToleranceSqr)
-        {
-            var worldPosition = new Vector2(targetPosition.x, targetPosition.y);
-            if ((body.position - worldPosition).sqrMagnitude > positionToleranceSqr)
-                body.position = worldPosition;
-        }
-
-        private static void SetRotation(Rigidbody2D body, Quaternion targetRotation, float rotationTolerance)
-        {
-            float worldRotation = targetRotation.eulerAngles.z;
-            if (Mathf.Abs(Mathf.DeltaAngle(body.rotation, worldRotation)) >
-                Mathf.Max(rotationTolerance, RIGIDBODY_2D_ROTATION_EPSILON))
-                body.rotation = worldRotation;
-        }
-
-        private static void ApplyObserverRigidbodyPose(
-            Rigidbody2D body, bool applyPosition, Vector3 targetPosition,
-            bool applyRotation, Quaternion targetRotation,
-            float positionToleranceSqr = POSE_VECTOR_EPSILON_SQR, float rotationTolerance = 0f)
-        {
-            if (!body)
-                return;
-
-            if (applyPosition)
-                SetPosition(body, targetPosition, positionToleranceSqr);
-            if (applyRotation)
-                SetRotation(body, targetRotation, rotationTolerance);
-
-            if (body.bodyType != RigidbodyType2D.Dynamic)
-                return;
-
-            if (applyPosition)
+            private static void SetPosition(Rigidbody2D body, Vector3 targetPosition, float positionToleranceSqr)
             {
-                body.totalForce = Vector2.zero;
+                var worldPosition = new Vector2(targetPosition.x, targetPosition.y);
+                if ((body.position - worldPosition).sqrMagnitude > positionToleranceSqr)
+                    body.position = worldPosition;
+            }
+
+            private static void SetRotation(Rigidbody2D body, Quaternion targetRotation, float rotationTolerance)
+            {
+                float worldRotation = targetRotation.eulerAngles.z;
+                if (Mathf.Abs(Mathf.DeltaAngle(body.rotation, worldRotation)) >
+                    Mathf.Max(rotationTolerance, RIGIDBODY_2D_ROTATION_EPSILON))
+                    body.rotation = worldRotation;
+            }
+
+            private static void ApplyObserverRigidbodyPose(
+                Rigidbody2D body, bool applyPosition, Vector3 targetPosition,
+                bool applyRotation, Quaternion targetRotation,
+                float positionToleranceSqr = POSE_VECTOR_EPSILON_SQR, float rotationTolerance = 0f)
+            {
+                if (!body)
+                    return;
+
+                if (applyPosition)
+                    SetPosition(body, targetPosition, positionToleranceSqr);
+                if (applyRotation)
+                    SetRotation(body, targetRotation, rotationTolerance);
+
+                if (body.bodyType != RigidbodyType2D.Dynamic)
+                    return;
+
+                if (applyPosition)
+                {
+                    body.totalForce = Vector2.zero;
 #if UNITY_6000_0_OR_NEWER
-                body.linearVelocity = Vector2.zero;
+                    body.linearVelocity = Vector2.zero;
 #else
-                body.velocity = Vector2.zero;
+                    body.velocity = Vector2.zero;
 #endif
-                if (!Mathf.Approximately(body.gravityScale, 0f))
-                    body.AddForce(
-                        -Physics2D.gravity * (body.gravityScale * body.mass),
-                        ForceMode2D.Force);
-            }
+                    if (!Mathf.Approximately(body.gravityScale, 0f))
+                        body.AddForce(
+                            -Physics2D.gravity * (body.gravityScale * body.mass),
+                            ForceMode2D.Force);
+                }
 
-            if (applyRotation)
-            {
-                body.angularVelocity = 0f;
-                body.totalTorque = 0f;
+                if (applyRotation)
+                {
+                    body.angularVelocity = 0f;
+                    body.totalTorque = 0f;
+                }
             }
-        }
 #endif
+        }
     }
 }

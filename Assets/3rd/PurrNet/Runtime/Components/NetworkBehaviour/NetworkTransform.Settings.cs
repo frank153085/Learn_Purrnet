@@ -28,6 +28,45 @@ namespace PurrNet
                 syncScale = true,
                 syncParent = true
             };
+
+            public readonly void ReadRawPose(Transform source, out Vector3 pos, out Quaternion rot, out Vector3 scale)
+            {
+                if (syncPosition == syncRotation)
+                {
+                    switch (syncPosition)
+                    {
+                        case SyncMode.World:
+                            source.GetPositionAndRotation(out pos, out rot);
+                            break;
+                        case SyncMode.Local:
+                            source.GetLocalPositionAndRotation(out pos, out rot);
+                            break;
+                        case SyncMode.No:
+                        default:
+                            pos = Vector3.zero;
+                            rot = Quaternion.identity;
+                            break;
+                    }
+                }
+                else
+                {
+                    pos = syncPosition switch
+                    {
+                        SyncMode.World => source.position,
+                        SyncMode.Local => source.localPosition,
+                        _ => Vector3.zero
+                    };
+
+                    rot = syncRotation switch
+                    {
+                        SyncMode.World => source.rotation,
+                        SyncMode.Local => source.localRotation,
+                        _ => Quaternion.identity
+                    };
+                }
+
+                scale = syncScale ? source.localScale : default;
+            }
         }
 
         [Serializable, DontPack]

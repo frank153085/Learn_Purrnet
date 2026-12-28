@@ -193,14 +193,10 @@ namespace PurrNet.Modules
                 }
             }
 
-            private static bool CanComplete(NTUnreliableSendStream state, in NTUnreliableEntry entry, NetworkTransform nt,
-                int index)
-            {
-                bool restSettled = !nt.hasSyncStrategy ||
-                                   state.slots.adaptiveByIndex[index] is not { } lastWrite ||
-                                   (lastWrite.restConfirmed && lastWrite.redundancy == 0);
-                return entry.genEpoch == nt.sendGenEpoch && entry.revision == nt.capturedRevision && restSettled;
-            }
+            private static bool CanComplete(NTUnreliableSendStream stream, in NTUnreliableEntry entry,
+                NetworkTransform nt, int index, uint expectedEpoch) =>
+                entry.genEpoch == expectedEpoch && entry.revision == nt.capturedRevision &&
+                stream.slots.IsSettled(index, nt.hasSyncStrategy);
 
             // Completes transforms whose optimistically adopted baseline is the acknowledged entry.
             private static void CompleteAdopted(NetworkTransformModule module, NTUnreliableSendStream stream,
@@ -222,13 +218,26 @@ namespace PurrNet.Modules
 
                     ref var baseline = ref stream.slots.baselines[index];
                     if (!baseline.has || baseline.tick != entry.tick || baseline.revision != entry.revision ||
-                        !stream.slots.pendingByIndex[index] || !CanComplete(stream, entry, nt, index))
+                        !stream.slots.pendingByIndex[index] || !CanComplete(stream, entry, nt, index, nt.sendGenEpoch))
                         continue;
 
                     completed ??= ListPool<int>.Instantiate();
                     completed.Add(index);
                 }
 
+            }
+
+            private static bool TryResolve(NetworkTransformModule module, in NTUnreliableEntry entry,
+                out NetworkTransform nt)
+            {
+                nt = entry.transform;
+                if ((!module.IsLive(nt) || !nt.registration.id.Equals(entry.nid)) &&
+                    !module._registry.TryGet(entry.nid, out nt))
+                    return false;
+
+                // A recycled registration must never inherit an earlier lifetime's ACK.
+                return entry.transform is null ||
+                       (ReferenceEquals(entry.transform, nt) && entry.life == nt.registration.life);
             }
 
             public static void AdoptEntries(NetworkTransformModule module, NTUnreliableSendStream stream,
@@ -243,63 +252,14 @@ namespace PurrNet.Modules
                     if (excluded != null && excluded.Contains(entry.nid))
                         continue;
 
-                    var nt = entry.transform;
-                    if (!module.IsLive(nt) || !nt.registration.id.Equals(entry.nid))
-                    {
-                        if (!module._registry.TryGet(entry.nid, out nt))
-                            continue;
-                    }
-
-                    // Entries of an earlier registration (pooled respawn, or another instance under
-                    // the same id) never become baselines of the current one.
-                    if (entry.transform is not null && (!ReferenceEquals(entry.transform, nt) || entry.life != nt.registration.life))
+                    if (!TryResolve(module, entry, out var nt))
                         continue;
 
-                    // ACK slots are processed newest-first. Once a newer state for this transform was
-                    // adopted, older retransmissions cannot improve its baseline or complete a newer
-                    // revision, so skip the registration/generation work entirely.
                     int index = nt.registration.GetIndex(stream.asServer);
-                    ref var currentBaseline = ref stream.slots.baselines[index];
-                    // Ticks order adoptions. Packet order breaks ties within a tick.
-                    if (currentBaseline.has && ((short)(entry.tick - currentBaseline.tick) < 0 ||
-                                                (entry.tick == currentBaseline.tick && order <= currentBaseline.order)))
+                    if (!stream.slots.TryAdopt(index, in entry, order, anchor))
                         continue;
 
-                    // Only anchor packets move an established baseline, even when an off-anchor packet
-                    // already carries the current revision: every peer then holds the same baseline tick
-                    // and can use the same encoded packets.
-                    if (currentBaseline.has && !anchor)
-                        continue;
-
-                    uint expectedEpoch = stream.generationOverrides.Count > 0 &&
-                                         stream.generationOverrides.TryGetValue(entry.nid, out var generation)
-                        ? generation.epoch
-                        : nt.sendGenEpoch;
-
-                    bool restSettled = !nt.hasSyncStrategy ||
-                                       stream.slots.adaptiveByIndex[index] is not { } lastWrite ||
-                                       (lastWrite.restConfirmed && lastWrite.redundancy == 0);
-
-                    bool completes = entry.genEpoch == expectedEpoch && entry.revision == nt.capturedRevision &&
-                                     restSettled;
-
-                    if (currentBaseline.hasFloor && (short)(entry.tick - currentBaseline.floorTick) <= 0)
-                        continue;
-
-                    if (stream.slots.prevBaselines != null)
-                        stream.slots.prevBaselines[index] = currentBaseline;
-
-                    currentBaseline.has = true;
-                    currentBaseline.hasFloor = false;
-                    currentBaseline.state = entry.state;
-                    currentBaseline.velocity = entry.velocity;
-                    currentBaseline.tick = entry.tick;
-                    currentBaseline.gen = entry.gen;
-                    currentBaseline.genEpoch = entry.genEpoch;
-                    currentBaseline.revision = entry.revision;
-                    currentBaseline.order = order;
-
-                    if (completes && allowComplete)
+                    if (allowComplete && CanComplete(stream, entry, nt, index, stream.GenerationFor(nt).epoch))
                     {
                         completed ??= ListPool<int>.Instantiate();
                         completed.Add(index);

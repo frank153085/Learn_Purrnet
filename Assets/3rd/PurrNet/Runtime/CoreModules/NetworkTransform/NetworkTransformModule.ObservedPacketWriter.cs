@@ -11,13 +11,7 @@ namespace PurrNet.Modules
             private readonly PlayerID _player;
             private readonly NTUnreliableSendStream _peer;
 
-            private BitPacker _packer;
-            private NTSharedEntries _entries;
-            private int _count;
-            private int _countPos;
-            private int _lastDist;
-            private NetworkID _lastNid;
-            private PackedInt _lastLen;
+            private NTPacketWriter _writer;
 
             public ObservedPacketWriter(NetworkTransformModule module, PlayerID player, NTUnreliableSendStream peer)
             {
@@ -54,61 +48,10 @@ namespace PurrNet.Modules
                         if (anyOverride && peer.slots.IsOverridden(entryRef.index))
                             continue;
 
-                        bool sameDist = !entryRef.absolute && entryRef.dist == _lastDist;
-                        int entryBits = (entryRef.absolute ? 9 : 2 + (sameDist ? 0 : NTUnreliable.DISTANCE_BITS)) +
-                                        entryRef.bodyBits;
-
-                        if (_packer != null &&
-                            _packer.positionInBits + entryBits + ENTRY_HEADER_BITS > budgetBits)
-                        {
+                        if (_writer.WouldOverflow(budgetBits, entryRef.dist, entryRef.bodyBits))
                             Flush();
-                        }
 
-                        var packer = _packer;
-                        if (packer == null)
-                        {
-                            packer = _packer = BitPackerPool.Get();
-                            // Only missing anchors can trigger repairs. Other packets need a
-                            // count on the wire but no per-transform snapshot list.
-                            _entries = NTUnreliable.IsAnchorTick(_module._currentTick) ? NTSharedEntries.Rent() : null;
-                            _count = 0;
-                            _countPos = packer.positionInBits;
-                            Packer<int>.Write(packer, 0);
-                            _lastDist = 0;
-                            _lastNid = default;
-                            _lastLen = default;
-                            sameDist = false;
-                            entryBits = (entryRef.absolute ? 9 : 2 + NTUnreliable.DISTANCE_BITS) + entryRef.bodyBits;
-                        }
-
-                        PackedInt length = entryBits;
-                        DeltaPacker<PackedInt>.Write(packer, _lastLen, length);
-                        _lastLen = length;
-                        DeltaPacker<NetworkID>.Write(packer, _lastNid, entryRef.nid);
-                        _lastNid = entryRef.nid;
-
-                        WriteEntryHeader(packer, entryRef.absolute, entryRef.gen, sameDist, entryRef.dist);
-                        if (entryRef.absolute)
-                        {
-                            if (_entries != null)
-                                _entries.hasAbsolute = true;
-                        }
-                        else
-                        {
-                            _lastDist = entryRef.dist;
-                        }
-
-                        packer.WriteBitsFrom(source, entryRef.bodyStart, entryRef.bodyBits);
-                        // The shared stream holds these baselines: the peer's record only has to name
-                        // the transforms, for the case where the packet is lost.
-                        _count++;
-                        _entries?.Add(new NTUnreliableEntry
-                        {
-                            nid = entryRef.nid,
-                            tick = _module._currentTick,
-                            transform = entryRef.transform,
-                            life = entryRef.life
-                        });
+                        _writer.Copy(source, in entryRef, _module._currentTick);
                         entriesWrittenCount++;
                     }
                 }
@@ -128,21 +71,8 @@ namespace PurrNet.Modules
 
             public void Flush()
             {
-                var packer = _packer;
-                if (packer == null)
-                    return;
-
-                var entries = _entries;
-                _packer = null;
-                _entries = null;
-
-                var lastPos = packer.positionInBits;
-                packer.SetBitPosition(_countPos);
-                Packer<int>.Write(packer, _count);
-                packer.SetBitPosition(lastPos);
-
-                _module.CommitPacket(_player, _peer, packer, entries, keepBytes: true);
-                packer.Dispose();
+                if (_writer.packet != null)
+                    _module.FlushPacket(_player, _peer, ref _writer, keepBytes: true);
             }
         }
     }

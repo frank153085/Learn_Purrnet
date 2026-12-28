@@ -5,6 +5,19 @@ namespace PurrNet.Tests
     public sealed class NetworkTransformReceiveStateTests
     {
         [Test]
+        public void RecoveredStreamResumesTheDisplayedPoseOnlyWhenItsTimelineWasDiscarded()
+        {
+            var receiver = new NetworkTransformReceiveState();
+            Assert.AreEqual(NTPlaybackMode.Buffered, receiver.ChoosePlayback(false, true, false));
+            Assert.AreEqual(NTPlaybackMode.Snap, receiver.ChoosePlayback(true, true, false));
+            receiver.Commit(default, 1);
+            Assert.AreEqual(NTPlaybackMode.Predict, receiver.ChoosePlayback(true, false, true));
+            Assert.AreEqual(NTPlaybackMode.Blend, receiver.ChoosePlayback(true, true, true));
+            receiver.ResetStream();
+            Assert.AreEqual(NTPlaybackMode.Resume, receiver.ChoosePlayback(true, true, false));
+        }
+
+        [Test]
         public void OnlyAnAbsoluteSampleCanRecoverFromALargeBackwardJump()
         {
             var receiver = new NetworkTransformReceiveState();

@@ -21,7 +21,7 @@ namespace PurrNet.Modules
         {
             private readonly NetworkTransformModule _module;
             private readonly Dictionary<PlayerID, NTUnreliableRecvStream> _streams = new();
-            private readonly List<NetworkID> _unknownKeys = new();
+            private readonly List<NetworkID> _waitingKeys = new();
             private int _vouchBucketTicks;
             private NTUnreliableRecvStream _flushing;
             private bool _streamsChanged;
@@ -363,9 +363,9 @@ namespace PurrNet.Modules
                     _flushing = stream;
                     try
                     {
-                        FlushUnknownNacks(sender, stream);
+                        FlushWaiting(sender, stream, awaitingSpawn: true);
                         if (stream.retired) return;
-                        FlushBaselineWaits(sender, stream);
+                        FlushWaiting(sender, stream, awaitingSpawn: false);
                         if (stream.retired) return;
                         FlushNacks(sender, stream);
                         if (stream.retired) return;
@@ -385,10 +385,6 @@ namespace PurrNet.Modules
                 }
             }
 
-            // A transform that never appears (despawned before it was spawned here) is forgotten
-            // after this many flushes without news; the sender has stopped writing it by then.
-            private const int UNKNOWN_IDLE_FLUSHES = 900;
-
             private static void RememberUnknown(Dictionary<NetworkID, NTUnknownWait> waiting, BitPacker packet,
                 int bodyEnd, NetworkID nid, NTReceiveSample sample)
             {
@@ -405,119 +401,60 @@ namespace PurrNet.Modules
                 wait.Remember(packet, sample);
             }
 
-            // Transforms that were not spawned yet when entries for them arrived. Once one exists, the
-            // kept entries are replayed in tick order, as if they had arrived after the spawn; it is
-            // NACKed only if the newest of them still cannot be recorded. Undecided in the tick the
-            // entries arrived, since spawns are created after this flush.
-            private void FlushUnknownNacks(PlayerID sender, NTUnreliableRecvStream stream)
+            private void FlushWaiting(PlayerID sender, NTUnreliableRecvStream stream, bool awaitingSpawn)
             {
-                var waiting = stream.unknownWaiting;
+                var waiting = awaitingSpawn ? stream.unknownWaiting : stream.baselineWaiting;
                 if (waiting.Count == 0)
                     return;
 
-                _unknownKeys.Clear();
+                _waitingKeys.Clear();
                 foreach (var key in waiting.Keys)
-                    _unknownKeys.Add(key);
+                    _waitingKeys.Add(key);
 
-                for (int i = 0; i < _unknownKeys.Count; i++)
+                foreach (var nid in _waitingKeys)
                 {
-                    var nid = _unknownKeys[i];
                     var wait = waiting[nid];
-
                     if (_module._factory.TryGetIdentity(_module._scene, nid, out var identity) && identity is NetworkTransform nt)
                     {
-                        ReplayUnknown(sender, stream, nid, nt, wait);
+                        bool keep = Replay(sender, stream, nid, nt, wait, awaitingSpawn);
                         if (stream.retired) return;
-                        wait.body?.Dispose();
-                        waiting.Remove(nid);
+                        if (keep) continue;
+                    }
+                    else if (awaitingSpawn && wait.AwaitSpawn())
                         continue;
-                    }
-
-                    if (wait.fresh)
-                    {
-                        wait.fresh = false;
-                        continue;
-                    }
-
-                    if (++wait.idle > UNKNOWN_IDLE_FLUSHES)
-                    {
-                        wait.body?.Dispose();
-                        waiting.Remove(nid);
-                    }
-                }
-            }
-
-            // A shared anchor the receiver lost is resent once the sender sees the loss; deltas against it
-            // wait for that repair for a few flushes and are replayed then, and only NACKed if it
-            // never comes.
-            private const int BASELINE_WAIT_FLUSHES = 8;
-
-            private void FlushBaselineWaits(PlayerID sender, NTUnreliableRecvStream stream)
-            {
-                var waiting = stream.baselineWaiting;
-                if (waiting.Count == 0)
-                    return;
-
-                _unknownKeys.Clear();
-                foreach (var key in waiting.Keys)
-                    _unknownKeys.Add(key);
-
-                for (int i = 0; i < _unknownKeys.Count; i++)
-                {
-                    var nid = _unknownKeys[i];
-                    var wait = waiting[nid];
-                    var entries = wait.entries;
-
-                    if (entries.Count == 0 || !_module._factory.TryGetIdentity(_module._scene, nid, out var identity) ||
-                        identity is not NetworkTransform nt)
-                    {
-                        wait.body?.Dispose();
-                        waiting.Remove(nid);
-                        continue;
-                    }
-
-                    // A failed repair can leave this buffer waiting across several
-                    // flushes. Reading must not move the cursor used by the next append.
-                    using var reader = BitPackerPool.Get(wait.body.ToByteData());
-                    bool newestRecorded = false;
-                    bool controls = !_module._asServer || nt.IsControlling(sender, false);
-                    for (int e = 0; controls && e < entries.Count; e++)
-                    {
-                        newestRecorded = TryApplyLateEntry(stream, nt, reader, entries[e]);
-                        if (stream.retired) return;
-                    }
-
-                    if (controls && !newestRecorded && ++wait.idle <= BASELINE_WAIT_FLUSHES)
-                        continue;
-
-                    var newest = entries[entries.Count - 1].tick;
-                    if (!newestRecorded && !(nt.unreliableRecvHistory?.HasNewer(newest) ?? false))
-                        SendNack(stream, nid, newest);
 
                     wait.body?.Dispose();
                     waiting.Remove(nid);
                 }
             }
 
-            private void ReplayUnknown(PlayerID sender, NTUnreliableRecvStream stream, NetworkID nid, NetworkTransform nt, NTUnknownWait wait)
+            // Replay in tick order. Only the newest sample determines the NACK. Once
+            // spawned, unknown entries are final; lost shared anchors get time for repair.
+            private bool Replay(PlayerID sender, NTUnreliableRecvStream stream, NetworkID nid,
+                NetworkTransform nt, NTUnknownWait wait, bool awaitingSpawn)
             {
                 var entries = wait.entries;
                 if (entries.Count == 0)
-                    return;
+                    return false;
 
-                using var reader = BitPackerPool.Get(wait.body.ToByteData());
-                bool newestRecorded = false;
                 if (!_module._asServer || nt.IsControlling(sender, false))
                 {
+                    // A retry must not move the append cursor of the retained buffer.
+                    using var reader = BitPackerPool.Get(wait.body.ToByteData());
+                    bool newestRecorded = false;
                     for (int e = 0; e < entries.Count; e++)
                     {
                         newestRecorded = TryApplyLateEntry(stream, nt, reader, entries[e]);
-                        if (stream.retired) return;
+                        if (stream.retired) return false;
                     }
+                    if (newestRecorded) return false;
+                    if (!awaitingSpawn && wait.AwaitRepair()) return true;
                 }
 
-                if (!newestRecorded)
-                    SendNack(stream, nid, entries[entries.Count - 1].tick);
+                var newest = entries[entries.Count - 1].tick;
+                if (awaitingSpawn || !(nt.unreliableRecvHistory?.HasNewer(newest) ?? false))
+                    SendNack(stream, nid, newest);
+                return false;
             }
 
             private bool TryApplyLateEntry(NTUnreliableRecvStream stream, NetworkTransform nt, BitPacker body,
@@ -555,6 +492,10 @@ namespace PurrNet.Modules
                 stream.clock.Sample(tickManager.localTick, senderTick);
             }
 
+            private ushort? VouchedTick(PlayerID sender) =>
+                _streams.TryGetValue(sender, out var stream) && stream.clock.vouchedValid
+                    ? stream.clock.vouchedTick : null;
+
             public void RenderAdaptiveStates(uint localTick)
             {
                 foreach (var stream in _streams.Values)
@@ -564,44 +505,15 @@ namespace PurrNet.Modules
                     stream.clock.UpdateVouchedTick(localTick, _vouchBucketTicks);
                 }
 
-                ushort clientVouchedTick = 0;
-                bool clientHasVouched = false;
-                if (!_module._asServer && _streams.TryGetValue(PlayerID.Server, out var serverStream) &&
-                    serverStream.clock.vouchedValid)
-                {
-                    clientVouchedTick = serverStream.clock.vouchedTick;
-                    clientHasVouched = true;
-                }
-
+                ushort? serverTick = _module._asServer ? null : VouchedTick(PlayerID.Server);
                 for (var i = 0; i < _module._registry.Count; i++)
                 {
                     var nt = _module._registry[i];
                     if (!_module.IsLive(nt) || !nt.needsAdaptiveRender)
                         continue;
 
-                    ushort vouchedTick;
-                    bool hasVouched;
-                    if (_module._asServer)
-                    {
-                        var sender = nt.owner.GetValueOrDefault();
-                        if (_streams.TryGetValue(sender, out var stream) && stream.clock.vouchedValid)
-                        {
-                            vouchedTick = stream.clock.vouchedTick;
-                            hasVouched = true;
-                        }
-                        else
-                        {
-                            vouchedTick = 0;
-                            hasVouched = false;
-                        }
-                    }
-                    else
-                    {
-                        vouchedTick = clientVouchedTick;
-                        hasVouched = clientHasVouched;
-                    }
-
-                    if (!nt.TryTickAdaptiveRender(localTick, vouchedTick, hasVouched, out var state))
+                    var tick = _module._asServer ? VouchedTick(nt.owner.GetValueOrDefault()) : serverTick;
+                    if (!nt.TryTickAdaptiveRender(localTick, tick.GetValueOrDefault(), tick.HasValue, out var state))
                         continue;
 
                     NetworkIdentity frameParent = null;

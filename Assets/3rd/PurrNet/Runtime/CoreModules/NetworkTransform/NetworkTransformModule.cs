@@ -44,6 +44,7 @@ namespace PurrNet.Modules
             _scene = scene;
             _factory = factory;
             _registry = new TransformRegistry(this);
+            _overrides = new PeerOverrides(in _registry);
             _fanout = new GlobalFanout(this);
             _receiver = new Receiver(this);
         }
@@ -377,7 +378,7 @@ namespace PurrNet.Modules
                     {
                         if (!_registry.TryGet(id, out var resetNt))
                             continue;
-                        _fanout.AddException(stream, resetNt.registration.GetIndex(_asServer));
+                        _overrides.Add(_global, stream, resetNt.registration.GetIndex(_asServer));
                     }
                     ClearBaseline(stream, id);
                     ClearAdaptive(stream, id);
@@ -469,7 +470,7 @@ namespace PurrNet.Modules
                     MergePending(_global, additions);
                 ListPool<NetworkTransform>.Destroy(additions);
 
-                _fanout.QueueChangedExceptions(changed);
+                _overrides.QueueChanged(_sendStreams.Values, changed, _asServer);
             }
 
             foreach (var (player, stream) in _sendStreams)
@@ -588,8 +589,6 @@ namespace PurrNet.Modules
             }
         }
 
-        // Worst-case bits for one entry's framing (len delta + nid delta).
-        private const int ENTRY_HEADER_BITS = 128;
         // Wrapper overhead: broadcast type hash + scene + seq + ByteData length prefix.
         private const int UNRELIABLE_PACKET_OVERHEAD = 32;
 
@@ -601,122 +600,15 @@ namespace PurrNet.Modules
             return payloadBytes * 8L;
         }
 
-        private struct NTEntryPlan
+        private void FlushPacket(PlayerID player, NTUnreliableSendStream stream, ref NTPacketWriter writer,
+            bool patch = false, bool keepBytes = false)
         {
-            public bool absolute;
-            public bool sameDist;
-            public int dist;
-            public byte gen;
-            public BitPacker stateBits;
-            public int bits;
-        }
-
-        // Least significant bit first: absolute + generation, or delta + repeat flag
-        // followed by the baseline distance only when it changes.
-        private static void WriteEntryHeader(BitPacker packer, bool absolute, byte gen, bool sameDist, int dist)
-        {
-            if (absolute)
-                packer.WriteBits(1UL | ((ulong)gen << 1), 9);
-            else if (sameDist)
-                packer.WriteBits(2, 2);
-            else
-                packer.WriteBits((ulong)(dist - 1) << 2, 2 + NTUnreliable.DISTANCE_BITS);
-        }
-
-        private static void WriteEntry(BitPacker packer, in NTEntryPlan plan)
-        {
-            WriteEntryHeader(packer, plan.absolute, plan.gen, plan.sameDist, plan.dist);
-            packer.WriteBitsWithoutConsumingIt(plan.stateBits, plan.stateBits.positionInBits);
-        }
-
-        private static NTWriteResult TryWriteEntry(NetworkTransform nt, NTUnreliableSendStream stream,
-            ushort currentTick, int lastDist, out NTEntryPlan plan, out int newLastDist,
-            out NetworkTransformVelocity velocity, out byte gen, out uint genEpoch, bool force = false)
-        {
-            plan = default;
-            newLastDist = lastDist;
-            velocity = default;
-            var nid = nt.registration.id;
-            var generation = stream.generationOverrides.Count > 0 &&
-                             stream.generationOverrides.TryGetValue(nid, out var overridden)
-                ? overridden
-                : new NTUnreliableGeneration { gen = nt.sendGen, epoch = nt.sendGenEpoch };
-            gen = generation.gen;
-            genEpoch = generation.epoch;
-
-            ref var baseline = ref stream.slots.baselines[nt.registration.GetIndex(stream.asServer)];
-            bool hasAcked = baseline.has && baseline.genEpoch == genEpoch;
-
-            ref readonly var current = ref nt.capturedState;
-            NTLastAdaptiveWrite lastWrite = null;
-            bool hasLastWrite = nt.hasSyncStrategy && (lastWrite = stream.GetAdaptive(nt)) != null;
-
-            // Suppression must not depend on baseline age — a resting object's baseline never
-            // refreshes, and re-sending absolutes for it every 32 packets floods static scenes.
-            if (!force && hasAcked && baseline.revision == nt.capturedRevision &&
-                (!nt.hasSyncStrategy || !hasLastWrite ||
-                 (lastWrite.restConfirmed && lastWrite.redundancy == 0)))
-                return NTWriteResult.SkipAcked;
-
-            if (nt.hasSyncStrategy &&
-                !TryAdvanceAdaptive(nt, stream, currentTick, in baseline, hasAcked, force, ref lastWrite))
-                return NTWriteResult.Hold;
-
-            int tickDist = hasAcked ? (short)(currentTick - baseline.tick) : 0;
-            int dist = tickDist;
-            bool canDelta = hasAcked && tickDist >= 1 && tickDist < NTUnreliable.MAX_BASELINE_AGE &&
-                            nt.CanDeltaAgainst(baseline.state);
-
-            var cache = nt.unreliableEncodeCache ??= new NTEncodeCache();
-            cache.BeginTick(currentTick);
-
-            if (canDelta)
-            {
-                gen = baseline.gen;
-                genEpoch = baseline.genEpoch;
-                plan.sameDist = dist == lastDist;
-                plan.dist = dist;
-
-                if (!plan.sameDist)
-                    newLastDist = dist;
-
-                if (!cache.TryGetDelta(baseline.tick, baseline.velocity, out var stateBits, out velocity))
-                {
-                    var predicted = NTUnreliable.GetDeltaPrediction(baseline.state, baseline.velocity, tickDist);
-                    stateBits = cache.ClaimDeltaSlot(baseline.tick, baseline.velocity);
-                    nt.WriteDeltaState(stateBits, baseline.state, predicted);
-                    velocity = NetworkTransformVelocity.Derive(baseline.state, current, tickDist);
-                    cache.CompleteDeltaSlot(velocity);
-                }
-
-                plan.stateBits = stateBits;
-                plan.bits = 2 + (plan.sameDist ? 0 : NTUnreliable.DISTANCE_BITS) + stateBits.positionInBits;
-            }
-            else
-            {
-                plan.absolute = true;
-                plan.gen = gen;
-                var stateBits = cache.GetAbsolute(nt);
-                plan.stateBits = stateBits;
-                plan.bits = 9 + stateBits.positionInBits;
-
-                if (nt.hasSyncStrategy && lastWrite != null)
-                    ResetAdaptiveAfterAbsolute(nt, stream, currentTick, lastWrite);
-            }
-
-            return NTWriteResult.Written;
-        }
-
-        private void FlushUnreliablePacket(PlayerID player, NTUnreliableSendStream stream, BitPacker packer,
-            List<NTUnreliableEntry> pending, int countPos, int writtenCount)
-        {
-            var lastPos = packer.positionInBits;
-            packer.SetBitPosition(countPos);
-            Packer<int>.Write(packer, writtenCount);
-            packer.SetBitPosition(lastPos);
-
-            CommitPacket(player, stream, packer, pending);
-            packer.Dispose();
+            writer.Finish();
+            var packet = writer.packet;
+            var entries = writer.entries;
+            writer = default;
+            CommitPacket(player, stream, packet, entries, patch: patch, keepBytes: keepBytes);
+            packet.Dispose();
         }
 
         private void CommitPacket(PlayerID player, NTUnreliableSendStream stream, BitPacker packer,
@@ -765,91 +657,48 @@ namespace PurrNet.Modules
             using var _ = _prepareUnreliableMarker.Auto();
             var stream = _global;
             NTSharePacket record = null;
-            int lastDist = 0;
-            NetworkID lastNid = default;
-            PackedInt lastLen = default;
-
+            var writer = new NTPacketWriter();
             int i = start;
             for (; i < stream.pending.Count; i++)
             {
                 var nt = stream.pending[i];
-                var result = TryWriteEntry(nt, stream, _currentTick, lastDist, out var plan, out var newLastDist,
-                    out var velocity, out var wireGen, out var wireGenEpoch);
+                var result = NTEntryPlan.Prepare(nt, stream, _currentTick, out var plan);
                 if (result == NTWriteResult.Hold)
-                {
                     adaptiveHoldCount++;
-                    continue;
-                }
-
                 if (result != NTWriteResult.Written)
                     continue;
 
-                if (record != null && record.packet.positionInBits + plan.bits + ENTRY_HEADER_BITS > stream.budgetBits)
+                if (writer.WouldOverflow(stream.budgetBits, plan.distance, plan.bodyBits))
                     break;
 
-                record ??= _sharedPackets.Rent();
-                var packer = record.packet;
+                writer.Append(nt, _currentTick, in plan);
+                record ??= _sharedPackets.Rent(in writer);
                 entriesWrittenCount++;
-                PackedInt length = plan.bits;
-                var nid = nt.registration.id;
-                DeltaPacker<PackedInt>.Write(packer, lastLen, length);
-                DeltaPacker<NetworkID>.Write(packer, lastNid, nid);
-                WriteEntry(packer, plan);
-                lastLen = length;
-                lastNid = nid;
-                lastDist = newLastDist;
-
-                int bodyBits = plan.stateBits.positionInBits;
-                int index = record.entries.Count;
+                int index = record.entries.Count - 1;
                 if (index == record.refs.Length)
                     System.Array.Resize(ref record.refs, index * 2);
                 record.refs[index] = new NTEntryRef
                 {
-                    nid = nid,
+                    nid = nt.registration.id,
                     transform = nt,
                     life = nt.registration.life,
                     index = nt.registration.GetIndex(_asServer),
-                    bodyStart = packer.positionInBits - bodyBits,
-                    bodyBits = bodyBits,
-                    dist = plan.dist,
-                    absolute = plan.absolute,
-                    gen = plan.gen
+                    bodyStart = record.packet.positionInBits - plan.bodyBits,
+                    bodyBits = plan.bodyBits,
+                    dist = plan.distance,
+                    gen = plan.generation.gen
                 };
-                record.entries.hasAbsolute |= plan.absolute;
-                record.entries.Add(new NTUnreliableEntry
-                {
-                    nid = nid,
-                    state = nt.capturedState,
-                    velocity = velocity,
-                    tick = _currentTick,
-                    gen = wireGen,
-                    genEpoch = wireGenEpoch,
-                    revision = nt.capturedRevision,
-                    life = nt.registration.life,
-                    transform = nt
-                });
             }
 
             if (record != null)
             {
-                var packer = record.packet;
-                var lastPos = packer.positionInBits;
-                packer.SetBitPosition(0);
-                Packer<int>.Write(packer, record.entries.Count);
-                packer.SetBitPosition(lastPos);
-                CommitPacket(default, stream, packer, record.entries);
+                writer.Finish();
+                CommitPacket(default, stream, record.packet, record.entries);
             }
-
             return i;
         }
 
-        private static bool VelocityEquals(in NetworkTransformVelocity a, in NetworkTransformVelocity b)
-        {
-            return a.posX == b.posX && a.posY == b.posY && a.posZ == b.posZ &&
-                   a.rotX == b.rotX && a.rotY == b.rotY && a.rotZ == b.rotZ && a.rotW == b.rotW &&
-                   a.scaleX == b.scaleX && a.scaleY == b.scaleY && a.scaleZ == b.scaleZ;
-        }
-
+        private readonly PeerOverrides _overrides;
         private readonly GlobalFanout _fanout;
         private NTUnreliableSendStream _global;
         private readonly NTRepairCache _repairs = new();
@@ -865,14 +714,7 @@ namespace PurrNet.Modules
                 stream.budgetBits = CalculateBudgetBits(_manager.GetMTU(player, Channel.Unreliable, _asServer));
 
             long budgetBits = stream.budgetBits;
-
-            BitPacker packer = null;
-            List<NTUnreliableEntry> pending = null;
-            int countPos = 0;
-            int writtenCount = 0;
-            int lastDist = 0;
-            NetworkID lastNid = default;
-            PackedInt lastLen = default;
+            var writer = new NTPacketWriter();
 
             for (var i = 0; i < stream.pending.Count;)
             {
@@ -886,9 +728,7 @@ namespace PurrNet.Modules
                     continue;
                 }
 
-                var nid = nt.registration.id;
-                var writeResult = TryWriteEntry(nt, stream, _currentTick, lastDist, out var plan, out var newLastDist,
-                    out var velocity, out var wireGen, out var wireGenEpoch);
+                var writeResult = NTEntryPlan.Prepare(nt, stream, _currentTick, out var plan);
 
                 if (nt.adaptiveDebugDumpEnabled)
                     nt.DebugDumpLine($"send,tick={_currentTick},to={player},result={writeResult}," +
@@ -910,63 +750,19 @@ namespace PurrNet.Modules
 
                 entriesWrittenCount++;
 
-                int entryBits = plan.bits;
-
-                if (writtenCount > 0 && packer!.positionInBits + entryBits + ENTRY_HEADER_BITS > budgetBits)
+                if (writer.WouldOverflow(budgetBits, plan.distance, plan.bodyBits))
                 {
-                    FlushUnreliablePacket(player, stream, packer, pending, countPos, writtenCount);
-                    packer = null;
-                    pending = null;
-                    writtenCount = 0;
-                    lastDist = 0;
-                    lastNid = default;
-                    lastLen = default;
-
-                    // the new packet restarts the dist chain, so re-encode
-                    if (TryWriteEntry(nt, stream, _currentTick, lastDist, out plan, out newLastDist, out velocity,
-                            out wireGen, out wireGenEpoch) != NTWriteResult.Written)
+                    FlushPacket(player, stream, ref writer);
+                    if (NTEntryPlan.Prepare(nt, stream, _currentTick, out plan) != NTWriteResult.Written)
                         continue;
-                    entryBits = plan.bits;
                 }
 
-                if (packer == null)
-                {
-                    packer = BitPackerPool.Get();
-                    pending = NTSharedEntries.Rent();
-                    countPos = packer.positionInBits;
-                    Packer<int>.Write(packer, 0);
-                }
-
-                PackedInt length = entryBits;
-
-                DeltaPacker<PackedInt>.Write(packer, lastLen, length);
-                lastLen = length;
-                DeltaPacker<NetworkID>.Write(packer, lastNid, nid);
-                WriteEntry(packer, plan);
-
-                lastNid = nid;
-                lastDist = newLastDist;
-                writtenCount += 1;
-                if (plan.absolute)
-                    ((NTSharedEntries)pending).hasAbsolute = true;
-                pending.Add(new NTUnreliableEntry
-                {
-                    nid = lastNid,
-                    state = nt.capturedState,
-                    velocity = velocity,
-                    tick = _currentTick,
-                    gen = wireGen,
-                    genEpoch = wireGenEpoch,
-                    revision = nt.capturedRevision,
-                    life = nt.registration.life,
-                    transform = nt
-                });
-
+                writer.Append(nt, _currentTick, in plan);
                 i++;
             }
 
-            if (writtenCount > 0)
-                FlushUnreliablePacket(player, stream, packer, pending, countPos, writtenCount);
+            if (writer.packet != null)
+                FlushPacket(player, stream, ref writer);
 
             _prepareUnreliableMarker.End();
         }
@@ -1028,7 +824,7 @@ namespace PurrNet.Modules
                     if (stream.shared != null)
                     {
                         if (wasRegistered && stream.slots.IsOverridden(index))
-                            GlobalFanout.RemoveException(stream, index, nid);
+                            PeerOverrides.Remove(stream, index, nid);
                         continue;
                     }
 
@@ -1129,7 +925,7 @@ namespace PurrNet.Modules
                 foreach (var stream in _sendStreams.Values)
                 {
                     if (stream.shared == _global)
-                        _fanout.AddException(stream, index);
+                        _overrides.Add(_global, stream, index);
                 }
             }
 
@@ -1140,7 +936,7 @@ namespace PurrNet.Modules
                 if (stream.shared == null)
                     continue;
                 for (int index = 0; index < _registry.slotCount; index++)
-                    _fanout.AddException(stream, index);
+                    _overrides.Add(_global, stream, index);
             }
 
             foreach (var (player, stream) in _sendStreams)

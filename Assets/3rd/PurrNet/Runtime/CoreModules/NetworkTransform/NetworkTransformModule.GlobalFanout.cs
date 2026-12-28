@@ -7,6 +7,139 @@ namespace PurrNet.Modules
 {
     public partial class NetworkTransformModule
     {
+        // A peer remains independent until its baseline, generation and pending work
+        // agree with the shared stream. This index only needs access to registration slots.
+        private sealed class PeerOverrides
+        {
+            private readonly TransformRegistry _registry;
+            private bool[] _changed = System.Array.Empty<bool>();
+
+            public PeerOverrides(in TransformRegistry registry) => _registry = registry;
+
+            // The peer takes the transform over from the shared stream, starting from its state.
+            public void Add(NTUnreliableSendStream shared, NTUnreliableSendStream peer, int index,
+                in NTBaselineSlot? baseline = null)
+            {
+                if (index < 0 || index >= _registry.slotCount || _registry.AtSlot(index) is not { } nt)
+                    return;
+
+                peer.slots.EnsureCapacity(_registry.slotCount);
+                shared.slots.EnsureCapacity(_registry.slotCount);
+                peer.slots.BeginOverride(index, shared.slots.adaptiveByIndex[index]);
+
+                peer.slots.baselines[index] = baseline ?? shared.slots.baselines[index];
+                if (!peer.slots.pendingByIndex[index])
+                    AddPending(peer, nt);
+            }
+
+            public static void Remove(NTUnreliableSendStream peer, int index, NetworkID nid)
+            {
+                if (!peer.slots.RemoveOverride(index))
+                    return;
+
+                if (peer.slots.pendingByIndex[index] && !RemovePending(peer, nid))
+                    peer.slots.pendingByIndex[index] = false;
+            }
+
+            public void Converge(NTUnreliableSendStream shared, NTUnreliableSendStream peer)
+            {
+                bool compact = false;
+                for (int o = peer.slots.overrideCount - 1; o >= 0; o--)
+                {
+                    int i = peer.slots.OverrideAt(o);
+                    if (i >= shared.slots.baselines.Length || i >= _registry.slotCount || _registry.AtSlot(i) is not { } nt)
+                        continue;
+
+                    if (!peer.slots.MatchesShared(i, in shared.slots) ||
+                        peer.generationOverrides.ContainsKey(nt.registration.id))
+                        continue;
+
+                    peer.slots.RemoveOverrideAt(o);
+                    if (peer.slots.pendingByIndex[i])
+                    {
+                        peer.slots.pendingByIndex[i] = false;
+                        compact = true;
+                    }
+                }
+
+                // Many exceptions converge on the same anchor. Remove them in one stable
+                // pass instead of searching and shifting the sorted list for each one.
+                if (!compact)
+                    return;
+
+                var pending = peer.pending;
+                int write = 0;
+                for (int read = 0; read < pending.Count; read++)
+                {
+                    var nt = pending[read];
+                    if (nt is null || !peer.IsPending(nt))
+                        continue;
+                    if (write != read)
+                        pending[write] = nt;
+                    write++;
+                }
+                pending.RemoveRange(write, pending.Count - write);
+            }
+
+            // Mark by transform once per gather, regardless of the number of peers.
+            public void QueueChanged(Dictionary<PlayerID, NTUnreliableSendStream>.ValueCollection streams,
+                List<NetworkTransform> changed, bool asServer)
+            {
+                bool marked = false;
+                foreach (var peer in streams)
+                {
+                    int count = peer.slots.overrideCount;
+                    if (peer.shared == null || count == 0)
+                        continue;
+
+                    // Intersect by scanning the shorter list, preserving its original order.
+                    if (count > changed.Count)
+                    {
+                        foreach (var nt in changed)
+                        {
+                            int index = nt.registration.GetIndex(asServer);
+                            if (peer.slots.IsOverridden(index) && !peer.slots.pendingByIndex[index])
+                                AddPending(peer, nt);
+                        }
+                        continue;
+                    }
+
+                    if (!marked)
+                    {
+                        if (_changed.Length < _registry.slotCount)
+                            System.Array.Resize(ref _changed, _registry.slotCount);
+                        MarkChanges(changed, asServer, true);
+                        marked = true;
+                    }
+                    QueueOverrides(peer);
+                }
+
+                if (marked)
+                    MarkChanges(changed, asServer, false);
+            }
+
+            private void MarkChanges(List<NetworkTransform> changed, bool asServer, bool value)
+            {
+                foreach (var nt in changed)
+                {
+                    int index = nt.registration.GetIndex(asServer);
+                    if ((uint)index < (uint)_changed.Length)
+                        _changed[index] = value;
+                }
+            }
+
+            private void QueueOverrides(NTUnreliableSendStream peer)
+            {
+                for (int o = 0; o < peer.slots.overrideCount; o++)
+                {
+                    int index = peer.slots.OverrideAt(o);
+                    if (index < _changed.Length && _changed[index] && !peer.slots.pendingByIndex[index] &&
+                        _registry.AtSlot(index) is { } nt)
+                        AddPending(peer, nt);
+                }
+            }
+        }
+
         // One shared stream encodes every transform once per tick and never loses a packet: it
         // adopts each anchor at the common delay. Every peer sends the shared packets under its
         // own sequence. A transform whose baseline a peer lacks (it lost the anchor, NACKed it,
@@ -20,7 +153,6 @@ namespace PurrNet.Modules
             private readonly HashSet<int> _forcedSet = new();
             private readonly List<NetworkID> _excluded = new();
             private readonly List<(NetworkTransform nt, bool force)> _patches = new();
-            private bool[] _changed = new bool[0];
             private bool[] _mixed = new bool[0];
             private readonly List<NetworkTransform> _demoted = new();
             private readonly NTPeerSlotIndex _peerSlots = new();
@@ -78,80 +210,8 @@ namespace PurrNet.Modules
                 return _module._global;
             }
 
-            // The peer takes the transform over from the shared stream, starting from its state.
-            public void AddException(NTUnreliableSendStream peer, int index, in NTBaselineSlot? baseline = null)
-            {
-                var g = _module._global;
-                if (index < 0 || index >= _module._registry.slotCount || _module._registry.AtSlot(index) is not { } nt)
-                    return;
-
-                peer.slots.EnsureCapacity(_module._registry.slotCount);
-                g.slots.EnsureCapacity(_module._registry.slotCount);
-                peer.slots.BeginOverride(index, g.slots.adaptiveByIndex[index]);
-
-                peer.slots.baselines[index] = baseline ?? g.slots.baselines[index];
-                if (!peer.slots.pendingByIndex[index])
-                    AddPending(peer, nt);
-            }
-
-            public static void RemoveException(NTUnreliableSendStream peer, int index, NetworkID nid)
-            {
-                if (!peer.slots.RemoveOverride(index))
-                    return;
-
-                if (peer.slots.pendingByIndex[index] && !RemovePending(peer, nid))
-                    peer.slots.pendingByIndex[index] = false;
-            }
-
-            private void ConvergeExceptions(NTUnreliableSendStream peer)
-            {
-                var g = _module._global;
-                bool compact = false;
-                for (int o = peer.slots.overrideCount - 1; o >= 0; o--)
-                {
-                    int i = peer.slots.OverrideAt(o);
-                    if (i >= g.slots.baselines.Length || i >= _module._registry.slotCount || _module._registry.AtSlot(i) is not { } nt)
-                        continue;
-
-                    ref var x = ref peer.slots.baselines[i];
-                    ref var y = ref g.slots.baselines[i];
-                    if (!x.has || !y.has || x.tick != y.tick || x.gen != y.gen || x.genEpoch != y.genEpoch ||
-                        x.revision != y.revision || !VelocityEquals(x.velocity, y.velocity) || !x.state.Equals(y.state))
-                        continue;
-                    if (peer.generationOverrides.Count > 0 && peer.generationOverrides.ContainsKey(nt.registration.id))
-                        continue;
-                    if (peer.slots.pendingByIndex[i] && !g.slots.pendingByIndex[i])
-                        continue;
-
-                    peer.slots.RemoveOverrideAt(o);
-                    if (peer.slots.pendingByIndex[i])
-                    {
-                        peer.slots.pendingByIndex[i] = false;
-                        compact = true;
-                    }
-                }
-
-                // Many exceptions converge on the same anchor. Remove them in one stable
-                // pass instead of searching and shifting the sorted list for each one.
-                if (!compact)
-                    return;
-
-                var pending = peer.pending;
-                int write = 0;
-                for (int read = 0; read < pending.Count; read++)
-                {
-                    var nt = pending[read];
-                    if (!_module.IsLive(nt) || !peer.IsPending(nt))
-                        continue;
-                    if (write != read)
-                        pending[write] = nt;
-                    write++;
-                }
-                pending.RemoveRange(write, pending.Count - write);
-            }
-
             // A demoted transform is every candidate peer's own until it can be shared again or who
-            // controls it changes; until then its changes are queued by QueueChangedExceptions alone.
+            // controls it changes; until then its changes are queued by PeerOverrides.QueueChanged alone.
             public bool StaysDemoted(NetworkTransform nt, PlayerID localPlayer)
             {
                 int index = nt.registration.GetIndex(_module._asServer);
@@ -169,95 +229,6 @@ namespace PurrNet.Modules
             {
                 if (index >= 0 && index < _mixed.Length)
                     _mixed[index] = false;
-            }
-
-            // Exceptions are the peer's own transforms: their changes are its own pending work.
-            public void QueueChangedExceptions(List<NetworkTransform> changed)
-            {
-                bool any = false;
-                foreach (var peer in _module._sendStreams.Values)
-                {
-                    if (peer.shared != null && peer.slots.overrideCount > 0)
-                    {
-                        any = true;
-                        break;
-                    }
-                }
-
-                if (!any)
-                    return;
-
-                if (_changed.Length < _module._registry.slotCount)
-                    System.Array.Resize(ref _changed, _module._registry.slotCount);
-                for (int i = 0; i < changed.Count; i++)
-                {
-                    int index = changed[i].registration.GetIndex(_module._asServer);
-                    if (index >= 0 && index < _changed.Length)
-                        _changed[index] = true;
-                }
-
-                foreach (var peer in _module._sendStreams.Values)
-                {
-                    int overrideCount = peer.slots.overrideCount;
-                    if (peer.shared == null || overrideCount == 0)
-                        continue;
-
-                    if (overrideCount <= changed.Count)
-                    {
-                        for (int o = 0; o < overrideCount; o++)
-                        {
-                            int index = peer.slots.OverrideAt(o);
-                            if (index < _changed.Length && _changed[index] && !peer.slots.pendingByIndex[index] &&
-                                _module._registry.AtSlot(index) is { } nt)
-                                AddPending(peer, nt);
-                        }
-                    }
-                    else
-                    {
-                        for (int i = 0; i < changed.Count; i++)
-                        {
-                            var nt = changed[i];
-                            int index = nt.registration.GetIndex(_module._asServer);
-                            if (peer.slots.IsOverridden(index) && !peer.slots.pendingByIndex[index])
-                                AddPending(peer, nt);
-                        }
-                    }
-                }
-
-                for (int i = 0; i < changed.Count; i++)
-                {
-                    int index = changed[i].registration.GetIndex(_module._asServer);
-                    if (index >= 0 && index < _changed.Length)
-                        _changed[index] = false;
-                }
-            }
-
-            private bool ObservedByAllPeers(NetworkTransform nt, PlayerID localPlayer, int peerCount)
-            {
-                if (nt.HasRemoteController || !nt.id.HasValue || !nt.IsSpawned(_module._asServer))
-                    return false;
-
-                var observers = nt.observers;
-                int count = observers?.Count ?? 0;
-                // A local observer can make the raw count equal the peer count even when a
-                // remote peer is missing. A separately rendered host view has its own peer slot.
-                int visible = count;
-                if (localPlayer != PlayerID.Server && nt.IsObserver(localPlayer))
-                    visible--;
-
-                if (_botCount > 0)
-                {
-                    if (visible == peerCount + _botCount)
-                        return true;
-
-                    for (int i = count; i-- > 0;)
-                    {
-                        if (observers[i].isBot)
-                            visible--;
-                    }
-                }
-
-                return visible == peerCount;
             }
 
             // The shared stream carries the transforms no peer controls and at least one observes.
@@ -307,12 +278,12 @@ namespace PurrNet.Modules
                             continue;
                         if (!_module.IsSendCandidate(nt, player, localPlayer))
                         {
-                            RemoveException(peer, index, nt.registration.id);
+                            PeerOverrides.Remove(peer, index, nt.registration.id);
                             continue;
                         }
 
                         if (!peer.slots.IsOverridden(index))
-                            AddException(peer, index);
+                            _module._overrides.Add(g, peer, index);
                         else if (!peer.slots.pendingByIndex[index])
                             AddPending(peer, nt);
                     }
@@ -352,7 +323,7 @@ namespace PurrNet.Modules
                     if (!_module.IsSendCandidate(nt, player, localPlayer))
                         continue;
                     int index = nt.registration.GetIndex(_module._asServer);
-                    AddException(peer, index, hadState ? peer.slots.baselines[index] : default(NTBaselineSlot));
+                    _module._overrides.Add(g, peer, index, hadState ? peer.slots.baselines[index] : default(NTBaselineSlot));
                 }
 
                 return peer;
@@ -362,84 +333,78 @@ namespace PurrNet.Modules
             // anchor it lost leaves it on the baseline the shared stream had before adopting it.
             private void ProcessGlobalPeerAnchors(PlayerID player, NTUnreliableSendStream peer, PlayerID localPlayer)
             {
-                var g = _module._global;
                 var deferred = peer.delivery.deferredAnchors;
                 List<int> completed = null;
                 int writeIndex = 0;
                 for (int i = 0; i < deferred.Count; i++)
                 {
                     var anchor = deferred[i];
-                    if (!_module._adoption.IsDue(_module._currentTick, anchor.tick))
+                    if (!_module._adoption.IsDue(_module._currentTick, anchor.tick) ||
+                        !ResolveAnchor(player, peer, localPlayer, in anchor, ref completed))
                     {
                         deferred[writeIndex++] = anchor;
                         continue;
                     }
-
-                    var decision = peer.delivery.Decide(anchor.seq);
-                    // Silence must not retain private packets past the receive history.
-                    bool expired = NTRepairCache.IsExpired(_module._currentTick, anchor.tick);
-                    if (expired && decision == NTAnchorDecision.Optimistic)
-                        decision = NTAnchorDecision.Lost;
-                    if (decision == NTAnchorDecision.Optimistic)
-                        peer.delivery.MarkOptimistic(anchor.seq);
-
-                    if (anchor.patch)
-                    {
-                        if (decision != NTAnchorDecision.Lost)
-                            BaselineAdoption.AdoptEntries(_module, peer, anchor.entries, anchor.order, true,
-                                decision == NTAnchorDecision.Acked, ref completed);
-                        else
-                            NTSharedEntries.Release(anchor.entries);
-                    }
-                    else
-                    {
-                        if (decision == NTAnchorDecision.Optimistic)
-                        {
-                            deferred[writeIndex++] = anchor;
-                            continue;
-                        }
-
-                        if (!expired && decision == NTAnchorDecision.Lost && TrySendRepair(player, peer, anchor))
-                        {
-                            anchor.ReleasePayload(_module._repairs);
-                            continue;
-                        }
-
-                        if (decision == NTAnchorDecision.Lost)
-                        {
-                            var entries = anchor.entries;
-                            for (int e = 0; e < entries.Count; e++)
-                            {
-                                var nt = entries[e].transform;
-                                if (!_module.IsLive(nt) || !nt.registration.id.Equals(entries[e].nid) || entries[e].life != nt.registration.life ||
-                                    (anchor.excluded != null && anchor.excluded.Contains(entries[e].nid)))
-                                    continue;
-                                int index = nt.registration.GetIndex(_module._asServer);
-                                if (peer.slots.IsOverridden(index) || index >= g.slots.baselines.Length ||
-                                    !_module.IsSendCandidate(nt, player, localPlayer))
-                                    continue;
-                                var current = g.slots.baselines[index];
-                                if (current.has && current.tick == anchor.tick)
-                                    AddException(peer, index, g.slots.prevBaselines[index]);
-                                else if (current.has && (short)(current.tick - anchor.tick) < 0)
-                                    AddException(peer, index, current);
-                                else
-                                    AddException(peer, index, default(NTBaselineSlot));
-                            }
-                        }
-
-                        NTSharedEntries.Release(anchor.entries);
-                    }
-
                     anchor.ReleasePayload(_module._repairs);
                 }
-
                 deferred.RemoveRange(writeIndex, deferred.Count - writeIndex);
-
                 if (completed != null)
                 {
                     BaselineAdoption.RemovePendingCompleted(peer, completed);
                     ListPool<int>.Destroy(completed);
+                }
+            }
+
+            // A patch can be adopted before confirmation. Shared entries must remain
+            // available for repair until their ACK arrives or the receive window expires.
+            private bool ResolveAnchor(PlayerID player, NTUnreliableSendStream peer, PlayerID localPlayer,
+                in NTDeferredAnchor anchor, ref List<int> completed)
+            {
+                var decision = peer.delivery.Decide(anchor.seq);
+                bool expired = NTRepairCache.IsExpired(_module._currentTick, anchor.tick);
+                if (decision == NTAnchorDecision.Optimistic && expired)
+                    decision = NTAnchorDecision.Lost;
+                if (decision == NTAnchorDecision.Optimistic)
+                    peer.delivery.MarkOptimistic(anchor.seq);
+
+                if (anchor.patch)
+                {
+                    if (decision != NTAnchorDecision.Lost)
+                        BaselineAdoption.AdoptEntries(_module, peer, anchor.entries, anchor.order, true,
+                            decision == NTAnchorDecision.Acked, ref completed);
+                    else
+                        NTSharedEntries.Release(anchor.entries);
+                    return true;
+                }
+                if (decision == NTAnchorDecision.Optimistic)
+                    return false;
+
+                if (decision == NTAnchorDecision.Lost)
+                {
+                    if (!expired && TrySendRepair(player, peer, anchor))
+                        return true; // Repair owns the retained entries now.
+                    RecoverLostEntries(player, peer, localPlayer, in anchor);
+                }
+                NTSharedEntries.Release(anchor.entries);
+                return true;
+            }
+
+            private void RecoverLostEntries(PlayerID player, NTUnreliableSendStream peer,
+                PlayerID localPlayer, in NTDeferredAnchor anchor)
+            {
+                var shared = _module._global;
+                foreach (var entry in anchor.entries)
+                {
+                    var nt = entry.transform;
+                    if (!_module.IsLive(nt) || !nt.registration.id.Equals(entry.nid) ||
+                        entry.life != nt.registration.life || anchor.excluded?.Contains(entry.nid) == true)
+                        continue;
+                    int index = nt.registration.GetIndex(_module._asServer);
+                    if (peer.slots.IsOverridden(index) || index >= shared.slots.baselines.Length ||
+                        !_module.IsSendCandidate(nt, player, localPlayer))
+                        continue;
+
+                    _module._overrides.Add(shared, peer, index, shared.slots.BeforeLoss(index, anchor.tick));
                 }
             }
 
@@ -483,12 +448,12 @@ namespace PurrNet.Modules
                         if (_module.IsSendCandidate(nt, player, localPlayer))
                         {
                             // The registry lookup above already resolved the observer change.
-                            AddException(peer, index, new NTBaselineSlot { hasFloor = true, floorTick = _module._currentTick });
+                            _module._overrides.Add(g, peer, index, new NTBaselineSlot { hasFloor = true, floorTick = _module._currentTick });
                             peer.slots.SetAdaptiveAt(index, null);
                         }
                         else
                         {
-                            RemoveException(peer, index, nid);
+                            PeerOverrides.Remove(peer, index, nid);
                         }
                     }
 
@@ -513,10 +478,10 @@ namespace PurrNet.Modules
                     if (nt.adaptiveDebugDumpEnabled)
                         return false;
 
-                    ref var baseline = ref stream.slots.baselines[nt.registration.GetIndex(stream.asServer)];
+                    int index = nt.registration.GetIndex(stream.asServer);
+                    ref var baseline = ref stream.slots.baselines[index];
                     if (baseline.has && baseline.genEpoch == nt.sendGenEpoch && baseline.revision == nt.capturedRevision &&
-                        (!nt.hasSyncStrategy || stream.GetAdaptive(nt) is not { } write ||
-                         (write.restConfirmed && write.redundancy == 0)))
+                        stream.slots.IsSettled(index, nt.hasSyncStrategy))
                     {
                         pending.RemoveAt(i);
                         stream.SetPending(nt, false);
@@ -561,7 +526,7 @@ namespace PurrNet.Modules
                 }
 
                 for (int p = 0; p < _module._sharedPackets.Count; p++)
-                    MarkObservers(_module._sharedPackets[p], localPlayer, _peerSlots.Count);
+                    _module._sharedPackets[p].MarkObservers(_peerSlots, localPlayer, _botCount, _module._asServer);
 
                 for (var i = 0; i < players.Count; i++)
                 {
@@ -573,70 +538,11 @@ namespace PurrNet.Modules
                 }
             }
 
-            // Which peers observe which entries of a shared packet. Packets whose transforms every
-            // peer observes (the common case) are left unmarked and replayed as they are.
-            private void MarkObservers(NTSharePacket record, PlayerID localPlayer, int peerCount)
-            {
-                var refs = record.refs;
-                int count = record.entries.Count;
-                record.mixed = false;
-                for (int e = 0; e < count; e++)
-                {
-                    if (!ObservedByAllPeers(refs[e].transform, localPlayer, peerCount))
-                    {
-                        record.mixed = true;
-                        break;
-                    }
-                }
-
-                if (!record.mixed)
-                    return;
-
-                int slots = _peerSlots.Count;
-                int words = (count + 63) >> 6;
-                record.words = words;
-                if (record.rows.Length < slots * words)
-                    record.rows = new ulong[slots * words];
-                else
-                    System.Array.Clear(record.rows, 0, slots * words);
-                if (record.all.Length < words)
-                    record.all = new ulong[words];
-                else
-                    System.Array.Clear(record.all, 0, words);
-                if (record.visible.Length < slots)
-                    record.visible = new int[slots];
-                else
-                    System.Array.Clear(record.visible, 0, slots);
-                record.allCount = 0;
-
-                for (int e = 0; e < count; e++)
-                {
-                    var nt = refs[e].transform;
-                    ulong bit = 1UL << (e & 63);
-                    if (ObservedByAllPeers(nt, localPlayer, peerCount))
-                    {
-                        record.all[e >> 6] |= bit;
-                        record.allCount++;
-                        continue;
-                    }
-
-                    var observers = nt.observers;
-                    int observerCount = observers?.Count ?? 0;
-                    for (int o = 0; o < observerCount; o++)
-                    {
-                        if (!_peerSlots.TryGetSlot(observers[o], out int slot))
-                            continue;
-                        record.rows[slot * words + (e >> 6)] |= bit;
-                        record.visible[slot]++;
-                    }
-                }
-            }
-
             private void SendGlobalPeer(PlayerID player, NTUnreliableSendStream peer, PlayerID localPlayer, int slot)
             {
                 ProcessGlobalPeerAnchors(player, peer, localPlayer);
                 if (peer.slots.overrideCount > 0)
-                    ConvergeExceptions(peer);
+                    _module._overrides.Converge(_module._global, peer);
 
                 var observed = new ObservedPacketWriter(_module, player, peer);
                 _forced.Clear();
@@ -728,13 +634,7 @@ namespace PurrNet.Modules
                 int p = 0;
                 while (p < _patches.Count)
                 {
-                    BitPacker packer = null;
-                    List<NTUnreliableEntry> pending = null;
-                    int countPos = 0;
-                    int writtenCount = 0;
-                    int lastDist = 0;
-                    NetworkID lastNid = default;
-                    PackedInt lastLen = default;
+                    var writer = new NTPacketWriter();
 
                     for (; p < _patches.Count; p++)
                     {
@@ -742,68 +642,22 @@ namespace PurrNet.Modules
                         if (!_module.IsSendCandidate(nt, player, localPlayer))
                             continue;
 
-                        var nid = nt.registration.id;
-                        var writeResult = TryWriteEntry(nt, peer, _module._currentTick, lastDist, out var plan,
-                            out var newLastDist, out var velocity, out var wireGen, out var wireGenEpoch, force);
-
-                        if (writeResult == NTWriteResult.SkipAcked)
-                        {
-                            RemovePending(peer, nid);
-                            continue;
-                        }
-
-                        if (writeResult != NTWriteResult.Written)
+                        var result = NTEntryPlan.Prepare(nt, peer, _module._currentTick, out var plan, force);
+                        if (result == NTWriteResult.SkipAcked)
+                            RemovePending(peer, nt.registration.id);
+                        if (result != NTWriteResult.Written)
                             continue;
 
-                        int entryBits = plan.bits;
-                        if (writtenCount > 0 && packer!.positionInBits + entryBits + ENTRY_HEADER_BITS > budgetBits)
+                        if (writer.WouldOverflow(budgetBits, plan.distance, plan.bodyBits))
                             break;
 
                         entriesWrittenCount++;
-
-                        if (packer == null)
-                        {
-                            packer = BitPackerPool.Get();
-                            pending = NTSharedEntries.Rent();
-                            countPos = packer.positionInBits;
-                            Packer<int>.Write(packer, 0);
-                        }
-
-                        PackedInt length = entryBits;
-                        DeltaPacker<PackedInt>.Write(packer, lastLen, length);
-                        lastLen = length;
-                        DeltaPacker<NetworkID>.Write(packer, lastNid, nid);
-                        WriteEntry(packer, plan);
-
-                        lastNid = nid;
-                        lastDist = newLastDist;
-                        writtenCount += 1;
-                        if (plan.absolute)
-                            ((NTSharedEntries)pending).hasAbsolute = true;
-                        pending.Add(new NTUnreliableEntry
-                        {
-                            nid = lastNid,
-                            state = nt.capturedState,
-                            velocity = velocity,
-                            tick = _module._currentTick,
-                            gen = wireGen,
-                            genEpoch = wireGenEpoch,
-                            revision = nt.capturedRevision,
-                            life = nt.registration.life,
-                            transform = nt
-                        });
+                        writer.Append(nt, _module._currentTick, in plan);
                     }
 
-                    if (writtenCount == 0)
+                    if (writer.packet == null)
                         break;
-
-                    var lastPos = packer.positionInBits;
-                    packer.SetBitPosition(countPos);
-                    Packer<int>.Write(packer, writtenCount);
-                    packer.SetBitPosition(lastPos);
-
-                    _module.CommitPacket(player, peer, packer, pending, null, true);
-                    packer.Dispose();
+                    _module.FlushPacket(player, peer, ref writer, patch: true);
                 }
 
                 _patches.Clear();

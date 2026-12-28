@@ -204,64 +204,6 @@ namespace PurrNet.Modules
         Hold
     }
 
-    internal class NTLastAdaptiveWrite
-    {
-        public ushort tick;
-        public ushort prevTick;
-        public ushort prevPrevTick;
-        public uint revision;
-        public NetworkTransformState state;
-        public NetworkTransformState prevState;
-        public NetworkTransformState prevPrevState;
-        public byte refreshInterval;
-        public bool hasPrev;
-        public bool hasPrevPrev;
-        public bool restConfirmed;
-        public byte redundancy;
-        public int refs;
-
-        private static readonly Stack<NTLastAdaptiveWrite> _pool = new();
-
-        public static NTLastAdaptiveWrite Rent() => _pool.Count > 0 ? _pool.Pop() : new NTLastAdaptiveWrite();
-
-        public static void Release(NTLastAdaptiveWrite write)
-        {
-            if (write == null || --write.refs > 0)
-                return;
-
-            write.tick = 0;
-            write.prevTick = 0;
-            write.prevPrevTick = 0;
-            write.revision = 0;
-            write.state = default;
-            write.prevState = default;
-            write.prevPrevState = default;
-            write.refreshInterval = 0;
-            write.hasPrev = false;
-            write.hasPrevPrev = false;
-            write.restConfirmed = false;
-            write.redundancy = 0;
-            write.refs = 0;
-            _pool.Push(write);
-        }
-
-        public void CopyFrom(NTLastAdaptiveWrite other)
-        {
-            tick = other.tick;
-            prevTick = other.prevTick;
-            prevPrevTick = other.prevPrevTick;
-            revision = other.revision;
-            state = other.state;
-            prevState = other.prevState;
-            prevPrevState = other.prevPrevState;
-            refreshInterval = other.refreshInterval;
-            hasPrev = other.hasPrev;
-            hasPrevPrev = other.hasPrevPrev;
-            restConfirmed = other.restConfirmed;
-            redundancy = other.redundancy;
-        }
-    }
-
     internal struct NTUnreliableGeneration
     {
         public byte gen;
@@ -323,6 +265,11 @@ namespace PurrNet.Modules
         // unaffected peers remain on their existing wire generation until the next global reset.
         public readonly Dictionary<NetworkID, NTUnreliableGeneration> generationOverrides = new();
 
+        public NTUnreliableGeneration GenerationFor(NetworkTransform nt) =>
+            generationOverrides.Count > 0 && generationOverrides.TryGetValue(nt.registration.id, out var generation)
+                ? generation
+                : new NTUnreliableGeneration { gen = nt.sendGen, epoch = nt.sendGenEpoch };
+
         // Server peers use one scene-wide stream except for their overridden slots.
         public NTUnreliableSendStream shared;
         public readonly List<NetworkID> tickInvalidations = new();
@@ -362,8 +309,21 @@ namespace PurrNet.Modules
         public readonly List<NTReceiveSample> entries = new();
         public BitPacker body;
         // Arrived since the last flush (spawns are created after it), and flushes without news.
-        public bool fresh;
-        public int idle;
+        private bool _fresh;
+        private int _idle;
+        private const int SPAWN_IDLE_FLUSHES = 900;
+        private const int BASELINE_WAIT_FLUSHES = 8;
+
+        // Skip the arrival flush. Spawns become visible after it.
+        public bool AwaitSpawn()
+        {
+            if (!_fresh)
+                return ++_idle <= SPAWN_IDLE_FLUSHES;
+            _fresh = false;
+            return true;
+        }
+
+        public bool AwaitRepair() => ++_idle <= BASELINE_WAIT_FLUSHES;
 
         public void Remember(BitPacker packet, NTReceiveSample sample)
         {
@@ -393,8 +353,8 @@ namespace PurrNet.Modules
             sample.start = body.positionInBits;
             body.WriteBitsFrom(packet, packet.positionInBits, sample.length);
             entries.Insert(index, sample);
-            fresh = true;
-            idle = 0;
+            _fresh = true;
+            _idle = 0;
         }
 
         private bool MakeRoom(in NTReceiveSample sample, ref int index)

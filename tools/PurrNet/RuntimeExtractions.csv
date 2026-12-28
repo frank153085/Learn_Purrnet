@@ -1,3 +1,6 @@
 Task,Source,RuntimeFile
 2.2,CoreModules/HierarchyV2/HierarchyV2.cs,CoreModules/HierarchyV2/RemoteSpawnReceiver.cs
 3.1,Managers/NetworkManager.cs,BitPacker/PackerRegistration.cs
+4.1,CoreModules/NetworkTransform/NetworkTransformModule.AdaptiveSend.cs,CoreModules/NetworkTransform/NTLastAdaptiveWrite.cs
+4.3,CoreModules/NetworkTransform/NetworkTransformModule.cs,CoreModules/NetworkTransform/NTPacketWriter.cs
+4.5,Components/NetworkBehaviour/NetworkTransform.cs,Components/NetworkBehaviour/NetworkTransformCodec.cs

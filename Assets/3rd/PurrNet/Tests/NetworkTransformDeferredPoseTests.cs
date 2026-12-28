@@ -52,6 +52,21 @@ namespace PurrNet.Tests
             }
         }
 
+        [Test]
+        public void SpawnWaitSkipsArrivalFlushAndRepairWaitExpiresAfterEightRetries()
+        {
+            Remember(1, 1, true, 1);
+            Assert.IsTrue(_wait.AwaitSpawn());
+            for (int i = 0; i < 900; ++i)
+                Assert.IsTrue(_wait.AwaitSpawn());
+            Assert.IsFalse(_wait.AwaitSpawn());
+
+            Remember(2, 2, false, 2);
+            for (int i = 0; i < 8; ++i)
+                Assert.IsTrue(_wait.AwaitRepair());
+            Assert.IsFalse(_wait.AwaitRepair());
+        }
+
         [TestCase(10, 11)]
         [TestCase(65535, 0)]
         [TestCase(11, 11)]

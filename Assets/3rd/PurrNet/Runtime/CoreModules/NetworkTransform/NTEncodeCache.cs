@@ -2,6 +2,51 @@ using PurrNet.Packing;
 
 namespace PurrNet.Modules
 {
+    [DontPack]
+    internal struct NTEntryPlan
+    {
+        public NTUnreliableGeneration generation;
+        public NetworkTransformVelocity velocity;
+        public BitPacker body;
+        // Only deltas have a positive distance. Absolute entries leave the
+        // previous distance intact for the next delta in the packet.
+        public int distance;
+        public readonly int bodyBits => body.positionInBits;
+
+        // Schedule before testing MTU. Retrying in a fresh packet reuses both the
+        // history and the encoded body, but never the packet's framing state.
+        public static NTWriteResult Prepare(NetworkTransform nt, NTUnreliableSendStream stream,
+            ushort tick, out NTEntryPlan plan, bool force = false)
+        {
+            plan = default;
+            int index = nt.registration.GetIndex(stream.asServer);
+            ref readonly var baseline = ref stream.slots.baselines[index];
+            var generation = stream.GenerationFor(nt);
+            bool acked = baseline.has && baseline.genEpoch == generation.epoch;
+            var result = stream.slots.Schedule(nt, index, tick, acked, force);
+            if (result != NTWriteResult.Written)
+                return result;
+
+            var cache = nt.unreliableEncodeCache ??= new NTEncodeCache();
+            cache.BeginTick(tick);
+            int distance = acked ? (short)(tick - baseline.tick) : 0;
+            if (distance > 0 && distance < NTUnreliable.MAX_BASELINE_AGE && nt.CanDeltaAgainst(baseline.state))
+            {
+                plan.distance = distance;
+                plan.generation = new NTUnreliableGeneration { gen = baseline.gen, epoch = baseline.genEpoch };
+                plan.body = cache.GetDelta(nt, in baseline, distance, out plan.velocity);
+            }
+            else
+            {
+                plan.generation = generation;
+                plan.body = cache.GetAbsolute(nt);
+                if (nt.hasSyncStrategy)
+                    stream.slots.ResetAbsolute(nt, index, tick);
+            }
+            return NTWriteResult.Written;
+        }
+    }
+
     internal sealed class NTEncodeCache
     {
         private struct Slot
@@ -27,6 +72,20 @@ namespace PurrNet.Modules
             _cachedTick = tick;
             _slotCount = 0;
             _absoluteValid = false;
+        }
+
+        public BitPacker GetDelta(NetworkTransform nt, in NTBaselineSlot baseline, int distance,
+            out NetworkTransformVelocity velocity)
+        {
+            if (TryGetDelta(baseline.tick, baseline.velocity, out var bits, out velocity))
+                return bits;
+
+            var predicted = NTUnreliable.GetDeltaPrediction(baseline.state, baseline.velocity, distance);
+            bits = ClaimDeltaSlot(baseline.tick, baseline.velocity);
+            nt.WriteDeltaState(bits, baseline.state, predicted);
+            velocity = NetworkTransformVelocity.Derive(baseline.state, nt.capturedState, distance);
+            CompleteDeltaSlot(velocity);
+            return bits;
         }
 
         public bool TryGetDelta(ushort baselineTick, in NetworkTransformVelocity baselineVelocity,
@@ -92,7 +151,7 @@ namespace PurrNet.Modules
             _cachedTick = -1;
         }
 
-        private static bool VelocityEquals(in NetworkTransformVelocity a, in NetworkTransformVelocity b)
+        internal static bool VelocityEquals(in NetworkTransformVelocity a, in NetworkTransformVelocity b)
         {
             return a.posX == b.posX && a.posY == b.posY && a.posZ == b.posZ &&
                    a.rotX == b.rotX && a.rotY == b.rotY && a.rotZ == b.rotZ && a.rotW == b.rotW &&

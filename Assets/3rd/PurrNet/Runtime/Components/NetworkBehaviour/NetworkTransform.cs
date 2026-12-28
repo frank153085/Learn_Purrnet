@@ -7,7 +7,6 @@ using PurrNet.Modules;
 using PurrNet.Packing;
 using PurrNet.Pooling;
 using PurrNet.Utils;
-using Unity.Mathematics;
 using UnityEngine;
 
 namespace PurrNet
@@ -618,7 +617,7 @@ namespace PurrNet
             BumpSendGen();
             AdoptState(state);
             _send.lastSentDelta = state.data;
-            TeleportToState(state);
+            ApplyToBuffers(state, ResolveFrameParent(state), teleport: true);
             ApplyLerpedPosition();
 
             if (force)
@@ -645,7 +644,7 @@ namespace PurrNet
 
             if (applyPosition)
             {
-                TeleportToState(state);
+                ApplyToBuffers(state, ResolveFrameParent(state), teleport: true);
                 ApplyLerpedPosition();
             }
 
@@ -716,7 +715,7 @@ namespace PurrNet
 
         private bool IsRawPoseUnchanged()
         {
-            ReadRawPose(out var pos, out var rot, out var scale);
+            _channels.ReadRawPose(_trs, out var pos, out var rot, out var scale);
             return _send.MatchesRawPose(pos, rot, scale);
         }
 
@@ -727,7 +726,7 @@ namespace PurrNet
 
         private void RefreshLatestData()
         {
-            ReadRawPose(out var pos, out var rot, out var scale);
+            _channels.ReadRawPose(_trs, out var pos, out var rot, out var scale);
 
             if (!_useAbsoluteFrame && _send.MatchesRawPose(pos, rot, scale))
                 return;
@@ -748,47 +747,8 @@ namespace PurrNet
 
         private NetworkTransformData GetCurrentTransformData()
         {
-            ReadRawPose(out var pos, out var rot, out var scale);
+            _channels.ReadRawPose(_trs, out var pos, out var rot, out var scale);
             return BuildTransformData(pos, rot, scale);
-        }
-
-        private void ReadRawPose(out Vector3 pos, out Quaternion rot, out Vector3 scale)
-        {
-            if (_channels.syncPosition == _channels.syncRotation)
-            {
-                switch (_channels.syncPosition)
-                {
-                    case SyncMode.World:
-                        _trs.GetPositionAndRotation(out pos, out rot);
-                        break;
-                    case SyncMode.Local:
-                        _trs.GetLocalPositionAndRotation(out pos, out rot);
-                        break;
-                    case SyncMode.No:
-                    default:
-                        pos = Vector3.zero;
-                        rot = Quaternion.identity;
-                        break;
-                }
-            }
-            else
-            {
-                pos = _channels.syncPosition switch
-                {
-                    SyncMode.World => _trs.position,
-                    SyncMode.Local => _trs.localPosition,
-                    _ => Vector3.zero
-                };
-
-                rot = _channels.syncRotation switch
-                {
-                    SyncMode.World => _trs.rotation,
-                    SyncMode.Local => _trs.localRotation,
-                    _ => Quaternion.identity
-                };
-            }
-
-            scale = _channels.syncScale ? _trs.localScale : default;
         }
 
         private NetworkTransformData BuildTransformData(Vector3 pos, Quaternion rot, Vector3 scale)
@@ -906,14 +866,6 @@ namespace PurrNet
 
         internal bool needsAdaptiveRender => hasSyncStrategy && !_control.isLocal && _playback.needsRender;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SetAdaptiveAnchor(in NetworkTransformState state, in NetworkTransformVelocity velocity)
-        {
-            var nm = networkManager;
-            uint localTick = nm && nm.tickModule != null ? nm.tickModule.localTick : 0u;
-            _playback.SetAnchor(state, velocity, localTick);
-        }
-
         [NonSerialized] private NetworkTransformDebug _debug;
 
         internal bool adaptiveDebugDumpEnabled => _adaptiveDebugDump;
@@ -1019,12 +971,7 @@ namespace PurrNet
             if (_adaptiveDebugDump)
                 DebugDumpLine($"sample,pos={DebugPos(state)},seam={_playback.seamMagnitude:F4}");
 
-            var p = state.frame switch
-            {
-                NetworkTransformFrame.LocalIdentity => frameParent.transform,
-                NetworkTransformFrame.LocalStatic => _trs.parent,
-                _ => null
-            };
+            var p = PlaybackParent(state.frame, frameParent);
 
             if (syncPosition && state.data.position.HasValue)
             {
@@ -1037,24 +984,25 @@ namespace PurrNet
                 {
                     var adjusted = state;
                     adjusted.data.position = (CompressedVector3)(isLocal ? p.InverseTransformPoint(world) : world);
-                    AddStateToBuffers(adjusted, p);
+                    ApplyToBuffers(adjusted, p);
                     return;
                 }
             }
 
-            AddStateToBuffers(state, p);
+            ApplyToBuffers(state, p);
         }
 
-        private void TeleportBuffers(in NetworkTransformState state, Transform p)
+        private Transform PlaybackParent(NetworkTransformFrame frame, NetworkIdentity frameParent) => frame switch
         {
-            _resting = false;
-            _buffers.Apply(this, p, state.data, teleport: true);
-        }
+            NetworkTransformFrame.LocalIdentity => frameParent.transform,
+            NetworkTransformFrame.LocalStatic => _trs.parent,
+            _ => null
+        };
 
-        private void AddStateToBuffers(in NetworkTransformState state, Transform p)
+        private void ApplyToBuffers(in NetworkTransformState state, Transform parent, bool teleport = false)
         {
             _resting = false;
-            _buffers.Apply(this, p, state.data, teleport: false);
+            _buffers.Apply(this, parent, state.data, teleport);
         }
 
         internal void ResetUnreliableStream()
@@ -1143,7 +1091,7 @@ namespace PurrNet
             _captureHistory.Release();
         }
 
-        private bool usesNetworkFrame => _channels.syncPosition == SyncMode.Local ||
+        internal bool usesNetworkFrame => _channels.syncPosition == SyncMode.Local ||
                                          _channels.syncRotation == SyncMode.Local ||
                                          _channels.syncScale;
 
@@ -1184,265 +1132,6 @@ namespace PurrNet
             }
         }
 
-        private void TeleportToState(in NetworkTransformState state)
-        {
-            _resting = false;
-            _buffers.Apply(this, ResolveFrameParent(state), state.data, teleport: true);
-        }
-
-        internal bool CanDeltaAgainst(in NetworkTransformState baseline)
-        {
-            return baseline.data.absolutePosition.HasValue == _send.captured.data.absolutePosition.HasValue;
-        }
-
-        internal void WriteAbsoluteState(BitPacker packer)
-        {
-            var state = _send.captured;
-
-            if (usesNetworkFrame)
-            {
-                packer.WriteBits((ulong)state.frame, 2);
-                if (state.frame == NetworkTransformFrame.LocalIdentity)
-                    Packer<NetworkID>.Write(packer, state.parentId);
-            }
-
-            if (syncPosition)
-            {
-                bool isAbsolute = state.data.absolutePosition.HasValue;
-                packer.WriteBits(isAbsolute ? 1UL : 0UL, 1);
-
-                if (isAbsolute)
-                    Packer<double3>.Write(packer, state.data.absolutePosition.Value);
-                else
-                    Packer<CompressedVector3>.Write(packer, state.data.position.GetValueOrDefault());
-            }
-
-            if (syncRotation)
-                Packer<PackedQuaternion>.Write(packer, state.data.rotation);
-
-            if (syncScale)
-                Packer<CompressedVector3>.Write(packer, state.data.scale);
-        }
-
-        internal NetworkTransformState ReadAbsoluteState(BitPacker packer)
-        {
-            var state = default(NetworkTransformState);
-
-            if (usesNetworkFrame)
-            {
-                state.frame = (NetworkTransformFrame)packer.ReadBits(2);
-                if (state.frame == NetworkTransformFrame.LocalIdentity)
-                    Packer<NetworkID>.Read(packer, ref state.parentId);
-            }
-            else
-            {
-                state.frame = NetworkTransformFrame.World;
-            }
-
-            if (syncPosition)
-            {
-                bool isAbsolute = packer.ReadBits(1) == 1;
-                if (isAbsolute)
-                {
-                    double3 pos = default;
-                    Packer<double3>.Read(packer, ref pos);
-                    state.data.absolutePosition = pos;
-                }
-                else
-                {
-                    CompressedVector3 pos = default;
-                    Packer<CompressedVector3>.Read(packer, ref pos);
-                    state.data.position = pos;
-                }
-            }
-            else
-            {
-                state.data.position = default(CompressedVector3);
-            }
-
-            if (syncRotation)
-                Packer<PackedQuaternion>.Read(packer, ref state.data.rotation);
-            else
-                state.data.rotation = Quaternion.identity;
-
-            if (syncScale)
-                Packer<CompressedVector3>.Read(packer, ref state.data.scale);
-
-            return state;
-        }
-
-        // Prediction residuals are mostly a few hundred millimetres: Exp-Golomb grows one bit per
-        // doubling instead of a byte per seven bits.
-        private const int RESIDUAL_GOLOMB_K = 5;
-
-        internal static void WriteResidual(BitPacker packer, int residual)
-        {
-            if (residual == 0)
-            {
-                packer.WriteBit(false);
-                return;
-            }
-
-            packer.WriteBit(true);
-            long r = residual;
-            ulong x = (ulong)((r << 1) ^ (r >> 63)) - 1 + (1UL << RESIDUAL_GOLOMB_K);
-            int high = 63 - PackingIntegers.CountLeadingZeroBits(x);
-            int q = high - RESIDUAL_GOLOMB_K;
-            for (int i = 0; i < q; i++)
-                packer.WriteBit(false);
-            packer.WriteBit(true);
-            packer.WriteBits(x & ((1UL << high) - 1), (byte)high);
-        }
-
-        internal static int ReadResidual(BitPacker packer)
-        {
-            if (!packer.ReadBit())
-                return 0;
-
-            int q = 0;
-            while (!packer.ReadBit())
-            {
-                if (++q > 40)
-                    throw new System.OverflowException("Position residual too long");
-            }
-
-            int high = q + RESIDUAL_GOLOMB_K;
-            ulong x = (1UL << high) | packer.ReadBits((byte)high);
-            ulong z = x - (1UL << RESIDUAL_GOLOMB_K) + 1;
-            long r = (long)(z >> 1) ^ -(long)(z & 1);
-            return (int)r;
-        }
-
-        private static void WritePositionResidual(BitPacker packer, in CompressedVector3 predicted, in CompressedVector3 value)
-        {
-            WriteResidual(packer, value.x.rounded - predicted.x.rounded);
-            WriteResidual(packer, value.y.rounded - predicted.y.rounded);
-            WriteResidual(packer, value.z.rounded - predicted.z.rounded);
-        }
-
-        private static CompressedVector3 ReadPositionResidual(BitPacker packer, in CompressedVector3 predicted)
-        {
-            int x = predicted.x.rounded + ReadResidual(packer);
-            int y = predicted.y.rounded + ReadResidual(packer);
-            int z = predicted.z.rounded + ReadResidual(packer);
-            return new CompressedVector3(new CompressedFloat(x), new CompressedFloat(y), new CompressedFloat(z));
-        }
-
-        internal void WriteDeltaState(BitPacker packer, in NetworkTransformState baseline, in NetworkTransformState predicted)
-        {
-            var state = _send.captured;
-
-            if (usesNetworkFrame)
-            {
-                bool sameFrame = state.frame == baseline.frame && state.parentId.Equals(baseline.parentId);
-                packer.WriteBits(sameFrame ? 1UL : 0UL, 1);
-                if (!sameFrame)
-                {
-                    packer.WriteBits((ulong)state.frame, 2);
-                    if (state.frame == NetworkTransformFrame.LocalIdentity)
-                        DeltaPacker<NetworkID>.Write(packer, baseline.parentId, state.parentId);
-                }
-            }
-
-            if (syncPosition)
-            {
-                if (state.data.absolutePosition.HasValue)
-                {
-                    var oldPos = baseline.data.absolutePosition.GetValueOrDefault();
-                    var newPos = state.data.absolutePosition.GetValueOrDefault();
-                    bool changed = !oldPos.Equals(newPos);
-                    packer.WriteBits(changed ? 1UL : 0UL, 1);
-                    if (changed)
-                        DeltaPacker<double3>.Write(packer, oldPos, newPos);
-                }
-                else
-                {
-                    var newPos = state.data.position.GetValueOrDefault();
-                    bool changed = !baseline.data.position.GetValueOrDefault().Equals(newPos);
-                    packer.WriteBits(changed ? 1UL : 0UL, 1);
-                    if (changed)
-                        WritePositionResidual(packer, predicted.data.position.GetValueOrDefault(), newPos);
-                }
-            }
-
-            if (syncRotation)
-            {
-                bool changed = !state.data.rotation.Equals(baseline.data.rotation);
-                packer.WriteBits(changed ? 1UL : 0UL, 1);
-                if (changed)
-                    DeltaPacker<PackedQuaternion>.Write(packer, predicted.data.rotation, state.data.rotation);
-            }
-
-            if (syncScale)
-            {
-                bool changed = !state.data.scale.Equals(baseline.data.scale);
-                packer.WriteBits(changed ? 1UL : 0UL, 1);
-                if (changed)
-                    DeltaPacker<CompressedVector3>.Write(packer, predicted.data.scale, state.data.scale);
-            }
-        }
-
-        internal NetworkTransformState ReadDeltaState(BitPacker packer, in NetworkTransformState baseline, in NetworkTransformState predicted)
-        {
-            var state = default(NetworkTransformState);
-
-            if (usesNetworkFrame)
-            {
-                bool sameFrame = packer.ReadBits(1) == 1;
-                if (sameFrame)
-                {
-                    state.frame = baseline.frame;
-                    state.parentId = baseline.parentId;
-                }
-                else
-                {
-                    state.frame = (NetworkTransformFrame)packer.ReadBits(2);
-                    if (state.frame == NetworkTransformFrame.LocalIdentity)
-                    {
-                        state.parentId = baseline.parentId;
-                        DeltaPacker<NetworkID>.Read(packer, baseline.parentId, ref state.parentId);
-                    }
-                }
-            }
-            else
-            {
-                state.frame = NetworkTransformFrame.World;
-            }
-
-            state.data = baseline.data;
-
-            if (syncPosition && packer.ReadBits(1) == 1)
-            {
-                if (baseline.data.absolutePosition.HasValue)
-                {
-                    var oldPos = baseline.data.absolutePosition.Value;
-                    var newPos = oldPos;
-                    DeltaPacker<double3>.Read(packer, oldPos, ref newPos);
-                    state.data.absolutePosition = newPos;
-                }
-                else
-                {
-                    state.data.position = ReadPositionResidual(packer, predicted.data.position.GetValueOrDefault());
-                }
-            }
-
-            if (syncRotation && packer.ReadBits(1) == 1)
-            {
-                state.data.rotation = predicted.data.rotation;
-                DeltaPacker<PackedQuaternion>.Read(packer, predicted.data.rotation, ref state.data.rotation);
-            }
-
-            if (syncScale && packer.ReadBits(1) == 1)
-            {
-                var refScale = predicted.data.scale;
-                var newScale = refScale;
-                DeltaPacker<CompressedVector3>.Read(packer, refScale, ref newScale);
-                state.data.scale = newScale;
-            }
-
-            return state;
-        }
-
         internal bool TryApplyUnreliableState(in NetworkTransformState state, byte gen, long packetOrder,
             ushort senderTick, NetworkIdentity frameParent, bool isAbsolute)
         {
@@ -1467,62 +1156,39 @@ namespace PurrNet
             if (state.frame == NetworkTransformFrame.LocalIdentity && !frameParent)
                 return false;
 
-            var p = state.frame switch
-            {
-                NetworkTransformFrame.LocalIdentity => frameParent.transform,
-                NetworkTransformFrame.LocalStatic => _trs.parent,
-                _ => null
-            };
+            var p = PlaybackParent(state.frame, frameParent);
 
+            var mode = _receive.ChoosePlayback(hasSyncStrategy, isAbsolute, _playback.hasAnchor);
             int gap = 0;
-            var velocity = hasSyncStrategy && !isAbsolute
+            var velocity = mode == NTPlaybackMode.Predict
                 ? _receive.DeriveVelocity(state, senderTick, _playback.senderTick, out gap)
                 : default;
 
             _playback.AdvanceSenderTick(senderTick);
-            bool hadLivePose = _receive.hasLivePose;
             _receive.Commit(state, packetOrder);
-
-            if (hasSyncStrategy)
+            if (mode == NTPlaybackMode.Buffered)
             {
-                if (isAbsolute)
-                {
-                    // Mid-stream absolutes (ownership change, stream reset, baseline recovery)
-                    // blend instead of teleporting.
-                    bool smooth = hadLivePose;
-
-                    if (!smooth)
-                    {
-                        _playback.Reset();
-                        SetAdaptiveAnchor(state, default);
-                        TeleportBuffers(state, p);
-                    }
-                    else
-                    {
-                        if (!_playback.hasAnchor)
-                            SeedSeamCorrection(state, p);
-                        SetAdaptiveAnchor(state, default);
-                    }
-
-                    if (_adaptiveDebugDump)
-                        DebugDumpLine($"apply,senderTick={senderTick},abs=True,order={packetOrder}," +
-                                      $"smooth={smooth},pos={DebugPos(state)}");
-                }
-                else
-                {
-                    SetAdaptiveAnchor(state, velocity);
-
-                    if (_adaptiveDebugDump)
-                        DebugDumpLine($"apply,senderTick={senderTick},abs=False,order={packetOrder},gap={gap}," +
-                                      $"velY={velocity.posY},pos={DebugPos(state)}");
-                }
-
-                _playback.RecordSample(senderTick, state);
+                ApplyToBuffers(state, p);
                 return true;
             }
 
-            AddStateToBuffers(state, p);
+            if (mode == NTPlaybackMode.Snap)
+                _playback.Reset();
+            else if (mode == NTPlaybackMode.Resume)
+                SeedSeamCorrection(state, p);
 
+            var nm = networkManager;
+            uint localTick = nm && nm.tickModule != null ? nm.tickModule.localTick : 0u;
+            _playback.SetAnchor(state, velocity, localTick);
+            if (mode == NTPlaybackMode.Snap)
+                ApplyToBuffers(state, p, teleport: true);
+
+            if (_adaptiveDebugDump)
+                DebugDumpLine(isAbsolute
+                    ? $"apply,senderTick={senderTick},abs=True,order={packetOrder},smooth={mode != NTPlaybackMode.Snap},pos={DebugPos(state)}"
+                    : $"apply,senderTick={senderTick},abs=False,order={packetOrder},gap={gap},velY={velocity.posY},pos={DebugPos(state)}");
+
+            _playback.RecordSample(senderTick, state);
             return true;
         }
 

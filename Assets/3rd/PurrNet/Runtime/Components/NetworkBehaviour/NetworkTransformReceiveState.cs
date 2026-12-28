@@ -3,6 +3,8 @@ using PurrNet.Modules;
 
 namespace PurrNet
 {
+    internal enum NTPlaybackMode : byte { Buffered, Snap, Resume, Blend, Predict }
+
     // Generation, packet order and the most recent pose have different lifetimes.
     // A reliable reset can change the stream without discarding the currently rendered pose.
     internal struct NetworkTransformReceiveState
@@ -23,6 +25,16 @@ namespace PurrNet
 
         public NetworkTransformData latest;
         public bool hasLivePose;
+
+        // A mid-stream absolute should blend. If the old timeline was discarded,
+        // start that blend from the pose still displayed by the observer.
+        public readonly NTPlaybackMode ChoosePlayback(bool adaptive, bool absolute, bool hasAnchor)
+        {
+            if (!adaptive) return NTPlaybackMode.Buffered;
+            if (!absolute) return NTPlaybackMode.Predict;
+            if (!hasLivePose) return NTPlaybackMode.Snap;
+            return hasAnchor ? NTPlaybackMode.Blend : NTPlaybackMode.Resume;
+        }
 
         public void ResetStream()
         {

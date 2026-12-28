@@ -1,5 +1,6 @@
 using NUnit.Framework;
 using PurrNet.Modules;
+using PurrNet.Packing;
 using UnityEngine;
 
 namespace PurrNet.Tests
@@ -34,8 +35,99 @@ namespace PurrNet.Tests
             Object.DestroyImmediate(_transform.gameObject);
         }
 
-        private bool Advance(ushort tick, bool force = false) =>
-            NetworkTransformModule.TryAdvanceAdaptive(_transform, _stream, tick, default, false, force, ref _lastWrite);
+        private bool Advance(ushort tick, bool force = false)
+        {
+            var result = _stream.slots.Schedule(_transform, 0, tick, false, force);
+            _lastWrite = _stream.GetAdaptive(_transform);
+            return result == NTWriteResult.Written;
+        }
+
+        [Test]
+        public void MtuUsesThePacketDistanceChainAndAllowsAnExactFit()
+        {
+            NetworkManager.CallAllRegisters();
+            using var body = BitPackerPool.Get();
+            body.WriteBits(3, 2);
+            var writer = new NTPacketWriter();
+            var plan = new NTEntryPlan { distance = 3, body = body };
+            try
+            {
+                Assert.IsFalse(writer.WouldOverflow(0, plan.distance, plan.bodyBits));
+                writer.Append(_transform, 1, plan);
+                var exact = writer.packet.positionInBits + 128 + 2 + plan.bodyBits;
+                Assert.IsFalse(writer.WouldOverflow(exact, 3, plan.bodyBits));
+                Assert.IsTrue(writer.WouldOverflow(exact - 1, 3, plan.bodyBits));
+                Assert.IsTrue(writer.WouldOverflow(exact, 4, plan.bodyBits));
+
+                plan.distance = 0;
+                writer.Append(_transform, 1, plan);
+                plan.distance = 3;
+                writer.Append(_transform, 1, plan);
+                writer.Finish();
+
+                var end = writer.packet.positionInBits;
+                writer.packet.ResetPositionAndMode(true);
+                var reader = new NetworkTransformModule.DeltaReader(writer.packet, end);
+                Assert.IsTrue(reader.TryReadCount(out int count));
+                Assert.AreEqual(3, count);
+                foreach (int distance in new[] { 3, 0, 3 })
+                {
+                    Assert.IsTrue(reader.TryReadHeader(out _, out int next, out bool absolute, out _, out int dist));
+                    Assert.AreEqual(distance == 0, absolute);
+                    if (!absolute) Assert.AreEqual(distance, dist);
+                    Assert.AreEqual(3UL, writer.packet.ReadBits(2));
+                    Assert.AreEqual(next, writer.packet.positionInBits);
+                }
+                Assert.AreEqual(end, writer.packet.positionInBits);
+            }
+            finally
+            {
+                writer.packet?.Dispose();
+                NTSharedEntries.Release(writer.entries);
+            }
+        }
+
+        [Test]
+        public void ResetFloorRejectsTheOldTickAndLossReturnsThePreviousAnchor()
+        {
+            var slots = _stream.slots;
+            slots.TrackPrevious();
+            slots.baselines[0].hasFloor = true;
+            slots.baselines[0].floorTick = ushort.MaxValue;
+            var entry = new NTUnreliableEntry { tick = ushort.MaxValue };
+            Assert.IsFalse(slots.TryAdopt(0, entry, 1, true));
+            entry.tick = 0;
+            Assert.IsTrue(slots.TryAdopt(0, entry, 2, false));
+            Assert.IsFalse(slots.TryAdopt(0, entry, 2, true));
+            entry.tick = 1;
+            Assert.IsFalse(slots.TryAdopt(0, entry, 3, false));
+            Assert.IsTrue(slots.TryAdopt(0, entry, 3, true));
+            var previous = slots.BeforeLoss(0, entry.tick);
+            Assert.IsTrue(previous.has);
+            Assert.AreEqual(0, previous.tick);
+        }
+
+        [Test]
+        public void RedundancyWaitsForItsIntervalUnlessForcedOrAnchored()
+        {
+            var history = new NTLastAdaptiveWrite { redundancy = 2 };
+            Assert.IsTrue(history.CanHold(false, false, NTUnreliable.REDUNDANCY_INTERVAL - 1));
+            Assert.IsFalse(history.CanHold(false, false, NTUnreliable.REDUNDANCY_INTERVAL));
+            Assert.IsFalse(history.CanHold(true, false, 0));
+            Assert.IsFalse(history.CanHold(false, true, 0));
+            history.redundancy = 0;
+            Assert.IsTrue(history.CanHold(false, false, NTUnreliable.REDUNDANCY_INTERVAL));
+        }
+
+        [Test]
+        public void AnAcknowledgedStationaryRevisionStaysAsleepUntilForced()
+        {
+            _stream.slots.baselines[0].revision = _transform.capturedRevision;
+            Assert.AreEqual(NTWriteResult.SkipAcked, _stream.slots.Schedule(_transform, 0, 1000, true, false));
+            Assert.IsNull(_stream.GetAdaptive(_transform));
+            Assert.AreEqual(NTWriteResult.Written, _stream.slots.Schedule(_transform, 0, 1000, true, true));
+            Assert.IsNotNull(_stream.GetAdaptive(_transform));
+        }
 
         [Test]
         public void SameTickRetryDoesNotAdvanceOrDetachHistory()
@@ -90,7 +182,7 @@ namespace PurrNet.Tests
             _lastWrite.refreshInterval = 2;
             _peer.SetAdaptive(_transform, _lastWrite);
 
-            NetworkTransformModule.ResetAdaptiveAfterAbsolute(_transform, _stream, 10, _lastWrite);
+            _stream.slots.ResetAbsolute(_transform, 0, 10);
             var reset = _stream.GetAdaptive(_transform);
             Assert.AreNotSame(_lastWrite, reset);
             Assert.IsTrue(reset.restConfirmed);

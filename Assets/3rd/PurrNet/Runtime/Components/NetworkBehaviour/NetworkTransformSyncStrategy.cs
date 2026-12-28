@@ -223,6 +223,16 @@ namespace PurrNet
 
             var chordVelocity = NetworkTransformVelocity.Derive(from, current, gap);
 
+            return VerifyInterpolation(nt, lastWrite, current, gap, in chordVelocity) &&
+                   VerifyPrediction(nt, lastWrite, current, gap, in chordVelocity);
+        }
+
+        // Interpolation probes sample the chord between the last write and the candidate.
+        private bool VerifyInterpolation(NetworkTransform nt, NTLastAdaptiveWrite lastWrite,
+            in NetworkTransformState current, int gap, in NetworkTransformVelocity chordVelocity)
+        {
+            ref readonly var from = ref lastWrite.state;
+            ushort fromTick = lastWrite.tick;
             int interpSteps = gap - 1;
             int probes = interpSteps <= interpVerifyProbes
                 ? interpSteps
@@ -254,6 +264,16 @@ namespace PurrNet
                     return false;
             }
 
+            return true;
+        }
+
+        // Missing a delivery makes the receiver extrapolate from the old anchor. Reuse
+        // an already verified prefix only when the anchor and its history still match.
+        private bool VerifyPrediction(NetworkTransform nt, NTLastAdaptiveWrite lastWrite,
+            in NetworkTransformState current, int gap, in NetworkTransformVelocity chordVelocity)
+        {
+            ref readonly var from = ref lastWrite.state;
+            ushort fromTick = lastWrite.tick;
             int span = (short)(fromTick - lastWrite.prevTick);
             bool canArc = lastWrite.hasPrevPrev && span >= 2;
             var anchorVelocity = lastWrite.hasPrev && span >= 1 && span <= NTUnreliable.ADAPTIVE_MAX_BACKFILL
@@ -285,7 +305,7 @@ namespace PurrNet
                     return false;
             }
 
-            nt.prediction.Record(fromTick, lastWrite, chainFlags, currentTick);
+            nt.prediction.Record(fromTick, lastWrite, chainFlags, (ushort)(fromTick + gap));
 
             return true;
         }
