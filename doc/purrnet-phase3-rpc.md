@@ -26,7 +26,7 @@
 
 ### 3.03　延迟生成时的位姿重放
 
-[接收端](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.Receiver.cs) 继续由 `NTReceiveAcks` 维护包序窗口。[暂存队列](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformUnreliable.cs) 按支持 16 位回绕的 tick 及同 tick 内展开的包序排列。旧绝对样本不会覆盖新绝对样本。迟到但有效的基线仅替换更早的数据，保留后续增量。缓冲限 12 条、16,384 位，压缩时更新位偏移，重放使用独立读取游标。
+[接收端](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformModule.Receiver.cs) 继续由 [NTReceiveAcks.cs](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NTReceiveAcks.cs) 维护包序窗口。[暂存队列](../Assets/3rd/PurrNet/Runtime/CoreModules/NetworkTransform/NetworkTransformUnreliable.cs) 按支持 16 位回绕的 tick 及同 tick 内展开的包序排列。旧绝对样本不会覆盖新绝对样本。迟到但有效的基线仅替换更早的数据，保留后续增量。缓冲限 12 条、16,384 位，压缩时更新位偏移，重放使用独立读取游标。
 
 [8 项新增回归](../Assets/3rd/PurrNet/Tests/NetworkTransformDeferredPoseTests.cs) 包含正序、逆序、同 tick、回绕、容量、非字节对齐压缩与 900 次空闲刷新后的过期。延迟生成用例把实际编码的三份位姿交给客户端接收模块，重借同一物体。正序及逆序的历史、最新读取值和插值结束后的显示位置均到达 x = 23，误差小于 0.01。这个场景由 Unity 进程内夹具驱动，独立 UDP 乱序场景则使用已生成对象。
 

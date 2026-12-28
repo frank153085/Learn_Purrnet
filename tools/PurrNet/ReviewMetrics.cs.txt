@@ -1,0 +1,254 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+public static class ReviewMetrics
+{
+    public class Row
+    {
+        public string Type, Category, Source;
+        public int Parts, LOC, Fields, Serialized, Methods, CBO, DIT, Groups;
+        public int MaxCC, MaxDepth, MaxParameters, MaxLength;
+        public HashSet<string> spans = new(), dependencies = new();
+        public Dictionary<string, HashSet<string>> access = new();
+    }
+
+    public class MethodRow
+    {
+        public string Type, Method, Source;
+        public int Lines, CC, Depth, Parameters, Flow;
+    }
+
+    public static Dictionary<string, Row> Types = new();
+    public static List<MethodRow> Methods = new();
+    private static Dictionary<string, List<(string path, int line)>> blocks = new();
+    private static Dictionary<string, List<int>> activeLines = new();
+    // Match ten consecutive token-bearing lines with at least sixty tokens.
+    static void CountClones(SyntaxNode root, string path)
+    {
+        var lines = new SortedDictionary<int, List<string>>();
+        foreach (var token in root.DescendantTokens())
+        {
+            if (token.IsMissing || token.IsKind(SyntaxKind.EndOfFileToken))
+                continue;
+            int line = token.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+            if (!lines.ContainsKey(line))
+                lines[line] = new List<string>();
+            lines[line].Add(token.Text);
+        }
+
+        activeLines[path] = lines.Keys.ToList();
+        var byLine = lines.Values.ToArray();
+        for (int i = 0; i + 10 <= byLine.Length; i++)
+        {
+            if (byLine.Skip(i).Take(10).Sum(x => x.Count) < 60)
+                continue;
+            var k = string.Join("\u001e", byLine.Skip(i).Take(10).Select(row => string.Join("\u001f", row)));
+            if (!blocks.ContainsKey(k))
+                blocks.Add(k, new());
+            blocks[k].Add((path, i));
+        }
+    }
+
+    // Flow is a local estimate for comparisons made with the same scanner.
+    static int CognitivePart(SyntaxNode n, SyntaxNode root)
+    {
+        if (n is ElseClauseSyntax e)
+            return e.Statement is IfStatementSyntax ? 0 : 1;
+        if (n is IfStatementSyntax && n.Parent is ElseClauseSyntax)
+            return 1;
+        if (Control(n))
+            return Height(n, root);
+        if (n.IsKind(SyntaxKind.LogicalAndExpression) || n.IsKind(SyntaxKind.LogicalOrExpression))
+            return n.Parent != null && n.Parent.RawKind == n.RawKind ? 0 : 1;
+        return n is GotoStatementSyntax ? 1 : 0;
+    }
+
+    static bool Control(SyntaxNode n) => n is IfStatementSyntax or ForStatementSyntax or CommonForEachStatementSyntax or WhileStatementSyntax or DoStatementSyntax or SwitchStatementSyntax or SwitchExpressionSyntax or CatchClauseSyntax or ConditionalExpressionSyntax;
+    static bool Decision(SyntaxNode n) => (Control(n) && n is not SwitchStatementSyntax && n is not SwitchExpressionSyntax) || n is CaseSwitchLabelSyntax or CasePatternSwitchLabelSyntax || (n is SwitchExpressionArmSyntax arm && arm.Pattern is not DiscardPatternSyntax) || n.IsKind(SyntaxKind.LogicalAndExpression) || n.IsKind(SyntaxKind.LogicalOrExpression) || n.IsKind(SyntaxKind.CoalesceExpression);
+    static int Height(SyntaxNode n, SyntaxNode root)
+    {
+        int result = 0;
+        for (; n != root && n != null; n = n.Parent)
+            if (Control(n) && !(n is IfStatementSyntax && n.Parent is ElseClauseSyntax))
+                result++;
+        return result;
+    }
+
+    static int Groups(Dictionary<string, HashSet<string>> graph)
+    {
+        int count = 0;
+        var left = graph.Values.Select(x => new HashSet<string>(x)).ToList();
+        while (left.Count > 0)
+        {
+            var group = left[0];
+            left.RemoveAt(0);
+            count++;
+            for (int i = 0; i < left.Count;)
+            {
+                if (!group.Overlaps(left[i]))
+                {
+                    i++;
+                    continue;
+                }
+
+                group.UnionWith(left[i]);
+                left.RemoveAt(i);
+                i = 0;
+            }
+        }
+
+        return count;
+    }
+
+    static string Key(ISymbol sym) => sym.OriginalDefinition.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+    public static void Scan(string source, string unity, string rsp)
+    {
+        Types.Clear();
+        Methods.Clear();
+        blocks.Clear();
+        activeLines.Clear();
+        var args = File.ReadAllLines(rsp);
+        var options = new CSharpParseOptions(LanguageVersion.CSharp9, preprocessorSymbols: args.Where(s => s.StartsWith("-define:")).Select(s => s.Substring(8)));
+        var files = Directory.GetFiles(source, "*.cs", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal).ToArray();
+        var trees = files.Select(f => CSharpSyntaxTree.ParseText(File.ReadAllText(f), options, f)).ToArray();
+        var refs = args.Where(x => x.StartsWith("-r:")).Select(s => Path.Combine(unity, s.Substring(3).Trim('"'))).Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+        var comp = CSharpCompilation.Create("PurrNet.Runtime", trees, refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+        var errors = comp.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+        Console.WriteLine($"Files {files.Length}; Errors {errors.Count}");
+        foreach (var error in errors.Take(5))
+            Console.WriteLine(error);
+        if (errors.Count != 0)
+            throw new InvalidDataException("Cannot measure a project with compile errors.");
+        foreach (var tree in trees)
+        {
+            var model = comp.GetSemanticModel(tree);
+            string path = Path.GetRelativePath(source, tree.FilePath).Replace('\\', '/');
+            CountClones(tree.GetRoot(), path);
+            foreach (var node in tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>())
+            {
+                var symbol = model.GetDeclaredSymbol(node);
+                if (symbol == null)
+                    continue;
+                string key = Key(symbol);
+                var category = (symbol.ContainingType == null ? "" : "Nested ") + (symbol.IsStatic ? "Static " : "") + symbol.TypeKind.ToString();
+                if (!Types.TryGetValue(key, out var row))
+                    Types[key] = row = new Row
+                    {
+                        Type = key,
+                        Category = category,
+                        Source = path + ":" + (node.GetLocation().GetLineSpan().StartLinePosition.Line + 1)
+                    };
+                row.Parts++;
+                if (symbol.TypeKind == TypeKind.Class)
+                    for (var b = symbol.BaseType; b != null && b.SpecialType != SpecialType.System_Object; b = b.BaseType)
+                    {
+                        if (row.Parts == 1)
+                            row.DIT++;
+                        if (SymbolEqualityComparer.Default.Equals(b, symbol.BaseType) && b.Locations.Any(l => l.IsInSource))
+                            row.dependencies.Add(Key(b));
+                        if (row.DIT > 60 || row.Parts > 1)
+                            break;
+                    }
+
+                foreach (var it in symbol.Interfaces)
+                    if (it.Locations.Any(l => l.IsInSource))
+                        row.dependencies.Add(Key(it));
+                foreach (var member in node.Members)
+                {
+                    if (member is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax)
+                        continue;
+                    var span = member.GetLocation().GetLineSpan();
+                    int start = span.StartLinePosition.Line + 1, end = span.EndLinePosition.Line + 1;
+                    for (int i = start; i <= end; i++)
+                        row.spans.Add(path + ":" + i);
+                    if (member is FieldDeclarationSyntax field && !field.Modifiers.Any(SyntaxKind.StaticKeyword) && !field.Modifiers.Any(SyntaxKind.ConstKeyword))
+                    {
+                        row.Fields += field.Declaration.Variables.Count;
+                        if (field.AttributeLists.ToString().Contains("SerializeField") || field.AttributeLists.ToString().Contains("SerializeReference"))
+                            row.Serialized += field.Declaration.Variables.Count;
+                    }
+
+                    HashSet<string> edges = null;
+                    if (member is MethodDeclarationSyntax m)
+                    {
+                        row.Methods++;
+                        if (m.Body != null || m.ExpressionBody != null)
+                        {
+                            var nodes = m.DescendantNodes(n => n is not LocalFunctionStatementSyntax && n is not AnonymousFunctionExpressionSyntax).ToArray();
+                            var method = new MethodRow
+                            {
+                                Type = key,
+                                Method = m.Identifier.Text,
+                                Source = path + ":" + start,
+                                Lines = end - (m.Modifiers.Count > 0 ? m.Modifiers.First().GetLocation() : m.ReturnType.GetLocation()).GetLineSpan().StartLinePosition.Line,
+                                Parameters = m.ParameterList.Parameters.Count,
+                                CC = 1 + nodes.Count(Decision),
+                                Depth = nodes.Where(Control).Select(n => Height(n, m)).DefaultIfEmpty(0).Max()
+                            };
+                            method.Flow = nodes.Sum(n => CognitivePart(n, m));
+                            Methods.Add(method);
+                            row.MaxCC = Math.Max(row.MaxCC, method.CC);
+                            row.MaxDepth = Math.Max(row.MaxDepth, method.Depth);
+                            row.MaxParameters = Math.Max(row.MaxParameters, method.Parameters);
+                            row.MaxLength = Math.Max(row.MaxLength, method.Lines);
+                            var ms = model.GetDeclaredSymbol(m);
+                            if (!ms.IsStatic)
+                            {
+                                string name = Key(ms);
+                                edges = new HashSet<string>
+                                {
+                                    "call:" + name
+                                };
+                                row.access[name] = edges;
+                            }
+                        }
+                    }
+
+                    foreach (var id in member.DescendantNodes().OfType<SimpleNameSyntax>())
+                    {
+                        var s = model.GetSymbolInfo(id).Symbol;
+                        if (s == null)
+                            continue;
+                        var other = (s as INamedTypeSymbol) ?? s.ContainingType;
+                        if (other == null || !other.Locations.Any(x => x.IsInSource))
+                            continue;
+                        var otherKey = Key(other);
+                        if (otherKey != key)
+                        {
+                            row.dependencies.Add(otherKey);
+                            continue;
+                        }
+
+                        if (edges == null || s.IsStatic)
+                            continue;
+                        if (s is IFieldSymbol or IPropertySymbol)
+                            edges.Add("state:" + s.Name);
+                        if (s is IMethodSymbol)
+                            edges.Add("call:" + Key(s));
+                    }
+                }
+            }
+        }
+
+        foreach (var row in Types.Values)
+        {
+            row.LOC = row.spans.Count;
+            row.CBO = row.dependencies.Count;
+            row.Groups = Groups(row.access);
+        }
+
+        var duplicated = new HashSet<(string, int)>();
+        foreach (var matches in blocks.Values.Where(v => v.Count > 1))
+            foreach (var hit in matches)
+                for (int pos = 0; pos < 10; pos++)
+                    duplicated.Add((hit.path, activeLines[hit.path][hit.line + pos]));
+        Console.WriteLine($"Repeated {duplicated.Count} / {activeLines.Values.Sum(list => list.Count)}");
+        foreach (var g in duplicated.GroupBy(x => x.Item1).OrderByDescending(g => g.Count()).Take(6))
+            Console.WriteLine($"{g.Key} {g.Count()}");
+    }
+}

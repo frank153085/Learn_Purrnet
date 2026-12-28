@@ -1,0 +1,150 @@
+#if UNITY_EDITOR
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using NUnit.Framework;
+using PurrNet.Modules;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using UnityEngine.TestTools;
+using PredictedIdentity = PurrNet.Prediction.PredictedIdentity;
+using PredictionManager = PurrNet.Prediction.PredictionManager;
+
+namespace PurrNet.Tests
+{
+    public sealed partial class NetworkManagerHostSmokeTests
+    {
+        private const string DuelMapPath = "Assets/Demos/Arena/Scenes/DuelMap.unity";
+        // SceneRoots order from the original scene, independent of the runtime scan.
+        private static readonly string[] DuelRoots =
+            { "Room prediction", "Predicted soldier 0", "Predicted soldier 1", "DuelMap logic" };
+
+        [UnityTest]
+        public IEnumerator ArenaDuelMapReloadRestoresBakedScene()
+        {
+            int index = SceneUtility.GetBuildIndexByScenePath(DuelMapPath);
+            Assert.GreaterOrEqual(index, 0);
+            string bake = null;
+            // The editor can skip build callbacks on an additive PlayMode load.
+            // In that case run the project's actual processor in memory before registration.
+            void CheckBake(Scene scene, LoadSceneMode mode)
+            {
+                if (scene.path != DuelMapPath) return;
+                if (scene.GetRootGameObjects().Any(root => root.GetComponent<PurrSceneInfo>()))
+                {
+                    bake = "automatic";
+                    return;
+                }
+
+                var type = Type.GetType("PurrNet.Editor.PurrNetSceneProcessor, PurrNet.Editor", true);
+                var processor = (UnityEditor.Build.IProcessSceneWithReport)Activator.CreateInstance(type);
+                var previous = SceneManager.GetActiveScene();
+                try
+                {
+                    SceneManager.SetActiveScene(scene);
+                    processor.OnProcessScene(scene, null);
+                    bake = "processor-in-memory";
+                }
+                finally { SceneManager.SetActiveScene(previous); }
+            }
+
+            SceneManager.sceneLoaded += CheckBake;
+            try
+            {
+                manager.StartServer();
+                yield return WaitFor(manager, () => manager.isServer, "Arena local server");
+                var scenes = manager.GetModule<ScenesModule>(true);
+                var factory = manager.GetModule<HierarchyFactory>(true);
+                int count = SceneManager.sceneCount;
+                var initialIds = scenes.scenes.ToArray();
+                int initialHierarchies = factory.hierarchies.Count;
+                var loads = new List<SceneID>();
+                var unloads = new List<SceneID>();
+                scenes.onPostSceneLoaded += (id, server) => { if (server) loads.Add(id); };
+                scenes.onPostSceneUnloaded += (id, server) => { if (server) unloads.Add(id); };
+
+                for (int pass = 1; pass <= 2; pass++)
+                {
+                    bake = null;
+                    var load = scenes.LoadSceneAsync(index, new PurrSceneSettings
+                    {
+                        mode = LoadSceneMode.Additive, isPublic = false, physicsMode = LocalPhysicsMode.Physics3D
+                    });
+                    Assert.IsNotNull(load);
+                    var id = scenes.lastSceneId;
+                    yield return load;
+                    yield return WaitFor(manager, () => loads.Count >= pass &&
+                        factory.TryGetHierarchy(id, out var h) && h.spawnedIdentities.Count > 0 &&
+                        h.spawnedIdentities[0].isFullySpawned, "Arena scene registration");
+
+                    Assert.AreEqual(pass, loads.Count);
+                    Assert.AreEqual(id, loads.Last());
+                    Assert.AreEqual(count + 1, SceneManager.sceneCount);
+                    var scene = SceneManager.GetSceneByPath(DuelMapPath);
+                    Assert.IsTrue(scene.isLoaded);
+                    Assert.IsTrue(scenes.TryGetSceneID(scene, out var reverse) && reverse == id);
+                    Assert.IsTrue(scenes.TryGetScene(index, out var byIndex) && byIndex == id);
+                    Assert.IsTrue(scenes.TryGetSceneState(id, out var state) && state.scene == scene);
+                    Assert.IsTrue(scenes.IsLoadedBySceneAction(id));
+                    CollectionAssert.AreEqual(initialIds.Append(id), scenes.scenes);
+                    Assert.AreEqual(initialIds.Length + 1, scenes.sceneStates.Count);
+                    Assert.AreEqual(initialHierarchies + 1, factory.hierarchies.Count);
+                    Assert.IsTrue(factory.TryGetHierarchy(id, out var hierarchy));
+
+                    var roots = scene.GetRootGameObjects();
+                    var helper = roots.Select(root => root.GetComponent<PurrSceneInfo>()).Single(info => info);
+                    Assert.IsNotNull(bake);
+                    CollectionAssert.AreEqual(DuelRoots, helper.rootGameObjects.Select(root => root.name));
+                    var identities = new List<NetworkIdentity>();
+                    SceneObjectsModule.GetSceneIdentities(scene, identities);
+                    Assert.AreEqual(1, identities.Count);
+                    CollectionAssert.AreEqual(identities, hierarchy.spawnedIdentities);
+                    CollectionAssert.AreEqual(identities, roots.SelectMany(root => root.GetComponentsInChildren<NetworkIdentity>(true)));
+                    var identity = identities.Single();
+                    Assert.IsInstanceOf<PredictionManager>(identity);
+                    Assert.AreSame(helper.rootGameObjects[0], identity.gameObject);
+                    Assert.IsTrue(identity.isSceneObject && identity.isSpawned && identity.sceneId == id);
+                    var netId = identity.id.Value;
+                    Assert.IsTrue(factory.TryGetIdentity(id, netId, out var registered));
+                    Assert.AreSame(identity, registered);
+                    Assert.IsTrue(PredictionManager.TryGetInstance(scene.handle, out var world));
+                    Assert.AreSame(identity, world);
+
+                    var predicted = new List<PredictedIdentity>();
+                    PurrNet.Prediction.SceneObjectsModule.GetScenePredictedIdentities(scene, predicted);
+                    CollectionAssert.AreEqual(DuelRoots.Skip(1), predicted.Select(item => item.name));
+                    CollectionAssert.AreEquivalent(predicted, roots.SelectMany(root => root.GetComponentsInChildren<PredictedIdentity>(true))
+                        .Where(item => item.transform.root != identity.transform));
+                    Debug.Log($"ARENA_RELOAD load pass={pass} handle={scene.handle} id={id} bake={bake} " +
+                        $"roots=[{string.Join(", ", helper.rootGameObjects.Select(root => root.name))}] " +
+                        $"network={identities.Count} predicted={predicted.Count} networkId={netId} registered={scenes.scenes.Count}");
+
+                    int handle = scene.handle;
+                    var unload = scenes.UnloadSceneAsync(scene);
+                    Assert.IsNotNull(unload);
+                    yield return unload;
+                    yield return WaitFor(manager, () => unloads.Count >= pass, "Arena scene teardown");
+                    Assert.AreEqual(pass, unloads.Count);
+                    CollectionAssert.AreEqual(loads, unloads);
+                    Assert.AreEqual(count, SceneManager.sceneCount);
+                    Assert.IsFalse(SceneManager.GetSceneByPath(DuelMapPath).isLoaded);
+                    Assert.IsFalse(scenes.TryGetSceneID(scene, out _));
+                    Assert.IsFalse(scenes.TryGetScene(index, out _));
+                    Assert.IsFalse(scenes.TryGetSceneState(id, out _) || scenes.IsLoadedBySceneAction(id));
+                    Assert.IsFalse(factory.TryGetHierarchy(id, out _) || factory.TryGetIdentity(id, netId, out _));
+                    CollectionAssert.AreEqual(initialIds, scenes.scenes);
+                    Assert.AreEqual(initialIds.Length, scenes.sceneStates.Count);
+                    Assert.AreEqual(initialHierarchies, factory.hierarchies.Count);
+                    Assert.IsTrue(!identity && !helper && predicted.All(item => !item));
+                    bool entry = PredictionManager.TryGetInstance(handle, out var retired);
+                    Assert.IsFalse(retired);
+                    Debug.Log($"ARENA_RELOAD unload pass={pass} handle={handle} id={id} registered={scenes.scenes.Count} " +
+                        $"oldPredictionEntry={entry} livePredictionManager={(bool)retired}");
+                }
+            }
+            finally { SceneManager.sceneLoaded -= CheckBake; }
+        }
+    }
+}
+#endif

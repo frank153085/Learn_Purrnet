@@ -14,7 +14,7 @@
 | 文件 | 决定与依据 |
 | --- | --- |
 | PackCollections.cs | 保留旧栈发送顺序，修正读端逆序。托管数组及列表在目标与基线相同时分离。公开 ReadDeltaDArray 改为写入 newValue 并委托给已注册的实现。池化集合读取异常时归还已借用的集合。 |
-| PackDisposableArrays.cs、PackDisposableLists.cs | 数组通过临时列表读写时用 finally 释放结果。元素增量的旧列表读入口也先分离基线，避免清空或释放仍需读取的列表。 |
+| PackDisposableArrays.cs、PackDisposableLists.cs | 数组通过临时列表读写时用 finally 释放结果。输出和基线按有效租约与版本判别，同一底层空数组可属于两个不同租约。长度变化时先构造精确副本再归还旧输出，避免仅扩容的 Resize 留下旧尾部。元素增量的旧列表读入口也先分离基线，避免清空或释放仍需读取的列表。 |
 | PackDisposableDictionary.cs、PackDisposableHashsets.cs | 按实际遍历顺序对齐字典键值，检查声明的条目数与解码长度。集合别名先分离，写入的临时索引使用作用域归还。 |
 | MyersPackDisposableLists.cs | 无旧列表时从长度 0 开始校验，复用的输出容器先清空。移除旧目标容量不足时重复借还的分支。无变化、清空和实际修改均保护基线。写指令异常时清理每个操作及外层租约。 |
 | MyersPackNativeLists.cs、PackNativeCollections.cs | 通过原生列表头或数组存储识别别名。原生列表先验证编辑操作，再用已知长度分配和初始化结果。无变化时使用已有复制入口。 |
@@ -27,7 +27,7 @@
 
 ## 复验与边界
 
-[CollectionCodecLifetimeTests](../Assets/3rd/PurrNet/Tests/CollectionCodecLifetimeTests.cs)定义 10 项回归。覆盖旧栈布局、托管数组和列表别名、旧输出残留、清空、重复值、池租约、字典调序和连续更新、原生数组及原生操作。使用固定种子产生 36 对列表，托管与原生的编辑流互相解码，核对位数、结果与原基线。测试程序集新增 Unity.Collections 引用，Runtime 无新增依赖。
+[CollectionCodecLifetimeTests](../Assets/3rd/PurrNet/Tests/CollectionCodecLifetimeTests.cs)在 0ef77d8 定义 10 项回归，f6928e6 另加 5 项，覆盖缩至 0 或 1 时的独立输出与同租约输出，以及共享空数组的独立租约。覆盖旧栈布局、托管数组和列表别名、旧输出残留、清空、重复值、池租约、字典调序和连续更新、原生数组及原生操作。使用固定种子产生 36 对列表，托管与原生的编辑流互相解码，核对位数、结果与原基线。测试程序集新增 Unity.Collections 引用，Runtime 无新增依赖。
 
 测试只覆盖标量整型集合。引用元素自身若再持有独立租约，仍需由元素的复制与释放契约管理。Myers 搜索保留整条路径，大型且差异较多的序列仍可能占用较多内存。本次不改写其选路算法。托管比较器的哈希方法沿用原容器的哈希值，不能据此建立按内容相等的字典索引。
 
