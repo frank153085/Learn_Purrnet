@@ -1,4 +1,6 @@
+using System;
 using System.Collections;
+using System.Reflection;
 using NUnit.Framework;
 using PurrNet.Authentication;
 using PurrNet.Modules;
@@ -6,6 +8,7 @@ using PurrNet.Packing;
 using PurrNet.Pooling;
 using PurrNet.Transports;
 using PurrNet.Utils;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
@@ -205,6 +208,113 @@ namespace PurrNet.Tests
             }
         }
 #endif
+
+        private sealed class RetiringCoordinates : INetworkTransformPositionTransform
+        {
+            public Action onRead;
+
+            public double3 ToAbsolute(NetworkTransform self, Vector3 local) => new double3(local.x, local.y, local.z);
+
+            public Vector3 ToLocal(NetworkTransform self, double3 absolute)
+            {
+                var callback = onRead;
+                onRead = null;
+                callback?.Invoke();
+                return new Vector3((float)absolute.x, (float)absolute.y, (float)absolute.z);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator RetiringDuringDecodeStopsBeforeTheNextUnknownObject()
+            => RetireWhileReading(false);
+
+        [UnityTest]
+        public IEnumerator RetiringDuringReplayReturnsTheBorrowedBodiesOnceAfterTheCallback()
+            => RetireWhileReading(true);
+
+        private IEnumerator RetireWhileReading(bool replay)
+        {
+            yield return StartServer();
+            var connection = new Connection(84);
+            var player = Connect(connection);
+            var coordinates = new RetiringCoordinates();
+            var go = new GameObject("Changing server during pose conversion");
+            go.SetActive(false);
+            _subject = go.AddComponent<NetworkTransform>();
+            _subject.enabled = false;
+            _subject.PreparePrefabInfo(Prefab, 0, true, false);
+            _subject.adaptiveSync = false;
+            _subject.SetPositionTransform(coordinates);
+            var original = new NetworkID(7905);
+            var target = replay ? new NetworkID(7906) : original;
+            var unknown = new NetworkID(7907);
+            Spawn(original);
+
+            // Client receive semantics against the real scene: an unknown ID waits for spawn.
+            var module = new NetworkTransformModule(null, null, null, _scene, _manager.GetModule<HierarchyFactory>(true));
+            var stream = module.GetRecvStream(PlayerID.Server);
+            var receive = (Action<PlayerID, NetworkTransformUnreliableDelta, bool>)Delegate.CreateDelegate(
+                typeof(Action<PlayerID, NetworkTransformUnreliableDelta, bool>), module, "OnUnreliableDelta");
+            using var body = BitPackerPool.Get();
+            body.WriteBit(true);
+            Packer<byte>.Write(body, 40);
+            _subject.WriteAbsoluteState(body);
+            using var packet = BitPackerPool.Get();
+            Packer<int>.Write(packet, 2);
+            PackedInt length = body.positionInBits;
+            DeltaPacker<PackedInt>.Write(packet, default, length);
+            DeltaPacker<NetworkID>.Write(packet, default, target);
+            packet.WriteBitsWithoutConsumingIt(body, body.positionInBits);
+            DeltaPacker<PackedInt>.Write(packet, length, length);
+            DeltaPacker<NetworkID>.Write(packet, target, unknown);
+            packet.WriteBitsWithoutConsumingIt(body, body.positionInBits);
+            var data = new NetworkTransformUnreliableDelta(_scene, 3, 3, packet);
+
+            BitPacker first = null, second = null;
+            if (replay)
+            {
+                receive(default, data, false);
+                first = stream.unknownWaiting[target].body;
+                second = stream.unknownWaiting[unknown].body;
+                Reuse(original, target);
+                _subject.SetPositionTransform(coordinates);
+            }
+            _subject.GiveOwnership(player, propagateToChildren: false);
+            Assert.IsFalse(_subject.isController);
+            NTUnreliableRecvStream fresh = null;
+            coordinates.onRead = () =>
+            {
+                module.TransferToNewServer();
+                fresh = module.GetRecvStream(PlayerID.Server);
+                if (!replay) return;
+                Assert.Greater(first.positionInBits, 0, "The current body is still borrowed.");
+                Assert.Greater(second.positionInBits, 0);
+            };
+
+            if (replay)
+            {
+                var receiver = typeof(NetworkTransformModule).GetField("_receiver",
+                    BindingFlags.NonPublic | BindingFlags.Instance).GetValue(module);
+                var flush = (Action)Delegate.CreateDelegate(typeof(Action), receiver, "FlushAcks");
+                flush();
+                using var a = BitPackerPool.Get();
+                using var b = BitPackerPool.Get();
+                using var c = BitPackerPool.Get();
+                CollectionAssert.AreEquivalent(new[] { first, second }, new[] { a, b });
+                Assert.AreNotSame(a, c);
+                Assert.AreNotSame(b, c);
+            }
+            else receive(default, data, false);
+
+            Assert.IsNotNull(fresh, "The converter must interrupt the receive path.");
+            Assert.AreSame(fresh, module.GetRecvStream(PlayerID.Server));
+            Assert.IsFalse(fresh.acks.hasPending);
+            Assert.IsEmpty(fresh.unknownWaiting);
+            Assert.IsEmpty(stream.unknownWaiting);
+            Assert.IsFalse(stream.ring[data.seq].used);
+            Assert.IsFalse(_subject.unreliableRecvHistory?.TryGet(data.tick, out _, out _, out _) ?? false);
+            _transport.Drop(connection);
+        }
 
         [UnityTest]
         public IEnumerator ServerHandsOffReconnectsAndRespawnsTheSameTransformBeforeShutdown()

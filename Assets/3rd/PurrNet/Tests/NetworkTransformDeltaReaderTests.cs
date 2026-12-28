@@ -10,6 +10,39 @@ namespace PurrNet.Tests
         public void RegisterPackers() => NetworkManager.CallAllRegisters();
 
         [Test]
+        public void ASharedSampleCannotDisplaceTheSameTickPatchAcrossWrap()
+        {
+            var history = new NTRecvHistory();
+            history.Store(1, default, default, 7, true);
+            var stream = new NTUnreliableRecvStream { hasPatches = true, lastPatchTick = ushort.MaxValue };
+            Assert.IsTrue(NetworkTransformModule.HasPreferredPatch(stream, false, 1, history));
+            Assert.IsFalse(NetworkTransformModule.HasPreferredPatch(stream, true, 1, history));
+            stream.lastPatchTick = (ushort)(ushort.MaxValue + 2 - NTUnreliable.MAX_BASELINE_AGE);
+            Assert.IsFalse(NetworkTransformModule.HasPreferredPatch(stream, false, 1, history));
+            history.Invalidate(1);
+            Assert.IsTrue(history.IsPatched(1));
+            history.Store(1 + NTUnreliable.MAX_BASELINE_AGE, default, default, 8);
+            Assert.IsFalse(history.IsPatched(1));
+            history.Invalidate(1);
+            Assert.IsTrue(history.TryGet(1 + NTUnreliable.MAX_BASELINE_AGE, out _, out _, out var generation));
+            Assert.AreEqual(8, generation);
+        }
+
+        [Test]
+        public void OnlyANormalDeltaWithAMissingAnchorCanWaitForARepair()
+        {
+            var sample = new NTReceiveSample { dist = 2 };
+            Assert.IsTrue(NetworkTransformModule.ShouldAwaitRepair(true, false, sample));
+            Assert.IsFalse(NetworkTransformModule.ShouldAwaitRepair(false, false, sample));
+            Assert.IsFalse(NetworkTransformModule.ShouldAwaitRepair(true, true, sample));
+            sample.absolute = true;
+            Assert.IsFalse(NetworkTransformModule.ShouldAwaitRepair(true, false, sample));
+            sample.absolute = false;
+            sample.dist = 0;
+            Assert.IsFalse(NetworkTransformModule.ShouldAwaitRepair(true, false, sample));
+        }
+
+        [Test]
         public void SkippingAnEntryStillUpdatesTheDistanceAndIdentityChain()
         {
             using var packer = BitPackerPool.Get();

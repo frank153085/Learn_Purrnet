@@ -7,6 +7,14 @@ namespace PurrNet.Modules
 {
     public partial class NetworkTransformModule
     {
+        internal static bool HasPreferredPatch(NTUnreliableRecvStream stream, bool patch, ushort tick,
+            NTRecvHistory history) =>
+            !patch && stream.hasPatches && (short)(tick - stream.lastPatchTick) < NTUnreliable.MAX_BASELINE_AGE &&
+            history != null && history.IsPatched(tick);
+
+        internal static bool ShouldAwaitRepair(bool sendsRepairs, bool repair, in NTReceiveSample sample) =>
+            sendsRepairs && !repair && !sample.absolute && sample.dist > 0;
+
         // A receive stream lives for one peer's stay in this scene. Keep its
         // sequence window, deferred entries and feedback on the same lifetime.
         private sealed class Receiver
@@ -15,6 +23,8 @@ namespace PurrNet.Modules
             private readonly Dictionary<PlayerID, NTUnreliableRecvStream> _streams = new();
             private readonly List<NetworkID> _unknownKeys = new();
             private int _vouchBucketTicks;
+            private NTUnreliableRecvStream _flushing;
+            private bool _streamsChanged;
 
             public Receiver(NetworkTransformModule module) => _module = module;
 
@@ -24,6 +34,7 @@ namespace PurrNet.Modules
                 {
                     stream = new NTUnreliableRecvStream();
                     _streams.Add(player, stream);
+                    _streamsChanged = true;
                 }
 
                 return stream;
@@ -32,20 +43,54 @@ namespace PurrNet.Modules
             public void Release(PlayerID player)
             {
                 if (_streams.Remove(player, out var stream))
-                    NTUnreliable.Release(stream.ring);
+                    Retire(stream);
             }
 
             public void ReleaseAll()
             {
                 foreach (var stream in _streams.Values)
-                    NTUnreliable.Release(stream.ring);
+                    Retire(stream);
                 _streams.Clear();
+            }
+
+            private void Retire(NTUnreliableRecvStream stream)
+            {
+                stream.retired = true;
+                _streamsChanged = true;
+                NTUnreliable.Release(stream.ring);
+                // A replay can call user code. Its BitPacker is borrowed until the flush exits.
+                if (stream != _flushing)
+                    ReleaseWaiting(stream);
+            }
+
+            private static void ReleaseWaiting(NTUnreliableRecvStream stream)
+            {
+                foreach (var wait in stream.unknownWaiting.Values)
+                    wait.body?.Dispose();
+                stream.unknownWaiting.Clear();
+                foreach (var wait in stream.baselineWaiting.Values)
+                    wait.body?.Dispose();
+                stream.baselineWaiting.Clear();
             }
 
             public void AttachAck(PlayerID player, ref NetworkTransformUnreliableDelta delta)
             {
                 if (_streams.TryGetValue(player, out var stream) && stream.acks.hasPending)
                     delta.ack = stream.acks.TakeHeader();
+            }
+
+            // Only the enclosing Decode owns the packet and the scratch list.
+            private ref struct DecodeContext
+            {
+                public PlayerID sender;
+                public bool asServer;
+                public bool repair;
+                public bool patch;
+                public NTUnreliableRecvStream stream;
+                public BitPacker packet;
+                public List<NTUnreliableEntry> decoded;
+
+                public readonly bool Controls(NetworkTransform nt) => !asServer || nt.IsControlling(sender, false);
             }
 
             public void Decode(PlayerID sender, NTUnreliableRecvStream stream,
@@ -55,7 +100,7 @@ namespace PurrNet.Modules
 
                 var window = stream.acks.window;
 
-                if (!stream.acks.window.MarkReceived(data.seq, out var packetOrder))
+                if (stream.retired || !stream.acks.window.MarkReceived(data.seq, out var packetOrder))
                     return;
 
                 bool committed = false;
@@ -70,108 +115,24 @@ namespace PurrNet.Modules
                     if (packetEndLong > int.MaxValue)
                         return;
                     var reader = new DeltaReader(packet, (int)packetEndLong);
-                    if (!reader.TryReadCount(out int ntCount))
+                    if (!reader.TryReadCount(out int ntCount) || stream.retired)
                         return;
 
+                    // Live and deferred samples share the same tick, order and delta header.
+                    var context = new DecodeContext
+                    {
+                        sender = sender, asServer = asServer, repair = data.repair, patch = data.patch,
+                        stream = stream, packet = packet, decoded = decoded
+                    };
+                    var sample = new NTReceiveSample { tick = data.tick, order = packetOrder };
                     for (int i = 0; i < ntCount; i++)
                     {
-                        if (!reader.TryReadHeader(out var lastNid, out int bodyEnd, out bool isAbsolute,
-                                out byte gen, out int dist))
+                        if (!reader.TryReadHeader(out var nid, out int bodyEnd, out sample.absolute,
+                                out sample.gen, out sample.dist))
                             return;
 
-                        bool recorded = false;
-
-                        bool found = _module._factory.TryGetIdentity(_module._scene, lastNid, out var identity);
-                        if (!data.patch && stream.hasPatches &&
-                            (short)(data.tick - stream.lastPatchTick) < NTUnreliable.MAX_BASELINE_AGE &&
-                            found && identity is NetworkTransform patchedNt &&
-                            patchedNt.unreliableRecvHistory != null && patchedNt.unreliableRecvHistory.IsPatched(data.tick))
-                        {
-                            packet.SetBitPosition(bodyEnd);
-                            continue;
-                        }
-
-                        if (found && identity is NetworkTransform nt &&
-                            (!asServer || nt.IsControlling(sender, false)))
-                        {
-                            NetworkTransformState state = default;
-                            NetworkTransformVelocity velocity = default;
-                            bool ok;
-
-                            if (isAbsolute)
-                            {
-                                state = nt.ReadAbsoluteState(packet);
-                                ok = true;
-                            }
-                            else if (dist > 0 && nt.unreliableRecvHistory != null &&
-                                     nt.unreliableRecvHistory.TryGet((ushort)(data.tick - dist), out var baseline,
-                                         out var baseVel, out gen))
-                            {
-                                int tickDist = dist;
-                                var predicted = NTUnreliable.GetDeltaPrediction(baseline, baseVel, tickDist);
-                                state = nt.ReadDeltaState(packet, baseline, predicted);
-                                velocity = NetworkTransformVelocity.Derive(baseline, state, tickDist);
-                                ok = true;
-                            }
-                            else
-                            {
-                                ok = false;
-                            }
-
-                            if (packet.positionInBits > bodyEnd)
-                                return;
-
-                            if (ok)
-                            {
-                                NetworkIdentity frameParent = null;
-                                if (state.frame == NetworkTransformFrame.LocalIdentity)
-                                    _module._factory.TryGetIdentity(_module._scene, state.parentId, out frameParent);
-
-                                if (data.repair ||
-                                    nt.TryApplyUnreliableState(state, gen, packetOrder, data.tick, frameParent, isAbsolute))
-                                {
-                                    decoded.Add(new NTUnreliableEntry
-                                    {
-                                        nid = lastNid,
-                                        state = state,
-                                        velocity = velocity,
-                                        tick = data.tick,
-                                        gen = gen,
-                                        transform = nt
-                                    });
-                                    recorded = true;
-                                }
-                            }
-                        }
-
-                        // Anything not recorded must not become an acked baseline on the sender —
-                        // acks are packet-granular, so a NACK is the only per-entry signal.
-                        if (!recorded)
-                        {
-                            if (identity is NetworkTransform missed)
-                            {
-                                bool controls = !asServer || missed.IsControlling(sender, false);
-                                if (controls)
-                                    missed.unreliableRecvHistory?.Invalidate(data.tick);
-                                if (stream.sendsRepairs && !data.repair && !isAbsolute && dist > 0 && controls)
-                                    RememberUnknown(stream, packet, bodyEnd, lastNid, false, gen, dist, packetOrder,
-                                        data.tick, stream.baselineWaiting);
-                                else
-                                    SendNack(sender, lastNid, data.tick);
-                            }
-                            else if (asServer)
-                            {
-                                SendNack(sender, lastNid, data.tick);
-                            }
-                            else
-                            {
-                                // Not spawned here yet: reliable spawns can trail this stream. Keep the
-                                // newest absolute (so the transform can take it once it exists) and
-                                // the newest delta it misses.
-                                RememberUnknown(stream, packet, bodyEnd, lastNid, isAbsolute, gen, dist, packetOrder,
-                                    data.tick);
-                            }
-                        }
+                        if (stream.retired || !DecodeEntry(context, nid, bodyEnd, ref sample))
+                            return;
 
                         packet.SetBitPosition(bodyEnd);
                     }
@@ -205,6 +166,92 @@ namespace PurrNet.Modules
                     SendStandaloneAck(sender, stream);
             }
 
+            // A missing sample can be acknowledged at packet level, but crossing the
+            // declared entry boundary invalidates the entire packet.
+            private bool DecodeEntry(in DecodeContext context, NetworkID nid, int bodyEnd, ref NTReceiveSample sample)
+            {
+                var stream = context.stream;
+                bool found = _module._factory.TryGetIdentity(_module._scene, nid, out var identity);
+                if (identity is not NetworkTransform nt)
+                {
+                    if (context.asServer)
+                        SendNack(stream, nid, sample.tick);
+                    else
+                        RememberUnknown(stream.unknownWaiting, context.packet, bodyEnd, nid, sample);
+                    return true;
+                }
+
+                if (found && HasPreferredPatch(stream, context.patch, sample.tick, nt.unreliableRecvHistory))
+                    return true;
+
+                if (found && context.Controls(nt))
+                {
+                    bool read = TryReadPose(nt, context.packet, ref sample, out var state, out var velocity);
+                    if (stream.retired || context.packet.positionInBits > bodyEnd)
+                        return false;
+
+                    bool applied = read && TryApplyPose(nt, sample, state, context.repair);
+                    if (stream.retired)
+                        return false;
+                    if (applied)
+                    {
+                        context.decoded.Add(new NTUnreliableEntry
+                        {
+                            nid = nid, state = state, velocity = velocity,
+                            tick = sample.tick, gen = sample.gen, transform = nt
+                        });
+                        return true;
+                    }
+                }
+
+                // Applying a pose can call into game code. Recheck authority before
+                // invalidating a baseline or retaining a delta for a later repair.
+                bool controls = context.Controls(nt);
+                if (controls)
+                    nt.unreliableRecvHistory?.Invalidate(sample.tick);
+                if (controls && ShouldAwaitRepair(stream.sendsRepairs, context.repair, sample))
+                    RememberUnknown(stream.baselineWaiting, context.packet, bodyEnd, nid, sample);
+                else
+                    SendNack(stream, nid, sample.tick);
+                return true;
+            }
+
+            private static bool TryReadPose(NetworkTransform nt, BitPacker body, ref NTReceiveSample sample,
+                out NetworkTransformState state, out NetworkTransformVelocity velocity)
+            {
+                velocity = default;
+                if (sample.absolute)
+                {
+                    state = nt.ReadAbsoluteState(body);
+                    return true;
+                }
+
+                var history = nt.unreliableRecvHistory;
+                int distance = sample.dist;
+                if (distance <= 0 || history == null || !history.TryGet((ushort)(sample.tick - distance),
+                        out var baseline, out var baseVel, out sample.gen))
+                {
+                    state = default;
+                    return false;
+                }
+
+                var predicted = NTUnreliable.GetDeltaPrediction(baseline, baseVel, distance);
+                state = nt.ReadDeltaState(body, baseline, predicted);
+                velocity = NetworkTransformVelocity.Derive(baseline, state, distance);
+                return true;
+            }
+
+            private bool TryApplyPose(NetworkTransform nt, in NTReceiveSample sample, in NetworkTransformState state,
+                bool repair)
+            {
+                NetworkIdentity frameParent = null;
+                if (state.frame == NetworkTransformFrame.LocalIdentity)
+                    _module._factory.TryGetIdentity(_module._scene, state.parentId, out frameParent);
+
+                return repair || nt.TryApplyUnreliableState(state, sample.gen, sample.order, sample.tick, frameParent,
+                    sample.absolute);
+            }
+
             private static void CommitDecodedPacket(NTUnreliableRecvStream stream,
                 in NetworkTransformUnreliableDelta data, List<NTUnreliableEntry> decoded)
             {
@@ -235,9 +282,9 @@ namespace PurrNet.Modules
 
             // NACKs are collected per sender and sent once per tick: a spawn burst can leave a
             // receiver missing thousands of transforms at once.
-            private void SendNack(PlayerID sender, NetworkID nid, ushort tick)
+            private static void SendNack(NTUnreliableRecvStream stream, NetworkID nid, ushort tick)
             {
-                var pending = GetStream(sender).pendingNacks;
+                var pending = stream.pendingNacks;
                 if (!pending.TryGetValue(nid, out var queued) || (short)(tick - queued) > 0)
                     pending[nid] = tick;
             }
@@ -280,16 +327,34 @@ namespace PurrNet.Modules
 
             public void FlushAcks()
             {
+                if (_flushing != null)
+                    return;
+
+                _streamsChanged = false;
                 foreach (var (sender, stream) in _streams)
                 {
-                    FlushUnknownNacks(sender, stream);
-                    FlushBaselineWaits(sender, stream);
-                    FlushNacks(sender, stream);
+                    _flushing = stream;
+                    try
+                    {
+                        FlushUnknownNacks(sender, stream);
+                        if (stream.retired) return;
+                        FlushBaselineWaits(sender, stream);
+                        if (stream.retired) return;
+                        FlushNacks(sender, stream);
+                        if (stream.retired) return;
+                        if (stream.acks.ShouldFlushAfterTick())
+                            SendStandaloneAck(sender, stream);
+                    }
+                    finally
+                    {
+                        _flushing = null;
+                        if (stream.retired)
+                            ReleaseWaiting(stream);
+                    }
 
-                    if (!stream.acks.ShouldFlushAfterTick())
-                        continue;
-
-                    SendStandaloneAck(sender, stream);
+                    // Another player may have joined or left in a callback. Finish this
+                    // player's work but never advance an invalidated enumerator.
+                    if (_streamsChanged) return;
                 }
             }
 
@@ -300,14 +365,12 @@ namespace PurrNet.Modules
             private const int UNKNOWN_KEPT_ENTRIES = 12;
             private const int UNKNOWN_KEPT_BITS = 16384;
 
-            private static readonly System.Comparison<NTUnknownEntry> _unknownOrder = (a, b) =>
+            private static readonly System.Comparison<NTReceiveSample> _unknownOrder = (a, b) =>
                 a.tick == b.tick ? a.order.CompareTo(b.order) : (short)(a.tick - b.tick);
 
-            private static void RememberUnknown(NTUnreliableRecvStream stream, BitPacker packet, int bodyEnd,
-                NetworkID nid, bool isAbsolute, byte gen, int dist, long order, ushort tick,
-                Dictionary<NetworkID, NTUnknownWait> waiting = null)
+            private static void RememberUnknown(Dictionary<NetworkID, NTUnknownWait> waiting, BitPacker packet,
+                int bodyEnd, NetworkID nid, NTReceiveSample sample)
             {
-                waiting ??= stream.unknownWaiting;
                 if (!waiting.TryGetValue(nid, out var wait))
                 {
                     wait = new NTUnknownWait();
@@ -321,7 +384,7 @@ namespace PurrNet.Modules
 
                 // An absolute supersedes everything before it; older entries are only kept while
                 // there is no newer absolute to start the replay from.
-                if (isAbsolute)
+                if (sample.absolute)
                 {
                     wait.entries.Clear();
                     body.ResetPositionAndMode(false);
@@ -344,15 +407,8 @@ namespace PurrNet.Modules
                     left -= n;
                 }
 
-                wait.entries.Add(new NTUnknownEntry
-                {
-                    tick = tick,
-                    gen = gen,
-                    order = order,
-                    absolute = isAbsolute,
-                    dist = dist,
-                    start = start
-                });
+                sample.start = start;
+                wait.entries.Add(sample);
             }
 
             // Transforms that were not spawned yet when entries for them arrived. Once one exists, the
@@ -376,7 +432,8 @@ namespace PurrNet.Modules
 
                     if (_module._factory.TryGetIdentity(_module._scene, nid, out var identity) && identity is NetworkTransform nt)
                     {
-                        ReplayUnknown(sender, nid, nt, wait);
+                        ReplayUnknown(sender, stream, nid, nt, wait);
+                        if (stream.retired) return;
                         wait.body?.Dispose();
                         waiting.Remove(nid);
                         continue;
@@ -429,21 +486,24 @@ namespace PurrNet.Modules
                     bool newestRecorded = false;
                     bool controls = !_module._asServer || nt.IsControlling(sender, false);
                     for (int e = 0; controls && e < entries.Count; e++)
-                        newestRecorded = TryApplyLateEntry(nt, wait.body, entries[e]);
+                    {
+                        newestRecorded = TryApplyLateEntry(stream, nt, wait.body, entries[e]);
+                        if (stream.retired) return;
+                    }
 
                     if (controls && !newestRecorded && ++wait.idle <= BASELINE_WAIT_FLUSHES)
                         continue;
 
                     var newest = entries[entries.Count - 1].tick;
                     if (!newestRecorded && !(nt.unreliableRecvHistory?.HasNewer(newest) ?? false))
-                        SendNack(sender, nid, newest);
+                        SendNack(stream, nid, newest);
 
                     wait.body?.Dispose();
                     waiting.Remove(nid);
                 }
             }
 
-            private void ReplayUnknown(PlayerID sender, NetworkID nid, NetworkTransform nt, NTUnknownWait wait)
+            private void ReplayUnknown(PlayerID sender, NTUnreliableRecvStream stream, NetworkID nid, NetworkTransform nt, NTUnknownWait wait)
             {
                 var entries = wait.entries;
                 if (entries.Count == 0)
@@ -455,48 +515,31 @@ namespace PurrNet.Modules
                 if (!_module._asServer || nt.IsControlling(sender, false))
                 {
                     for (int e = 0; e < entries.Count; e++)
-                        newestRecorded = TryApplyLateEntry(nt, wait.body, entries[e]);
+                    {
+                        newestRecorded = TryApplyLateEntry(stream, nt, wait.body, entries[e]);
+                        if (stream.retired) return;
+                    }
                 }
 
                 if (!newestRecorded)
-                    SendNack(sender, nid, entries[entries.Count - 1].tick);
+                    SendNack(stream, nid, entries[entries.Count - 1].tick);
             }
 
-            private bool TryApplyLateEntry(NetworkTransform nt, BitPacker body, in NTUnknownEntry entry)
+            private bool TryApplyLateEntry(NTUnreliableRecvStream stream, NetworkTransform nt, BitPacker body,
+                in NTReceiveSample entry)
             {
                 try
                 {
                     body.ResetPositionAndMode(true);
                     body.SetBitPosition(entry.start);
 
-                    NetworkTransformState state;
-                    NetworkTransformVelocity velocity = default;
-                    byte gen = entry.gen;
                     var history = nt.unreliableRecvHistory ??= new NTRecvHistory();
-
-                    if (entry.absolute)
-                    {
-                        state = nt.ReadAbsoluteState(body);
-                    }
-                    else
-                    {
-                        if (entry.dist <= 0 || !history.TryGet((ushort)(entry.tick - entry.dist), out var baseline,
-                                out var baseVel, out gen))
-                            return false;
-
-                        var predicted = NTUnreliable.GetDeltaPrediction(baseline, baseVel, entry.dist);
-                        state = nt.ReadDeltaState(body, baseline, predicted);
-                        velocity = NetworkTransformVelocity.Derive(baseline, state, entry.dist);
-                    }
-
-                    NetworkIdentity frameParent = null;
-                    if (state.frame == NetworkTransformFrame.LocalIdentity)
-                        _module._factory.TryGetIdentity(_module._scene, state.parentId, out frameParent);
-
-                    if (!nt.TryApplyUnreliableState(state, gen, entry.order, entry.tick, frameParent, entry.absolute))
+                    var sample = entry;
+                    if (!TryReadPose(nt, body, ref sample, out var state, out var velocity) || stream.retired ||
+                        !TryApplyPose(nt, sample, state, false) || stream.retired)
                         return false;
 
-                    history.Store(entry.tick, state, velocity, gen);
+                    history.Store(sample.tick, state, velocity, sample.gen);
                     return true;
                 }
                 catch (System.Exception exception) when (exception is System.IndexOutOfRangeException or

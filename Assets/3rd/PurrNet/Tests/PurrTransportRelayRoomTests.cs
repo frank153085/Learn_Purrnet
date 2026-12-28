@@ -8,6 +8,71 @@ namespace PurrNet.Tests
     public sealed class PurrTransportRelayRoomTests
     {
         [Test]
+        public void RepeatedDiscoveryKeepsTheManualRoomUntilTheUserReplacesIt()
+        {
+            var rooms = new PurrTransport.DiscoveryRooms();
+            string current = "manual";
+            Assert.IsNull(rooms.BeginDiscovery(current));
+            rooms.AcceptLookup(ref current, "first", true);
+            Assert.AreEqual("first", rooms.BeginDiscovery(current));
+            rooms.AcceptLookup(ref current, "second", true);
+            Assert.AreEqual("second", rooms.BeginDiscovery(current));
+            Assert.AreEqual("manual", rooms.ClientFallback(ref current, () => true));
+            Assert.AreEqual("manual", current);
+            Assert.IsNull(rooms.BeginDiscovery(current));
+
+            rooms.AcceptLookup(ref current, "third", true);
+            current = "replacement";
+            Assert.AreEqual("third", rooms.BeginDiscovery(current));
+            Assert.AreEqual("replacement", rooms.ClientFallback(ref current, () => true));
+            Assert.AreEqual("replacement", current);
+        }
+
+        [Test]
+        public void CancelledLookupReturnsItsAnswerWithoutReplacingTheActiveRoom()
+        {
+            var rooms = new PurrTransport.DiscoveryRooms();
+            string current = "manual";
+            rooms.BeginDiscovery(current);
+            rooms.AcceptLookup(ref current, "active", true);
+            Assert.AreEqual("late", rooms.AcceptLookup(ref current, "late", false));
+            Assert.AreEqual("manual", rooms.ClientFallback(ref current, () => false));
+            Assert.AreEqual("active", current);
+            Assert.AreEqual("active", rooms.BeginDiscovery(current));
+        }
+
+        [Test]
+        public void AHostCanOnlyRestoreTheManualNameForItsCurrentAnnouncement()
+        {
+            var rooms = new PurrTransport.DiscoveryRooms();
+            using var active = new CancellationTokenSource();
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            string current = "manual";
+            string first = rooms.CreateHostRoom(ref current);
+            string second = rooms.CreateHostRoom(ref current);
+            Assert.AreNotEqual(first, second);
+            Assert.AreEqual(first, rooms.HostFallback(ref current, first, active));
+            Assert.AreEqual(second, rooms.HostFallback(ref current, second, cancelled));
+            Assert.AreEqual(second, current);
+            Assert.AreEqual("manual", rooms.HostFallback(ref current, second, active));
+            Assert.AreEqual("manual", current);
+            Assert.IsNull(rooms.BeginDiscovery(current));
+        }
+
+        [Test]
+        public void NoManualRoomLeavesTheGeneratedNameIntact()
+        {
+            var rooms = new PurrTransport.DiscoveryRooms();
+            string current = string.Empty;
+            string announced = rooms.CreateHostRoom(ref current);
+            using var active = new CancellationTokenSource();
+            Assert.IsFalse(rooms.hasFallback);
+            Assert.AreEqual(announced, rooms.HostFallback(ref current, announced, active));
+            Assert.AreEqual(announced, current);
+        }
+
+        [Test]
         public void CancellingServerRequestsAlsoCancelsReentrantRequestsButKeepsClient()
         {
             var room = new PurrTransport.RelayRoom();

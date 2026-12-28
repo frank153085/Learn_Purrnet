@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using NUnit.Framework;
+using PurrNet.Packing;
 using PurrNet.Pooling;
 using UnityEditor;
 using UnityEditor.Animations;
@@ -68,6 +69,36 @@ namespace PurrNet.Tests
             var batch = new NetAnimatorActionBatch { actions = actions };
             typeof(NetworkAnimator).GetMethod("ExecuteBatch", BindingFlags.Instance | BindingFlags.NonPublic)
                 .Invoke(_network, new object[] { batch });
+        }
+
+        [Test]
+        public void DecodedActionsApplyTheSelectedValuesToTheAnimator()
+        {
+            NetworkManager.CallAllRegisters();
+            var actions = new[]
+            {
+                new NetAnimatorRPC(new SetBool { nameHash = Animator.StringToHash("Flag"), value = true }),
+                new NetAnimatorRPC(new SetFloat { nameHash = Animator.StringToHash("Speed"), value = .75f }),
+                new NetAnimatorRPC(new SetInteger { nameHash = Animator.StringToHash("Count"), value = 17 }),
+                new NetAnimatorRPC(new SetLayerWeight { layerIndex = 1, weight = .25f }),
+                new NetAnimatorRPC(new SetSpeed { speed = 1.5f }),
+                new NetAnimatorRPC(new Play_STATEHASH_LAYER
+                    { stateHash = Animator.StringToHash("Base Layer.Fired"), layer = 0 })
+            };
+            using var bits = BitPackerPool.Get();
+            foreach (var action in actions)
+                Packer<NetAnimatorRPC>.Write(bits, action);
+            bits.ResetPositionAndMode(true);
+            for (int i = 0; i < actions.Length; i++)
+                Packer<NetAnimatorRPC>.Read(bits).Apply(_animator);
+
+            _animator.Update(0f);
+            Assert.IsTrue(_animator.GetBool("Flag"));
+            Assert.AreEqual(.75f, _animator.GetFloat("Speed"));
+            Assert.AreEqual(17, _animator.GetInteger("Count"));
+            Assert.AreEqual(.25f, _animator.GetLayerWeight(1));
+            Assert.AreEqual(1.5f, _animator.speed);
+            Assert.AreEqual(Animator.StringToHash("Fired"), _animator.GetCurrentAnimatorStateInfo(0).shortNameHash);
         }
 
         [Test]

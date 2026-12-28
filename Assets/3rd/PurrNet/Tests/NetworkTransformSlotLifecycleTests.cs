@@ -62,6 +62,53 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void InvalidationByIdAndRegisteredTransformKeepTheSameFloorAndPendingMembership()
+        {
+            var nt = Register(49);
+            var id = nt.registration.id;
+            var index = nt.registration.GetIndex(false);
+            var left = new PlayerID(1, false);
+            var right = new PlayerID(2, false);
+            var byId = _module.GetSendStream(left);
+            var byTransform = _module.GetSendStream(right);
+            nt.SetIsSpawned(true, false);
+            try
+            {
+                Assert.IsTrue(nt.TryAddObserver(left));
+                Assert.IsTrue(nt.TryAddObserver(right));
+                var shared = NTLastAdaptiveWrite.Rent();
+                foreach (var stream in new[] { byId, byTransform })
+                {
+                    stream.pendingInitialized = true;
+                    stream.slots.baselines[index] = new NTBaselineSlot { has = true, tick = 6 };
+                    stream.generationOverrides[id] = new NTUnreliableGeneration { epoch = 5 };
+                    stream.SetAdaptive(nt, shared);
+                }
+
+                foreach (bool enqueue in new[] { true, true, false, false })
+                {
+                    _module.InvalidateSendBaseline(left, id, enqueue);
+                    _module.InvalidateSendBaseline(right, nt, enqueue);
+                    Assert.AreEqual(byId.slots.baselines[index], byTransform.slots.baselines[index]);
+                    Assert.IsTrue(byId.slots.baselines[index].hasFloor);
+                    Assert.IsFalse(byId.slots.baselines[index].has);
+                    Assert.AreEqual(0, shared.refs);
+                    foreach (var stream in new[] { byId, byTransform })
+                    {
+                        Assert.IsNull(stream.GetAdaptive(nt));
+                        Assert.IsFalse(stream.generationOverrides.ContainsKey(id));
+                        Assert.AreEqual(enqueue, stream.IsPending(nt));
+                        Assert.AreEqual(enqueue ? 1 : 0, stream.pending.Count);
+                    }
+                }
+            }
+            finally
+            {
+                nt.SetIsSpawned(false, false);
+            }
+        }
+
+        [Test]
         public void GrowingParallelArraysKeepsPriorBaselinesReferencesAndTheDeliveryWindow()
         {
             var stream = _module.GetSendStream(new PlayerID(1, false));

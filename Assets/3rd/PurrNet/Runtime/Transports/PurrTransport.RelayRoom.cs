@@ -7,6 +7,55 @@ namespace PurrNet.Transports
 {
     public partial class PurrTransport
     {
+        // The serialized room name is also the visible selection. Remember the manual name
+        // across repeated discovery attempts for balancers that do not support discovery.
+        internal struct DiscoveryRooms
+        {
+            private string _local;
+            private string _named;
+
+            public bool hasFallback => !string.IsNullOrEmpty(_named);
+
+            public string BeginDiscovery(string current)
+            {
+                if (current != _local)
+                    _named = current;
+                return _local;
+            }
+
+            public string CreateHostRoom(ref string current)
+            {
+                BeginDiscovery(current);
+                return current = _local = Guid.NewGuid().ToString("N");
+            }
+
+            public string AcceptLookup(ref string current, string found, bool waiting)
+            {
+                if (waiting)
+                    current = _local = found;
+                return found;
+            }
+
+            public string HostFallback(ref string current, string announced, CancellationTokenSource cancellation)
+            {
+                if (!hasFallback || cancellation.IsCancellationRequested || current != announced)
+                    return announced;
+                return Restore(ref current, _named);
+            }
+
+            public string ClientFallback(ref string current, Func<bool> waiting)
+            {
+                var name = _named;
+                return waiting() ? Restore(ref current, name) : name;
+            }
+
+            private string Restore(ref string current, string name)
+            {
+                _local = null;
+                return current = name;
+            }
+        }
+
         // A room outlives a socket. Failed starts may reuse an allocation, and a
         // disconnected client can still present its last credential for a handoff.
         internal sealed class RelayRoom

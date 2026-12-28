@@ -81,13 +81,10 @@ namespace PurrNet.Transports
         // Leave the serialized default off, like the hosting mode's: a scene saved before
         // Local Discovery keeps hosting and joining the Room Name it has.
         [SerializeField, HideInInspector] private bool _localDiscovery;
-        // The room Local Discovery made up or found for this transport, still found for it while it exists.
-        [NonSerialized] private string _localRoom;
+        [NonSerialized] private DiscoveryRooms _discoveryRooms;
         // Set by NetworkManager while this client moves to a new host of its room. Discovery could find another room
         // this machine's tag has, a different match, so the client goes back to the room it was in.
         [NonSerialized] internal bool keepRoomForTransfer;
-        // The Room Name as it was before Local Discovery wrote over it, for a balancer that has no discovery.
-        [NonSerialized] private string _namedRoom;
 
         // Runtime AddComponent skips Reset. Commit the new-component default
         // when enabled or first serialized (including an inactive GameObject).
@@ -136,17 +133,8 @@ namespace PurrNet.Transports
             return _localDiscoveryTag = tag;
         }
 
-        private void KeepNamedRoom()
-        {
-            if (_roomName != _localRoom) _namedRoom = _roomName;
-        }
-
         /// <summary>A host with Local Discovery never reuses a name: its room can't collide with one that lingers.</summary>
-        internal string NewLocalRoom()
-        {
-            KeepNamedRoom();
-            return _roomName = _localRoom = Guid.NewGuid().ToString("N");
-        }
+        internal string NewLocalRoom() => _discoveryRooms.CreateHostRoom(ref _roomName);
 
         /// <summary>
         /// Tells the balancer which room this machine is about to host, and answers the room to host: the one
@@ -161,10 +149,7 @@ namespace PurrNet.Transports
             }
             catch (RelayRefusedException e) when (e.code == PurrTransportUtils.NoLocalDiscoveryCode)
             {
-                if (string.IsNullOrEmpty(_namedRoom) || cancellation.IsCancellationRequested || _roomName != room)
-                    return room;
-                _localRoom = null;
-                return _roomName = _namedRoom;
+                return _discoveryRooms.HostFallback(ref _roomName, room, cancellation);
             }
             return room;
         }
@@ -175,23 +160,16 @@ namespace PurrNet.Transports
         /// </summary>
         internal async Task<string> FindLocalRoom(Func<bool> waiting)
         {
-            KeepNamedRoom();
-            string found;
+            var preferred = _discoveryRooms.BeginDiscovery(_roomName);
             try
             {
-                found = await PurrTransportUtils.FindRoom(_masterServer, LocalDiscoveryTag(), _localRoom, consensus, waiting, projectKey);
-                if (waiting()) _roomName = _localRoom = found;
+                var found = await PurrTransportUtils.FindRoom(_masterServer, LocalDiscoveryTag(), preferred, consensus, waiting, projectKey);
+                return _discoveryRooms.AcceptLookup(ref _roomName, found, waiting());
             }
-            catch (RelayRefusedException e) when (e.code == PurrTransportUtils.NoLocalDiscoveryCode && !string.IsNullOrEmpty(_namedRoom))
+            catch (RelayRefusedException e) when (e.code == PurrTransportUtils.NoLocalDiscoveryCode && _discoveryRooms.hasFallback)
             {
-                found = _namedRoom;
-                if (waiting())
-                {
-                    _localRoom = null;
-                    _roomName = found;
-                }
+                return _discoveryRooms.ClientFallback(ref _roomName, waiting);
             }
-            return found;
         }
 
         internal const string DefaultBalancerUrl = "https://purrtransport.purrservers.com/";

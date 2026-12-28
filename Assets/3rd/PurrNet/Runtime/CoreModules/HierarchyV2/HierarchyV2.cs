@@ -2783,105 +2783,27 @@ namespace PurrNet.Modules
         {
             _completions.CancelLocal(identity);
 
-            var nid = identity.GetNetworkID(_asServer) ?? identity.id;
-            if (!nid.HasValue)
+            var id = identity.GetNetworkID(_asServer) ?? identity.id;
+            if (!id.HasValue || !_registry.TryBeginDestroy(id.Value, identity))
                 return;
 
-            // a proper Despawn already unregistered it; nothing left to clean up
-            if (!_registry.IsRegistered(nid.Value, identity))
+            // Observer callbacks and synchronous transport sends can re-enter destruction.
+            // Keep the registration visible until notifications finish, even on a host.
+            try
+            {
+                var observers = new DestroyedObservers(this, identity);
+                observers.Notify(id.Value);
+            }
+            finally
+            {
+                _registry.EndDestroy(identity);
+            }
+
+            // A callback may already have unregistered this instance and reused its ID.
+            if (!_registry.IsRegistered(id.Value, identity))
                 return;
 
-            if (!_asyncObservers.HasActive)
-            {
-                if (_enabled && !_isDisposed && _asServer && _playersManager != null &&
-                    identity.observers.Count > 0)
-                {
-                    using var syncTargets = DisposableList<PlayerID>.Create(identity.observers);
-                    if (_playersManager.localPlayerId.HasValue)
-                        syncTargets.Remove(_playersManager.localPlayerId.Value);
-                    if (syncTargets.Count > 0)
-                        _playersManager.Send(syncTargets,
-                            new DespawnPacket { sceneId = _sceneId, parentId = nid.Value });
-                }
-
-                _registry.Remove(nid.Value, identity);
-                onIdentityRemoved?.Invoke(identity);
-                return;
-            }
-
-            var destroyed = ListPool<NetworkIdentity>.Instantiate();
-            GetComponentsInChildren(identity.gameObject, destroyed);
-
-            using var targets = DisposableList<PlayerID>.Create(identity.observers);
-            for (var identityIndex = 0; identityIndex < destroyed.Count; identityIndex++)
-            {
-                var member = destroyed[identityIndex];
-                if (!member)
-                    continue;
-                for (var i = 0; i < member.observers.Count; i++)
-                {
-                    var observer = member.observers[i];
-                    if (!targets.Contains(observer))
-                        targets.Add(observer);
-                }
-                for (var i = 0; i < member.pendingObservers.Count; i++)
-                {
-                    var pendingPlayer = member.pendingObservers[i];
-                    if (!targets.Contains(pendingPlayer))
-                        targets.Add(pendingPlayer);
-                }
-            }
-
-            for (var i = targets.Count - 1; i >= 0; i--)
-            {
-                var target = targets[i];
-                var cancelledRoots = ListPool<NetworkIdentity>.Instantiate();
-                var confirmedRemoved = ListPool<NetworkIdentity>.Instantiate();
-                var failedRoots = ListPool<NetworkIdentity>.Instantiate();
-                _asyncObservers.ConsumeFailedRoots(target, destroyed, failedRoots);
-                _asyncObservers.CancelIntersecting(target, destroyed, null, cancelledRoots, confirmedRemoved);
-
-                for (var removedIndex = 0; removedIndex < confirmedRemoved.Count; removedIndex++)
-                {
-                    var removed = confirmedRemoved[removedIndex];
-                    if (!removed || removed == identity)
-                        continue;
-                    _observerEvents.Remove(target, removed);
-                    removed.TriggerOnObserverRemoved(target);
-                    onObserverRemoved?.Invoke(target, removed);
-                }
-
-                if (_enabled && !_isDisposed && _asServer && _playersManager != null &&
-                    (!_playersManager.localPlayerId.HasValue || target != _playersManager.localPlayerId.Value))
-                {
-                    bool identityCovered = false;
-                    for (var rootIndex = 0; rootIndex < cancelledRoots.Count; rootIndex++)
-                    {
-                        var root = cancelledRoots[rootIndex];
-                        if (!root)
-                            continue;
-                        identityCovered |= identity.transform.IsChildOf(root.transform);
-                        SendDespawnPacket(target, root, false);
-                    }
-                    for (var rootIndex = 0; rootIndex < failedRoots.Count; rootIndex++)
-                    {
-                        var root = failedRoots[rootIndex];
-                        if (root)
-                            identityCovered |= identity.transform.IsChildOf(root.transform);
-                    }
-
-                    if (!identityCovered)
-                        SendDespawnPacket(target, identity, false);
-                }
-
-                ListPool<NetworkIdentity>.Destroy(cancelledRoots);
-                ListPool<NetworkIdentity>.Destroy(confirmedRemoved);
-                ListPool<NetworkIdentity>.Destroy(failedRoots);
-            }
-            ListPool<NetworkIdentity>.Destroy(destroyed);
-            _asyncObservers.RemoveFailedRoot(nid.Value);
-
-            _registry.Remove(nid.Value, identity);
+            _registry.Remove(id.Value, identity);
             onIdentityRemoved?.Invoke(identity);
         }
 

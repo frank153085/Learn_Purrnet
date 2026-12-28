@@ -11,6 +11,7 @@ namespace PurrNet.Modules
 
         private readonly Dictionary<NetworkIdentity, int> _indices = new(ReferenceIdentityComparer.instance);
         private readonly Dictionary<NetworkID, NetworkIdentity> _byId = new();
+        private HashSet<NetworkIdentity> _destroying;
         private int _holes;
 
         private sealed class ReferenceIdentityComparer : IEqualityComparer<NetworkIdentity>
@@ -28,6 +29,18 @@ namespace PurrNet.Modules
         {
             return _byId.TryGetValue(id, out var registered) && ReferenceEquals(registered, identity);
         }
+
+        // A callback can reuse an ID before the old instance finishes notifying observers.
+        // Guard the actual instance, including Unity objects whose native instance is gone.
+        public bool TryBeginDestroy(NetworkID id, NetworkIdentity identity)
+        {
+            if (!IsRegistered(id, identity))
+                return false;
+            _destroying ??= new HashSet<NetworkIdentity>(ReferenceIdentityComparer.instance);
+            return _destroying.Add(identity);
+        }
+
+        public void EndDestroy(NetworkIdentity identity) => _destroying.Remove(identity);
 
         public void Add(NetworkID id, NetworkIdentity identity)
         {

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using PurrNet.Modules;
+using PurrNet.Packing;
 using PurrNet.Transports;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -76,6 +77,61 @@ namespace PurrNet.Tests
                 manager.playerCount == 1 && manager.GetModule<PlayersManager>(false).players.Count == 1 &&
                 manager.TryGetSceneID(_host.scene, out var scene) &&
                 manager.scenePlayersModule.IsPlayerLoadedInScene(manager.localPlayer, scene), phase);
+
+        [UnityTest]
+        public IEnumerator StaticSendsUseTheExpectedHostBatchAfterTheServerHook()
+        {
+            manager.StartHost();
+            yield return WaitForHost("static RPC batches");
+            var server = manager.GetModule<RPCModule>(true);
+            var client = manager.GetModule<RPCModule>(false);
+            using var payload = BitPackerPool.Get();
+            payload.WriteBits(5, 3);
+            var packet = new StaticRPCPacket { data = new BitData(payload) };
+            int calls = 0;
+            bool queuedBeforeHook = false;
+            void BeforeSend()
+            {
+                calls++;
+                queuedBeforeHook |= server.hasPendingBatchedRPCs || client.hasPendingBatchedRPCs;
+            }
+
+            void Check(RPCSignature signature, bool toServer, bool toClient)
+            {
+                signature.channel = Channel.ReliableOrdered;
+                int previous = calls;
+                RPCModule.SendStaticRPC(packet, signature);
+                Assert.AreEqual(previous + 1, calls);
+                Assert.IsFalse(queuedBeforeHook);
+                Assert.AreEqual(toServer, client.hasPendingBatchedRPCs, signature.type.ToString());
+                Assert.AreEqual(toClient, server.hasPendingBatchedRPCs, signature.type.ToString());
+                // Discard the synthetic payload before the next send or network tick.
+                server.TransferToNewServer();
+                client.TransferToNewServer();
+            }
+
+            manager.onBeforeServerRpc += BeforeSend;
+            try
+            {
+                Check(new RPCSignature { type = RPCType.ServerRPC }, true, false);
+                Check(new RPCSignature { type = RPCType.ServerRPC, runLocally = true }, false, false);
+                Check(new RPCSignature { type = RPCType.ObserversRPC }, false, true);
+                Check(new RPCSignature { type = RPCType.ObserversRPC, excludeSender = true }, false, false);
+                Check(new RPCSignature { type = RPCType.ObserversRPC, runLocally = true }, false, false);
+                Check(new RPCSignature { type = RPCType.ObserversRPC, excludeSender = true,
+                    targetPlayer = manager.localPlayer }, false, true);
+                Check(new RPCSignature { type = RPCType.ObserversRPC, runLocally = true,
+                    targetPlayerList = new[] { manager.localPlayer } }, false, true);
+                Check(new RPCSignature { type = RPCType.TargetRPC, targetPlayer = PlayerID.Server }, true, false);
+                Check(new RPCSignature { type = RPCType.TargetRPC, targetPlayer = manager.localPlayer }, false, true);
+            }
+            finally
+            {
+                manager.onBeforeServerRpc -= BeforeSend;
+                server.TransferToNewServer();
+                client.TransferToNewServer();
+            }
+        }
 
         [UnityTest]
         public IEnumerator SpawnedTransformKeepsQueuedSamplesAcrossStrategyChanges()
@@ -407,6 +463,42 @@ namespace PurrNet.Tests
             manager.ReleaseClientStateForHostMigration();
             yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected, "client cleanup");
             Assert.IsNull(manager.deltaModule);
+        }
+
+        [UnityTest]
+        public IEnumerator DisconnectListenerCanPreserveAndReleaseTheClientWithoutHoldingTheServer()
+        {
+            manager.StartHost();
+            yield return WaitForHost("listener preservation");
+            var players = manager.GetModule<PlayersManager>(false);
+            void Preserve(ConnectionState state)
+            {
+                if (state == ConnectionState.Disconnected)
+                    manager.PreserveClientStateForHostMigration();
+            }
+
+            manager.onClientConnectionState += Preserve;
+            try
+            {
+                manager.StopClient();
+                manager.StopServer();
+                yield return WaitFor(manager, () => !manager.HasModule<PlayersManager>(true), "server released");
+                Assert.AreSame(players, manager.GetModule<PlayersManager>(false));
+                Assert.AreEqual(ConnectionState.Disconnected, manager.clientState);
+
+                manager.ReleaseClientStateForHostMigration();
+                Assert.AreEqual(ConnectionState.Disconnecting, manager.clientState);
+                manager.PreserveClientStateForHostMigration();
+                yield return null;
+                Assert.AreSame(players, manager.GetModule<PlayersManager>(false));
+                Assert.AreEqual(ConnectionState.Disconnected, manager.clientState);
+                manager.ReleaseClientStateForHostMigration();
+                yield return WaitFor(manager, () => !manager.HasModule<PlayersManager>(false), "client released");
+            }
+            finally
+            {
+                manager.onClientConnectionState -= Preserve;
+            }
         }
 
         [UnityTest]

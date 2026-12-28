@@ -149,7 +149,7 @@ namespace PurrNet
         public void PreserveClientStateForHostMigration()
         {
             _migration.preserveClient = true;
-            _clientBindings.cleanupPending = false;
+            _clientBindings.CancelCleanup();
         }
 
         /// <summary>
@@ -160,7 +160,7 @@ namespace PurrNet
             _migration.preserveClient = false;
 
             if (_transportBinding.layer != null && _transportBinding.layer.clientState == ConnectionState.Disconnected)
-                _clientBindings.cleanupPending = true;
+                _clientBindings.OnDisconnected();
         }
 
         /// <summary>
@@ -271,7 +271,7 @@ namespace PurrNet
             if (_migration.leaving)
                 return false;
 
-            _clientBindings.cleanupPending = false;
+            _clientBindings.CancelCleanup();
             isPromotingToServer = false;
             isPromotedHost = true;
 
@@ -315,9 +315,9 @@ namespace PurrNet
                 _migration.preserveClient = true;
 
             if (!keepClient && clientState == ConnectionState.Disconnected && _clientModules.hasModules)
-                _clientBindings.cleanupPending = true;
+                _clientBindings.OnDisconnected();
             if (serverState == ConnectionState.Disconnected && _serverModules.hasModules)
-                _serverBindings.cleanupPending = true;
+                _serverBindings.OnDisconnected();
 
             // Nothing ticks once both are down, and the tick is what finishes a stop's cleanup: a server whose listen
             // socket never opened would stay Disconnecting for good, and StartServer would refuse to run again. A
@@ -433,7 +433,7 @@ namespace PurrNet
 
                 _clientDisconnect.SetLocalRequest(true);
                 _transport.StopClientInternalOnly();
-                _clientBindings.cleanupPending = false;
+                _clientBindings.CancelCleanup();
 
                 if (!await WaitForHostMigration(run, IsTransportClientDisconnected))
                     return false;

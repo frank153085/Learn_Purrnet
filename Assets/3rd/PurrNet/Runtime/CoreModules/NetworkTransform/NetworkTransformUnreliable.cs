@@ -384,7 +384,7 @@ namespace PurrNet.Modules
         public NTUnreliableSendStream tickOrigin;
     }
 
-    internal struct NTUnknownEntry
+    internal struct NTReceiveSample
     {
         public ushort tick;
         public byte gen;
@@ -397,7 +397,7 @@ namespace PurrNet.Modules
     internal sealed class NTUnknownWait
     {
         // The latest entries, bodies appended in arrival order, replayed once the transform spawns.
-        public readonly List<NTUnknownEntry> entries = new();
+        public readonly List<NTReceiveSample> entries = new();
         public BitPacker body;
         // Arrived since the last flush (spawns are created after it), and flushes without news.
         public bool fresh;
@@ -495,6 +495,8 @@ namespace PurrNet.Modules
 
     internal class NTUnreliableRecvStream
     {
+        // A pose converter can synchronously leave and rejoin with the same player ID.
+        public bool retired;
         public NTReceiveAcks acks;
         public NTReceiveClock clock = NTReceiveClock.Empty;
         public bool hasPatches;

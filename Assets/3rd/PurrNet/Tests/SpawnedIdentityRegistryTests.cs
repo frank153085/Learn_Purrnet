@@ -28,6 +28,26 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void DestroyingOneInstanceDoesNotBlockItsReplacementWithTheSameId()
+        {
+            var id = new NetworkID(10);
+            var first = Create(id);
+            var replacement = Create(id);
+            _registry.Add(id, first);
+            Assert.IsTrue(_registry.TryBeginDestroy(id, first));
+            Assert.IsFalse(_registry.TryBeginDestroy(id, first));
+            _registry.Remove(id, first);
+            _registry.Add(id, replacement);
+            Assert.IsTrue(_registry.TryBeginDestroy(id, replacement));
+            _registry.EndDestroy(first);
+            Assert.IsFalse(_registry.TryBeginDestroy(id, replacement));
+            _registry.EndDestroy(replacement);
+            Assert.IsFalse(_registry.TryBeginDestroy(id, first));
+            Assert.IsTrue(_registry.TryBeginDestroy(id, replacement));
+            _registry.EndDestroy(replacement);
+        }
+
+        [Test]
         public void FailedRegistrationDoesNotRemoveTheOriginalOwner()
         {
             var id = new NetworkID(10);

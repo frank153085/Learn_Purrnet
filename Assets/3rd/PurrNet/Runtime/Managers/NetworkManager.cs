@@ -1823,15 +1823,9 @@ namespace PurrNet
                 if (!asServer)
                     _telemetrySentClient = false;
 
-                switch (asServer)
-                {
-                    case false:
-                        _clientBindings.cleanupPending = !_migration.preserveClient;
-                        break;
-                    case true:
-                        _serverBindings.cleanupPending = true;
-                        break;
-                }
+                // Listeners above may have requested preservation during the notification.
+                var bindings = asServer ? _serverBindings : _clientBindings;
+                bindings.OnDisconnected(_migration.preserveClient);
             }
         }
 

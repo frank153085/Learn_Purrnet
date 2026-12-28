@@ -6,6 +6,66 @@ using PurrNet.Transports;
 
 namespace PurrNet.Tests
 {
+    public sealed class StaticRpcRoutingTests
+    {
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ServerCallsUseTheClientRoleUnlessTheHostAlreadyRanThem(bool runLocally)
+        {
+            var signature = new RPCSignature { type = RPCType.ServerRPC, runLocally = runLocally };
+            Assert.AreEqual(StaticRpcRoute.Skip, StaticRpcRouting.Select(signature, true, false));
+            Assert.AreEqual(StaticRpcRoute.ToServer, StaticRpcRouting.Select(signature, false, true));
+            Assert.AreEqual(runLocally ? StaticRpcRoute.Skip : StaticRpcRoute.HostClientToServer,
+                StaticRpcRouting.Select(signature, true, true));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ExplicitObserversTakePrecedenceAndClientsAlwaysRelay(bool isClient)
+        {
+            var local = new PlayerID(81, false);
+            var signature = new RPCSignature { type = RPCType.ObserversRPC, targetPlayer = local,
+                targetPlayerList = new[] { local }, excludeSender = true };
+            Assert.AreEqual(StaticRpcRoute.ToServer, StaticRpcRouting.Select(signature, false, true));
+            Assert.AreEqual(StaticRpcRoute.SingleTarget, StaticRpcRouting.Select(signature, true, isClient));
+            signature.targetPlayer = null;
+            Assert.AreEqual(StaticRpcRoute.ObserverGroup, StaticRpcRouting.Select(signature, true, isClient));
+            signature.targetPlayerList = Array.Empty<PlayerID>();
+            Assert.AreEqual(StaticRpcRoute.ObserverGroup, StaticRpcRouting.Select(signature, true, isClient));
+            signature.targetPlayerList = null;
+            Assert.AreEqual(StaticRpcRoute.AllObservers, StaticRpcRouting.Select(signature, true, isClient));
+        }
+
+        [TestCase(false, false, false)]
+        [TestCase(false, true, true)]
+        [TestCase(true, false, true)]
+        [TestCase(true, true, true)]
+        public void AllObserversSkipOnlyTheSenderWhenRequested(bool local, bool exclude, bool skipped)
+        {
+            var sender = new PlayerID(81, false);
+            var signature = new RPCSignature { type = RPCType.ObserversRPC, runLocally = local, excludeSender = exclude };
+            var filter = StaticRpcRouting.AllObserversFilter(signature, sender);
+            Assert.AreEqual(skipped, filter.ShouldSkip(sender));
+            Assert.IsFalse(filter.ShouldSkip(new PlayerID(82, false)));
+        }
+
+        [Test]
+        public void OnlyAnExplicitServerTargetUsesTheHostClient()
+        {
+            var signature = new RPCSignature { type = RPCType.TargetRPC, targetPlayer = PlayerID.Server };
+            Assert.AreEqual(StaticRpcRoute.ForwardTargets, StaticRpcRouting.Select(signature, false, true));
+            Assert.AreEqual(StaticRpcRoute.SingleTarget, StaticRpcRouting.Select(signature, true, false));
+            Assert.AreEqual(StaticRpcRoute.HostServerTarget, StaticRpcRouting.Select(signature, true, true));
+            signature.targetPlayer = new PlayerID(81, false);
+            signature.targetPlayerList = new[] { PlayerID.Server };
+            Assert.AreEqual(StaticRpcRoute.SingleTarget, StaticRpcRouting.Select(signature, true, true));
+            signature.targetPlayer = null;
+            Assert.AreEqual(StaticRpcRoute.Targets, StaticRpcRouting.Select(signature, true, true));
+            signature.type = (RPCType)99;
+            Assert.Throws<ArgumentOutOfRangeException>(() => StaticRpcRouting.Select(signature, true, true));
+        }
+    }
+
     public sealed class NetworkIdentityRpcRoutingTests
     {
         [Test]

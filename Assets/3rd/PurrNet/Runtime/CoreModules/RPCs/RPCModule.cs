@@ -235,123 +235,104 @@ namespace PurrNet.Modules
             if (signature.bufferLast)
                 module.AppendToBufferedRPCs(packet, signature);
 
-            switch (signature.type)
+            var route = StaticRpcRouting.Select(in signature, nm.isServer, nm.isClient);
+            switch (route)
             {
-                case RPCType.ServerRPC:
-                {
-                    if (nm.isServerOnly)
-                        break;
+                case StaticRpcRoute.Skip:
+                    return;
 
-                    if (signature.runLocally && nm.isServer)
-                        break;
-
-                    var serverRpcModule = module;
-
-                    if (nm.isServer && !nm.TryGetModule<RPCModule>(false, out serverRpcModule))
+                case StaticRpcRoute.HostClientToServer:
+                case StaticRpcRoute.ToServer:
+                    if (route == StaticRpcRoute.HostClientToServer && !nm.TryGetModule(false, out module))
                     {
                         PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", nm);
-                        break;
+                        return;
                     }
+                    TrackStaticSend(packet, signature);
+                    module.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
+                    return;
 
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                    if (Statistics.shouldTrack && Hasher.TryGetType(packet.header.typeHash, out var type))
-                        Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
-#endif
-                    serverRpcModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    break;
-                }
-                case RPCType.ObserversRPC:
+                case StaticRpcRoute.SingleTarget:
+                    // Both RPC kinds use the same direct queue without renting a one-element list.
+                    TrackStaticSend(packet, signature);
+                    module.BatchToTarget(signature.targetPlayer.Value, packet, signature.channel,
+                        signature.mtuExceeded, signature.immediate);
+                    return;
+
+                case StaticRpcRoute.ObserverGroup:
+                case StaticRpcRoute.AllObservers:
                 {
-                    if (nm.isServer)
-                    {
-                        if (signature.targetPlayer != null)
-                        {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack && Hasher.TryGetType(packet.header.typeHash, out var type))
-                                Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
-#endif
-                            module.BatchToTarget(signature.targetPlayer.Value, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                        }
-                        else if (signature.targetPlayerList is IReadOnlyList<PlayerID> groupTargets)
-                        {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack && Hasher.TryGetType(packet.header.typeHash, out var type))
-                            {
-                                for (var i = groupTargets.Count - 1; i >= 0; --i)
-                                    Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
-                            }
-#endif
-                            module.BatchToTargets(groupTargets, packet, signature.channel, default, signature.mtuExceeded, signature.immediate);
-                        }
-                        else
-                        {
-                            var all = module._playersManager.players;
+                    bool all = route == StaticRpcRoute.AllObservers;
+                    var observers = all ? module._playersManager.players : (IReadOnlyList<PlayerID>)signature.targetPlayerList;
+                    if (all && observers.Count == 0)
+                        return;
 
-                            if (all.Count == 0)
-                                break;
-
-                            bool skipLocal = signature.runLocally || signature.excludeSender;
-                            var filter = new ObserverFilter(
-                                nm.localPlayer, skipLocal,
-                                default, false
-                            );
-
+                    var filter = all ? StaticRpcRouting.AllObserversFilter(signature, nm.localPlayer) : default;
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                            if (Statistics.shouldTrack)
-                            {
-                                for (var i = all.Count - 1; i >= 0; --i)
-                                {
-                                    if (!filter.ShouldSkip(all[i]))
-                                        if (Hasher.TryGetType(packet.header.typeHash, out var type))
-                                            Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
-                                }
-                            }
+                    if (Statistics.shouldTrack)
+                        TrackStaticObservers(packet, signature, observers, filter);
 #endif
-
-                            module.BatchToTargets(all, packet, signature.channel, filter, signature.mtuExceeded, signature.immediate);
-                        }
-                    }
-                    else
-                    {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                        if (Statistics.shouldTrack && Hasher.TryGetType(packet.header.typeHash, out var type))
-                            Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
-#endif
-                        module.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    }
-                    break;
+                    module.BatchToTargets(observers, packet, signature.channel, filter,
+                        signature.mtuExceeded, signature.immediate);
+                    return;
                 }
-                case RPCType.TargetRPC:
-                {
-#if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-                    if (Statistics.shouldTrack && Hasher.TryGetType(packet.header.typeHash, out var type))
-                        Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
-#endif
-                    if (nm.isServer)
-                    {
-                        if (nm.isHost && signature.targetPlayer == PlayerID.Server &&
-                            nm.TryGetModule<RPCModule>(false, out var hostClientModule))
-                        {
-                            packet.targetPlayerId = PlayerID.Server;
-                            hostClientModule.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                            break;
-                        }
 
-                        using var targets = signature.GetTargets();
-                        module.BatchToTargets(targets, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    }
-                    else
-                    {
-                        using var targets = signature.GetTargets();
-                        for (int i = 0; i < targets.Count; i++)
-                        {
-                            packet.targetPlayerId = targets[i];
-                            module.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                        }
-                    }
-                    break;
-                }
-                default: throw new ArgumentOutOfRangeException();
+                case StaticRpcRoute.HostServerTarget:
+                case StaticRpcRoute.Targets:
+                case StaticRpcRoute.ForwardTargets:
+                    module.SendStaticTargets(nm, ref packet, ref signature, route);
+                    return;
+
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(route));
+            }
+        }
+
+        private void SendStaticTargets(NetworkManager nm, ref StaticRPCPacket packet, ref RPCSignature signature,
+            StaticRpcRoute route)
+        {
+            // TargetRPCs count once per invocation, even when forwarded one recipient at a time.
+            TrackStaticSend(packet, signature);
+            if (route == StaticRpcRoute.HostServerTarget && nm.TryGetModule<RPCModule>(false, out var client))
+            {
+                packet.targetPlayerId = PlayerID.Server;
+                client.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
+                return;
+            }
+
+            using var targets = signature.GetTargets();
+            if (route != StaticRpcRoute.ForwardTargets)
+            {
+                BatchToTargets(targets, packet, signature.channel, signature.mtuExceeded, signature.immediate);
+                return;
+            }
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                packet.targetPlayerId = targets[i];
+                BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
+            }
+        }
+
+        [System.Diagnostics.Conditional("UNITY_EDITOR"), System.Diagnostics.Conditional("PURR_RUNTIME_PROFILING")]
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void TrackStaticSend(in StaticRPCPacket packet, in RPCSignature signature)
+        {
+            if (Statistics.shouldTrack && Hasher.TryGetType(packet.header.typeHash, out var type))
+                Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
+        }
+
+        private static void TrackStaticObservers(in StaticRPCPacket packet, in RPCSignature signature,
+            IReadOnlyList<PlayerID> observers, in ObserverFilter filter)
+        {
+            if (!Hasher.TryGetType(packet.header.typeHash, out var type))
+                return;
+
+            for (int i = observers.Count - 1; i >= 0; --i)
+            {
+                if (filter.hasSkipA && filter.ShouldSkip(observers[i]))
+                    continue;
+                Statistics.SentRPC(type, signature.type, signature.rpcName, packet.data, null);
             }
         }
 

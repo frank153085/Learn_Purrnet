@@ -142,6 +142,19 @@ namespace PurrNet
         public float hardSnapAngle;
         public float acceptableRotationError;
         public bool useKinematicRotation;
+
+        // Recovery already moved the body. A hard snap and a spring step are mutually exclusive.
+        public readonly (bool snap, bool correct) SelectDefaultRotation(bool recovering)
+        {
+            if (recovering)
+                return (false, false);
+            if (useKinematicRotation)
+                return (false, true);
+            bool enabled = acceptableRotationError >= 0f;
+            if (enabled && hardSnapAngle >= 0f && rotationError > hardSnapAngle)
+                return (true, false);
+            return (false, enabled && rotationError > acceptableRotationError);
+        }
     }
 
     internal interface IRigidbodyCorrectionInstance
@@ -626,90 +639,85 @@ namespace PurrNet
 
             bool rotationRecovery = UpdateRotationStallRecovery(in ctx);
 
-            if (_correction.settingsInstance != null)
+            bool useOverride = _correction.settingsInstance != null;
+            bool teleport = useOverride
+                ? _correction.settingsInstance.ShouldTeleport(in ctx)
+                : ctx.positionError >= ctx.hardSnapDistance;
+            if (teleport)
             {
-                if (_correction.settingsInstance.ShouldTeleport(in ctx))
-                {
-                    _correction.lastReason = "Hard (Distance)";
-                    _correction.settingsInstance.ApplyHardCorrection(in ctx);
-                    _correction.settingsInstance.OnReset(in ctx);
-                    RaiseTeleportCorrection(in ctx);
-                    return;
-                }
-
-                bool hardSnapRotation = !rotationRecovery && _correction.settingsInstance.ShouldSnapRotation(in ctx);
-                if (hardSnapRotation)
-                {
-                    _correction.lastReason = "Hard (Rotation)";
-                    MoveBodyRotation(NormalizeQuaternion(worldTargetRot));
-                    SetAngularVelocity(worldTargetAngVel);
-                    _correction.settingsInstance.OnReset(in ctx);
-                }
-
-                _correction.settingsInstance.ApplyPositionCorrection(in ctx);
-
-                if (!hardSnapRotation && !rotationRecovery && _correction.settingsInstance.ShouldCorrectRotation(in ctx))
-                    _correction.settingsInstance.ApplyRotationCorrection(in ctx);
-
-                if (rotationRecovery)
-                {
-                    _correction.lastReason = "Rotation (Stall Recovery)";
-                }
-                else if (!hardSnapRotation)
-                {
-                    bool correctingRot = _correction.settingsInstance.ShouldCorrectRotation(in ctx);
-                    _correction.lastReason = correctingRot
-                        ? "Position+Rotation (Override)"
-                        : positionError > 0.001f ? "Position (Override)" : "No";
-                }
-                else if (positionError > 0.001f)
-                {
-                    _correction.lastReason = "Hard (Rotation) + Position";
-                }
+                _correction.lastReason = "Hard (Distance)";
+                ApplyTeleportCorrection(in ctx);
+                return;
             }
+
+            if (useOverride)
+                ApplyOverrideCorrection(in ctx, rotationRecovery);
             else
-            {
-                if (positionError >= _snap.hardSnapDistance)
-                {
-                    _correction.lastReason = "Hard (Distance)";
-                    HardCorrect(worldTargetPos, worldTargetRot, worldTargetLinVel, worldTargetAngVel);
-                    RaiseTeleportCorrection(in ctx);
-                    return;
-                }
-
-                bool kinematicRotation = useKinematicRotationCorrection;
-
-                float snapAngle = effectiveHardSnapAngle;
-                bool hardSnapRotation = !kinematicRotation
-                                      && !rotationRecovery
-                                      && snapAngle >= 0
-                                      && _snap.acceptableRotationError >= 0
-                                      && rotationError > snapAngle;
-                if (hardSnapRotation)
-                {
-                    _correction.lastReason = "Hard (Rotation)";
-                    MoveBodyRotation(NormalizeQuaternion(worldTargetRot));
-                    SetAngularVelocity(_snap.resetAngularVelocityOnSnap ? Vector3.zero : worldTargetAngVel);
-                }
-
-                bool correctRotation = !rotationRecovery
-                                     && (kinematicRotation
-                                         || (!hardSnapRotation
-                                             && _snap.acceptableRotationError >= 0
-                                             && rotationError > _snap.acceptableRotationError));
-
-                _correction.lastReason = rotationRecovery
-                    ? "Rotation (Stall Recovery)"
-                    : hardSnapRotation
-                        ? (positionError > 0.001f ? "Hard (Rotation) + Position" : "Hard (Rotation)")
-                        : correctRotation
-                            ? kinematicRotation ? "Position+Rotation (Kinematic)" : "Position+Rotation"
-                            : positionError > 0.001f ? "Position" : "No";
-
-                ApplyCorrection(worldTargetPos, worldTargetRot, worldTargetLinVel, worldTargetAngVel, positionError, correctRotation);
-            }
+                ApplyDefaultCorrection(in ctx, rotationRecovery);
 
             ApplySettleServo(in ctx, rotationRecovery);
+        }
+
+        private void ApplyOverrideCorrection(in RigidbodyCorrectionData ctx, bool rotationRecovery)
+        {
+            bool snap = !rotationRecovery && _correction.settingsInstance.ShouldSnapRotation(in ctx);
+            if (snap)
+            {
+                _correction.lastReason = "Hard (Rotation)";
+                MoveBodyRotation(NormalizeQuaternion(ctx.targetRotation));
+                SetAngularVelocity(ctx.targetAngularVelocity);
+                _correction.settingsInstance.OnReset(in ctx);
+            }
+
+            _correction.settingsInstance.ApplyPositionCorrection(in ctx);
+
+            if (rotationRecovery)
+            {
+                _correction.lastReason = "Rotation (Stall Recovery)";
+                return;
+            }
+            if (snap)
+            {
+                if (ctx.positionError > 0.001f)
+                    _correction.lastReason = "Hard (Rotation) + Position";
+                return;
+            }
+
+            if (_correction.settingsInstance.ShouldCorrectRotation(in ctx))
+                _correction.settingsInstance.ApplyRotationCorrection(in ctx);
+
+            // A custom correction can change its own state when applied.
+            _correction.lastReason = _correction.settingsInstance.ShouldCorrectRotation(in ctx)
+                ? "Position+Rotation (Override)"
+                : ctx.positionError > 0.001f ? "Position (Override)" : "No";
+        }
+
+        private void ApplyDefaultCorrection(in RigidbodyCorrectionData ctx, bool rotationRecovery)
+        {
+            var (snap, correct) = ctx.SelectDefaultRotation(rotationRecovery);
+            if (snap)
+            {
+                _correction.lastReason = "Hard (Rotation)";
+                MoveBodyRotation(NormalizeQuaternion(ctx.targetRotation));
+                SetAngularVelocity(_snap.resetAngularVelocityOnSnap ? Vector3.zero : ctx.targetAngularVelocity);
+                if (ctx.positionError > 0.001f)
+                    _correction.lastReason = "Hard (Rotation) + Position";
+            }
+            else if (rotationRecovery)
+                _correction.lastReason = "Rotation (Stall Recovery)";
+            else if (correct)
+                _correction.lastReason = ctx.useKinematicRotation ? "Position+Rotation (Kinematic)" : "Position+Rotation";
+            else
+                _correction.lastReason = ctx.positionError > 0.001f ? "Position" : "No";
+
+            if (!CanApplyDynamicMotion())
+                return;
+
+            ApplyBodyPositionSpring(ctx.targetPosition, ctx.targetLinearVelocity, ctx.positionError,
+                ctx.positionStrength, ctx.correctionRange);
+            if (correct)
+                ApplyBodyRotationSpring(NormalizeQuaternion(ctx.targetRotation), ctx.targetAngularVelocity,
+                    ctx.rotationStrength, ctx.useKinematicRotation);
         }
 
         private bool IsRestingAtSettledTarget(in RigidbodyCorrectionData ctx)
@@ -760,6 +768,13 @@ namespace PurrNet
             if (!_correction.UpdateSettledSnap(IsStalledAtSettledTarget(in ctx), _recovery.stallRecoveryDelay))
                 return false;
 
+            ApplyTeleportCorrection(in ctx);
+            return true;
+        }
+
+        // Distance and stall recovery must notify listeners only after applying the pose and resetting the solver.
+        private void ApplyTeleportCorrection(in RigidbodyCorrectionData ctx)
+        {
             if (_correction.settingsInstance != null)
             {
                 _correction.settingsInstance.ApplyHardCorrection(in ctx);
@@ -771,7 +786,6 @@ namespace PurrNet
             }
 
             RaiseTeleportCorrection(in ctx);
-            return true;
         }
 
         private void ApplySettleServo(in RigidbodyCorrectionData ctx, bool rotationRecovery)
@@ -847,17 +861,6 @@ namespace PurrNet
             MoveBodyRotation(step);
             SetAngularVelocity(ctx.targetAngularVelocity);
             return true;
-        }
-
-        private void ApplyCorrection(Vector3 worldTargetPos, Quaternion worldTargetRot, Vector3 worldTargetLinVel, Vector3 worldTargetAngVel, float positionError, bool correctRotation)
-        {
-            if (!CanApplyDynamicMotion())
-                return;
-
-            ApplyBodyPositionSpring(worldTargetPos, worldTargetLinVel, positionError, _spring.positionStrength, _spring.correctionRange);
-
-            if (correctRotation)
-                ApplyBodyRotationSpring(NormalizeQuaternion(worldTargetRot), worldTargetAngVel, _spring.rotationStrength, useKinematicRotationCorrection);
         }
 
         /// <summary>

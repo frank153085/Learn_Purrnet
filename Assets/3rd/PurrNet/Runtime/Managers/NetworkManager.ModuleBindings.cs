@@ -75,7 +75,13 @@ namespace PurrNet
                 scenePlayers.onPlayerLeftScene += manager.OnPlayerLeftScene;
             }
 
-            public bool cleanupPending;
+            public bool cleanupPending { get; private set; }
+
+            // A client can be reserved by a disconnect listener. The server always
+            // queues its own teardown, even when both roles use the same transport.
+            public void OnDisconnected(bool preserveClient = false) => cleanupPending = _asServer || !preserveClient;
+
+            public void CancelCleanup() => cleanupPending = false;
 
             public ConnectionState GetConnectionState(ConnectionState transportState) =>
                 cleanupPending && transportState == ConnectionState.Disconnected
@@ -114,6 +120,11 @@ namespace PurrNet
                 // Ordinary teardown drops the scene references without rebinding
                 // their events and keeps both broadcasters until the next start.
                 scenePlayers = null;
+                ClearSessionReferences();
+            }
+
+            private void ClearSessionReferences()
+            {
                 scenes = null;
                 rpc = null;
                 lod = null;
@@ -156,10 +167,7 @@ namespace PurrNet
                 // Tick, player and scene player handlers have already moved to the server.
                 broadcast = null;
                 playersBroadcast = null;
-                scenes = null;
-                delta = null;
-                rpc = null;
-                lod = null;
+                ClearSessionReferences();
                 cleanupPending = false;
             }
         }
