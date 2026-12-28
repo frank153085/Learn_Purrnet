@@ -160,12 +160,13 @@ namespace PurrNet.Modules
             _asServer = asServer;
             _playersManager = playersManager;
             _parentChanges = new ParentChanges(this);
-            _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid));
+            _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid),
+                (player, nid) => onObserverAdded?.Invoke(player, nid));
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
                 () => _prototypeCache.Clear(), KickFailedPlayer);
             _pendingSpawns = new PendingSpawnQueue(FinishRemoteSpawn, ApplyBufferedDespawn);
             _completions = new SpawnCompletionQueue(sceneId, playersManager, CompleteLocalSpawn);
-            _asyncObservers = new AsyncObserverTracker(_completions, OnAsyncObserverAdded,
+            _asyncObservers = new AsyncObserverTracker(_completions, (player, nid) => _observerEvents.Add(player, nid, false),
                 SendAsyncObserverState, (player, root) => SendDespawnPacket(player, root, false),
                 EvaluateVisibility, id => TryGetIdentity(id, out var identity) ? identity : null);
             _asyncSpawns = new AsyncSpawnCoordinator(this, sceneId, _registry, _pendingSpawns);
@@ -566,8 +567,6 @@ namespace PurrNet.Modules
                     var nid = list[i];
                     if (!nid || !nid.isSpawned) continue;
                     if (!nid.IsObserver(spawner)) continue;
-                    onObserverAdded?.Invoke(spawner, nid);
-                    nid.TriggerOnPreObserverAdded(spawner, true);
                     _observerEvents.Add(spawner, nid, true);
                 }
 
@@ -1283,13 +1282,6 @@ namespace PurrNet.Modules
             _asyncObservers.ReceiveReady(player, RestoreTarget(data.packetIdx, player), data.success);
         }
 
-        private void OnAsyncObserverAdded(PlayerID player, NetworkIdentity identity)
-        {
-            onObserverAdded?.Invoke(player, identity);
-            identity.TriggerOnPreObserverAdded(player, false);
-            _observerEvents.Add(player, identity, false);
-        }
-
         private void SendAsyncObserverState(PlayerID player, List<NetworkIdentity> identities)
         {
             for (var i = 0; i < identities.Count; i++)
@@ -1452,12 +1444,7 @@ namespace PurrNet.Modules
                     }
 
                     for (var i = 0; i < spawned.Count; i++)
-                    {
-                        var nid = spawned[i];
-                        onObserverAdded?.Invoke(player, nid);
-                        nid.TriggerOnPreObserverAdded(player, false);
-                        _observerEvents.Add(player, nid, false);
-                    }
+                        _observerEvents.Add(player, spawned[i], false);
                 }
             }
             finally
@@ -1470,8 +1457,6 @@ namespace PurrNet.Modules
         {
             if (isObserver)
             {
-                onObserverAdded?.Invoke(player, identity);
-                identity.TriggerOnPreObserverAdded(player, false);
                 _observerEvents.Add(player, identity, false);
                 return;
             }
@@ -2321,11 +2306,7 @@ namespace PurrNet.Modules
                 onSentSpawnPacket?.Invoke(playerId, _sceneId, identity.id.Value);
 
                 if (identity.TryAddObserver(playerId))
-                {
-                    onObserverAdded?.Invoke(playerId, identity);
-                    identity.TriggerOnPreObserverAdded(playerId, false);
                     _observerEvents.Add(playerId, identity, false);
-                }
 
                 identity.TriggerSpawnEvent(false);
                 if (!identity || !identity.IsSpawned(false)) continue;

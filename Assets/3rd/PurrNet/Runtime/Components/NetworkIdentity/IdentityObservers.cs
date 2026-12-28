@@ -7,10 +7,10 @@ namespace PurrNet
     [DontPack]
     internal struct IdentityObservers
     {
-        // NetworkIdentity updates these two collections together with its observer version.
-        // Spawns check membership on the hot path but send in insertion order.
-        public readonly List<PlayerID> active;
-        public readonly HashSet<PlayerID> members;
+        // Membership checks are hot, but the wire order is insertion order.
+        // Only changes to this active view invalidate cached recipient lists.
+        private readonly List<PlayerID> _active;
+        private readonly HashSet<PlayerID> _members;
         private List<PlayerID> _pending;
         private List<PlayerID> _muted;
 
@@ -19,20 +19,48 @@ namespace PurrNet
 
         public IdentityObservers(int capacity)
         {
-            active = new List<PlayerID>(capacity);
-            members = new HashSet<PlayerID>();
+            _active = new List<PlayerID>(capacity);
+            _members = new HashSet<PlayerID>();
+            version = 0;
             _pending = null;
             _muted = null;
             whitelist = new PurrHashSet<PlayerID>();
             blacklist = new PurrHashSet<PlayerID>();
         }
 
-        public List<PlayerID> pending => _pending;
+        public int version { get; private set; }
+        public IReadOnlyList<PlayerID> active => _active;
+        public IReadOnlyList<PlayerID> pending => _pending;
+        public bool Contains(PlayerID player) => _members.Contains(player);
+        public bool ContainsOrPending(PlayerID player) => Contains(player) || _pending?.Contains(player) == true;
 
-        public void AddPending(PlayerID player)
+        public bool TryActivate(PlayerID player, bool fromPending, int reserve)
         {
-            _pending ??= ListPool<PlayerID>.Instantiate();
-            _pending.Add(player);
+            if (fromPending ? !TryRemovePending(player) : _pending?.Contains(player) == true)
+                return false;
+            if (!_members.Add(player))
+                return false;
+
+            if (_active.Capacity < reserve)
+                _active.Capacity = reserve;
+            _active.Add(player);
+            version++;
+            return true;
+        }
+
+        public bool TryDeactivate(PlayerID player, bool moveToPending)
+        {
+            if (!_members.Remove(player))
+                return false;
+
+            _active.Remove(player);
+            if (moveToPending)
+            {
+                _pending ??= ListPool<PlayerID>.Instantiate();
+                _pending.Add(player);
+            }
+            version++;
+            return true;
         }
 
         public bool TryRemovePending(PlayerID player)
@@ -55,10 +83,10 @@ namespace PurrNet
             ListPool<PlayerID>.Destroy(cached);
         }
 
-        public void Clear(ref int version)
+        public void Clear()
         {
-            active.Clear();
-            members.Clear();
+            _active.Clear();
+            _members.Clear();
             version++;
             ReleasePending();
         }

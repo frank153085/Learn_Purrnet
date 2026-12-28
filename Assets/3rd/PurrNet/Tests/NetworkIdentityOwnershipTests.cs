@@ -147,6 +147,43 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator NestedReceivedTransferOnlyAdmitsTheFinalOwner()
+        {
+            BindHost();
+            var local = _manager.localPlayer;
+            var server = new SceneOwnership(true);
+            var visibility = new OwnerVisibilityProbe();
+            _root.RegisterModuleInternal("visibility", nameof(OwnerVisibilityProbe), visibility, true);
+            _root.TryAddObserver(local);
+            _root.TryAddObserver(Remote);
+            var replacement = new OwnershipChange { player = Remote, isAdding = true };
+            var committed = new List<PlayerID>();
+            _root.onChange = (_, next, _) =>
+            {
+                if (server.TryGetOwner(_root, out var current))
+                    committed.Add(current);
+                if (next == local)
+                    server.ApplyReceivedChange(_root, replacement);
+            };
+
+            server.ApplyReceivedChange(_root, new OwnershipChange { player = local, isAdding = true });
+            server.ApplyReceivedChange(_root, replacement);
+            CollectionAssert.AreEqual(new[] { local, Remote }, committed);
+            CollectionAssert.AreEqual(new[] { Remote }, visibility.added);
+            Assert.AreEqual(Remote, _root.owner);
+            Assert.IsEmpty(server.TryGetOwnedObjects(local));
+            CollectionAssert.AreEqual(new[] { RootId }, server.TryGetOwnedObjects(Remote));
+            yield break;
+        }
+
+        private sealed class OwnerVisibilityProbe : NetworkModule
+        {
+            public override bool ownerOnly => true;
+            internal readonly List<PlayerID> added = new();
+            public override void OnObserverAdded(PlayerID player) => added.Add(player);
+        }
+
+        [UnityTest]
         public IEnumerator SceneOwnershipKeepsBothIndexesAndRolesIndependent()
         {
             var server = new SceneOwnership(true);

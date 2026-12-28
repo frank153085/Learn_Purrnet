@@ -17,6 +17,7 @@ namespace PurrNet.Modules
             public bool isSpawner;
         }
 
+        private readonly ObserverAction _onAdded;
         private readonly ObserverAction _notify;
         private readonly List<Entry> _items = new();
         // Most despawning identities have no pending callbacks. Avoid a scan per observer.
@@ -63,16 +64,24 @@ namespace PurrNet.Modules
             }
         }
 
-        public ObserverEventBatch(ObserverAction notify)
+        public ObserverEventBatch(ObserverAction notify, ObserverAction onAdded = null)
         {
             _notify = notify;
+            _onAdded = onAdded;
         }
 
         public void Add(PlayerID player, NetworkIdentity nid, bool isSpawner)
         {
+            // Removal during either callback invalidates this admission, even if the same
+            // identity and player are admitted again before the callback returns.
+            using var admission = new Delivery(this);
+            _onAdded?.Invoke(player, nid);
+            if (admission.Cancelled(nid, player)) return;
+            nid.TriggerOnPreObserverAdded(player, isSpawner);
+            if (admission.Cancelled(nid, player)) return;
+
             _items.Add(new Entry { player = player, nid = nid, isSpawner = isSpawner });
-            if (nid is not null)
-                _counts[nid] = _counts.TryGetValue(nid, out var n) ? n + 1 : 1;
+            _counts[nid] = _counts.TryGetValue(nid, out var n) ? n + 1 : 1;
         }
 
         public void Remove(PlayerID player, NetworkIdentity nid)

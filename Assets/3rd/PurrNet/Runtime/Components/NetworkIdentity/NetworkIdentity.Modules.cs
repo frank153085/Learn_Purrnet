@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using PurrNet.Logging;
 using PurrNet.Modules;
+using UnityEngine;
 
 namespace PurrNet
 {
@@ -78,6 +79,60 @@ namespace PurrNet
 
             module = _slots[moduleId];
             return module != null;
+        }
+
+        // Mark recipients at admission, before pre-add callbacks can write to any module.
+        public void BeginObserverSnapshots(PlayerID player, bool ownershipChange = false)
+        {
+            foreach (var module in registered)
+                if (module.awaitingSnapshot is { } snapshots && (!ownershipChange || module.ownerOnly))
+                    snapshots.Add(player, ownershipChange);
+        }
+
+        public void CancelObserverSnapshots(PlayerID player)
+        {
+            foreach (var module in registered)
+                module.awaitingSnapshot?.Remove(player);
+        }
+
+        public void NotifyOwnerChanged(PlayerID? previous, PlayerID? next, bool asServer, bool isSpawner)
+        {
+            for (int i = 0; i < registered.Count; i++)
+            {
+                try { registered[i].OnOwnerChanged(previous, next, asServer); }
+                catch (Exception e) { Debug.LogException(e); }
+                try { registered[i].OnOwnerChanged(previous, next, isSpawner, asServer); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+
+            // All ownership callbacks precede the owner-only visibility changes.
+            if (asServer && !isSpawner)
+                for (int i = 0; i < registered.Count; i++)
+                    if (registered[i].ownerOnly)
+                        UpdateOwnerVisibility(registered[i], previous, next);
+        }
+
+        private static void UpdateOwnerVisibility(NetworkModule module, PlayerID? previous, PlayerID? next)
+        {
+            var identity = module.parent;
+            if (previous.HasValue && identity.IsObserver(previous.Value) && identity.GetOwner(true) != previous)
+            {
+                try { module.OnObserverRemoved(previous.Value); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+
+            // A callback can change owner again or remove the observer. Admission already
+            // promises the current value when transfer happens inside OnObserverAdded.
+            if (!next.HasValue || identity.GetOwner(true) != next || !identity.IsObserver(next.Value) ||
+                module.awaitingSnapshot?.HasAdmissionSnapshot(next.Value) == true)
+                return;
+
+            try
+            {
+                module.OnObserverAdded(next.Value);
+                module.OnObserverAdded(next.Value, false);
+            }
+            catch (Exception e) { Debug.LogException(e); }
         }
 
         public string DescribeMissing(NetworkIdentity identity, int moduleId, bool asServer)

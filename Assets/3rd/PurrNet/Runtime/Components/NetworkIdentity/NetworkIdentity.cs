@@ -311,7 +311,7 @@ namespace PurrNet
 
         public bool isClient => isSpawned && networkManager.isClient;
 
-        public bool isClientAndObserving => isClient && _observerState.members.Contains(localPlayerForced);
+        public bool isClientAndObserving => isClient && IsObserver(localPlayerForced);
 
         public bool isHost => isSpawned && networkManager.isHost;
 
@@ -432,16 +432,15 @@ namespace PurrNet
         public IReadOnlyList<PlayerID> observers => _observerState.active;
 
         /// <summary>Goes up whenever <see cref="observers"/> changes.</summary>
-        internal int observersVersion;
+        internal int observersVersion => _observerState.version;
 
-        internal IReadOnlyList<PlayerID> pendingObservers =>
-            _observerState.pending != null ? _observerState.pending : Array.Empty<PlayerID>();
+        internal IReadOnlyList<PlayerID> pendingObservers => _observerState.pending ?? Array.Empty<PlayerID>();
 
         internal bool hasPendingObservers => _observerState.pending is { Count: > 0 };
 
         internal bool pendingObserverStorageAllocated => _observerState.pending != null;
 
-        public bool IsObserver(PlayerID player) => _observerState.members.Contains(player);
+        public bool IsObserver(PlayerID player) => _observerState.Contains(player);
 
         internal bool TryGetSendTarget(PlayerID observer, bool skipOwner, out PlayerID target)
         {
@@ -456,8 +455,7 @@ namespace PurrNet
             return !skipOwner || observer != owner;
         }
 
-        internal bool IsObserverOrPending(PlayerID player) =>
-            _observerState.members.Contains(player) || _observerState.pending?.Contains(player) == true;
+        internal bool IsObserverOrPending(PlayerID player) => _observerState.ContainsOrPending(player);
 
         [UsedByIL, UsedImplicitly]
         public virtual void OnReceivedRpc(int id, RPCPacket packet, RPCInfo info, bool asServer) { }
@@ -1256,9 +1254,8 @@ namespace PurrNet
         internal void TriggerOnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer, bool isSpawner)
         {
             RecacheHasConnectedOwner();
-            bool transfer = asServer && !isSpawner;
-            if (transfer && newOwner.HasValue && IsObserver(newOwner.Value))
-                BeginObserverSnapshots(newOwner.Value, ownershipChange: true);
+            if (asServer && !isSpawner && newOwner.HasValue && IsObserver(newOwner.Value))
+                _moduleRegistry.BeginObserverSnapshots(newOwner.Value, ownershipChange: true);
 
             try
             {
@@ -1278,67 +1275,7 @@ namespace PurrNet
                 Debug.LogException(e);
             }
 
-            for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-            {
-                try
-                {
-                    _moduleRegistry.registered[i].OnOwnerChanged(oldOwner, newOwner, asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-
-                try
-                {
-                    _moduleRegistry.registered[i].OnOwnerChanged(oldOwner, newOwner, isSpawner, asServer);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-
-            // ownerOnly modules scope visibility by ownership, but the identity observer set doesn't
-            // change on transfer, so no add/remove fires. Emulate it so their catch-up logic runs.
-            if (transfer)
-            {
-                for (int i = 0; i < _moduleRegistry.registered.Count; i++)
-                {
-                    var module = _moduleRegistry.registered[i];
-
-                    if (!module.ownerOnly)
-                        continue;
-
-                    if (oldOwner.HasValue && IsObserver(oldOwner.Value))
-                    {
-                        try
-                        {
-                            module.OnObserverRemoved(oldOwner.Value);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogException(e);
-                        }
-                    }
-
-                    if (newOwner.HasValue && IsObserver(newOwner.Value))
-                    {
-                        // Giving ownership inside OnObserverAdded must not send two snapshots.
-                        if (module.awaitingSnapshot?.HasAdmissionSnapshot(newOwner.Value) == true)
-                            continue;
-                        try
-                        {
-                            module.OnObserverAdded(newOwner.Value);
-                            module.OnObserverAdded(newOwner.Value, false);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogException(e);
-                        }
-                    }
-                }
-            }
+            _moduleRegistry.NotifyOwnerChanged(oldOwner, newOwner, asServer, isSpawner);
         }
 
         internal void TriggerOnOwnerDisconnected(PlayerID ownerId)
@@ -1579,7 +1516,7 @@ namespace PurrNet
             }
         }
 
-        internal void ClearObservers() => _observerState.Clear(ref observersVersion);
+        internal void ClearObservers() => _observerState.Clear();
 
         public void SetID(NetworkID networkID)
         {

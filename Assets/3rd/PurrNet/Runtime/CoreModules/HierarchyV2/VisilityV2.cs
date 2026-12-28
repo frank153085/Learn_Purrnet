@@ -332,23 +332,42 @@ namespace PurrNet.Modules
             }
         }
 
-        /// <summary>
-        /// Evaluate visibility of the object.
-        /// Also adds/removes observers based on the visibility.
-        /// </summary>
+        internal enum Admission { Remove, Wait, Allow }
+
+        private Admission DecideAdmission(PlayerID player, NetworkIdentity identity, ref NetworkVisibilityRuleSet rules)
+        {
+            // Explicit lists bypass rule inheritance. The whitelist takes precedence.
+            if (!identity.whitelist.Contains(player))
+            {
+                if (identity.blacklist.Contains(player))
+                    return Admission.Remove;
+                var rule = identity.GetOverrideOrDefault(rules);
+                if (rule && rule.childrenInherit)
+                    rules = rule;
+                if (rule && identity.owner != player && !rule.CanSee(player, identity))
+                    return Admission.Remove;
+            }
+
+            // Even a whitelisted owner must load the prefab before receiving its children.
+            return ShouldAddObserver(player, identity) ? Admission.Allow : Admission.Wait;
+        }
+
+        // Waiting blocks this branch without cancelling an active or pending relationship.
+        internal static sbyte ApplyAdmission(PlayerID player, NetworkIdentity identity, Admission decision)
+        {
+            switch (decision)
+            {
+                case Admission.Allow when identity.TryAddObserver(player): return 1;
+                case Admission.Remove when identity.TryRemoveObserver(player): return -1;
+                default: return 0;
+            }
+        }
+
         private bool Evaluate(PlayerID player, NetworkIdentity[] identities,
             ref NetworkVisibilityRuleSet rules, bool isParentVisible, out bool fullyChanged)
         {
             using var marker = _evaluateMarker.Auto();
             fullyChanged = false;
-
-            if (!isParentVisible)
-            {
-                for (var i = 0; i < identities.Length; i++)
-                    if (identities[i] && identities[i].TryRemoveObserver(player))
-                        fullyChanged = true;
-                return false;
-            }
 
             bool isAnyVisible = false;
             bool added = false;
@@ -362,52 +381,32 @@ namespace PurrNet.Modules
                 if (!identity)
                     continue;
 
-                // Explicit lists bypass rule inheritance. The whitelist takes precedence.
-                bool visible = identity.whitelist.Contains(player);
-                if (!visible && !identity.blacklist.Contains(player))
-                {
-                    var rule = identity.GetOverrideOrDefault(rules);
-                    if (rule && rule.childrenInherit)
-                        rules = rule;
-                    visible = !rule || identity.owner == player || rule.CanSee(player, identity);
-                }
-
-                if (!visible)
-                {
-                    if (identity.TryRemoveObserver(player))
-                    {
-                        removed = true;
-                        changes[i] = -1;
-                    }
-                    continue;
-                }
-
-                // Even a whitelisted owner must load the prefab before receiving its children.
-                if (!ShouldAddObserver(player, identity))
-                    continue;
-
-                isAnyVisible = true;
-                if (identity.TryAddObserver(player))
-                {
-                    added = true;
-                    changes[i] = 1;
-                }
+                var decision = isParentVisible ? DecideAdmission(player, identity, ref rules) : Admission.Remove;
+                isAnyVisible |= decision == Admission.Allow;
+                changes[i] = ApplyAdmission(player, identity, decision);
+                added |= changes[i] > 0;
+                removed |= changes[i] < 0;
             }
 
             if (!added && !removed)
                 return isAnyVisible;
 
-            bool stayedVisible = added && removed;
+            fullyChanged = !isParentVisible || (!(added && removed) && !HasUnchangedObserver(player, identities, changes));
+            if (!fullyChanged)
+                NotifySiblingChanges(player, identities, changes);
+            return isAnyVisible;
+        }
 
-            for (var i = 0; !stayedVisible && i < changes.Length; i++)
-                stayedVisible = changes[i] == 0 && identities[i] && identities[i].IsObserverOrPending(player);
+        private static bool HasUnchangedObserver(PlayerID player, NetworkIdentity[] identities, ReadOnlySpan<sbyte> changes)
+        {
+            for (var i = 0; i < changes.Length; i++)
+                if (changes[i] == 0 && identities[i] && identities[i].IsObserverOrPending(player))
+                    return true;
+            return false;
+        }
 
-            if (!stayedVisible)
-            {
-                fullyChanged = true;
-                return isAnyVisible;
-            }
-
+        private void NotifySiblingChanges(PlayerID player, NetworkIdentity[] identities, ReadOnlySpan<sbyte> changes)
+        {
             for (var i = 0; i < changes.Length; i++)
             {
                 if (changes[i] == 0)
@@ -416,8 +415,6 @@ namespace PurrNet.Modules
                 identities[i].SetMutedObserver(player, changes[i] < 0);
                 observerChanged?.Invoke(player, identities[i], changes[i] > 0);
             }
-
-            return isAnyVisible;
         }
 
         private bool ShouldAddObserver(PlayerID player, NetworkIdentity identity)

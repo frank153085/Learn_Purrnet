@@ -65,6 +65,20 @@ namespace PurrNet.Modules
             return _owners.TryGetValue(id.id.Value, out player);
         }
 
+        // Received changes notify immediately after both ownership indices and the role agree.
+        // Local batch assignments intentionally defer notifications until the batch is complete.
+        public void ApplyReceivedChange(NetworkIdentity identity, OwnershipChange change)
+        {
+            var previous = identity.GetOwner(_asServer);
+            if (change.isAdding)
+            {
+                if (GiveOwnership(identity, change.player) && previous != change.player)
+                    identity.TriggerOnOwnerChanged(previous, change.player, _asServer, change.isSpawner);
+            }
+            else if (RemoveOwnership(identity))
+                identity.TriggerOnOwnerChanged(previous, null, _asServer, false);
+        }
+
         public bool GiveOwnership(NetworkIdentity identity, PlayerID player)
         {
             if (identity.id == null)

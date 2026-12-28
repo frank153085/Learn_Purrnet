@@ -448,23 +448,16 @@ namespace PurrNet.Modules
             var accepted = 0;
             using var rejected = asServer ? DisposableList<NetworkID>.Create() : default;
 
-            _inClientChange = asServer;
-            _clientChangeDenialLogged = false;
-
-            try
+            // An ownership callback can synchronously process another request.
+            // Each packet has its own diagnostic budget, including nested packets.
+            bool denialLogged = false;
+            for (var j = 0; j < idCount; j++)
             {
-                for (var j = 0; j < idCount; j++)
-                {
-                    var id = change.identities[j];
-                    if (HandleOwnershipChange(player, change, id, true, asServer))
-                        change.identities[accepted++] = id;
-                    else if (asServer)
-                        rejected.Add(id);
-                }
-            }
-            finally
-            {
-                _inClientChange = false;
+                var id = change.identities[j];
+                if (HandleOwnershipChange(player, change, id, true, asServer, ref denialLogged))
+                    change.identities[accepted++] = id;
+                else if (asServer)
+                    rejected.Add(id);
             }
 
             change.identities.RemoveRange(accepted, idCount - accepted);
@@ -880,34 +873,40 @@ namespace PurrNet.Modules
 
         private void HandleOwnershipBatch(SceneID scene, OwnershipInfo change, bool addToPending)
         {
+            bool denialLogged = false;
             HandleOwnershipChange(default, new OwnershipChange
             {
                 sceneId = scene,
                 player = change.player,
                 isAdding = true
-            }, change.identity, addToPending, false);
+            }, change.identity, addToPending, false, ref denialLogged);
         }
 
-        private bool _inClientChange;
-        private bool _clientChangeDenialLogged;
-
-        private bool ShouldLogDenial()
+        private bool AuthorizeClientChange(NetworkIdentity identity, PlayerID actor, OwnershipChange change,
+            ref bool denialLogged)
         {
-            if (!_inClientChange)
+            bool transfer = identity.HasOwner(_asServer);
+            bool allowed = transfer
+                ? identity.HasTransferOwnershipAuthority(actor, false)
+                : identity.HasGiveOwnershipAuthority(false);
+            if (allowed && (change.isAdding || identity.HasRemoveOwnershipAuthority(actor, false)))
                 return true;
 
-            if (_clientChangeDenialLogged)
-                return false;
-
-            _clientChangeDenialLogged = true;
-            return true;
+            if (!denialLogged)
+            {
+                denialLogged = true;
+                string verb = change.isAdding ? "give" : "remove";
+                if (transfer && !allowed) verb += " (transfer)";
+                PurrLogger.LogError(
+                    $"Failed to {verb} ownership of '{identity.gameObject.name}' to {change.player} because of missing authority.",
+                    identity);
+            }
+            return false;
         }
 
         private bool HandleOwnershipChange(PlayerID actor, OwnershipChange change, NetworkID id, bool addToPending,
-            bool fromClient)
+            bool fromClient, ref bool denialLogged)
         {
-            string verb = change.isAdding ? "give" : "remove";
-
             if (fromClient && (!_playersManager.IsValidPlayer(actor) ||
                                !_scenePlayers.IsPlayerInScene(actor, change.sceneId)))
                 return false;
@@ -929,53 +928,13 @@ namespace PurrNet.Modules
                 return false;
             }
 
-            if (fromClient && identity.HasOwner(_asServer))
-            {
-                if (!identity.HasTransferOwnershipAuthority(actor, false))
-                {
-                    if (ShouldLogDenial())
-                        PurrLogger.LogError(
-                        $"Failed to {verb} (transfer) ownership of '{identity.gameObject.name}' to {change.player} because of missing authority.",
-                        identity);
-                    return false;
-                }
-            }
-            else if (fromClient && !identity.HasGiveOwnershipAuthority(false))
-            {
-                if (ShouldLogDenial())
-                    PurrLogger.LogError(
-                    $"Failed to {verb} ownership of '{identity.gameObject.name}' to {change.player} because of missing authority.",
-                    identity);
+            if (fromClient && !AuthorizeClientChange(identity, actor, change, ref denialLogged))
                 return false;
-            }
-
-            if (fromClient && !change.isAdding && !identity.HasRemoveOwnershipAuthority(actor, false))
-            {
-                if (ShouldLogDenial())
-                    PurrLogger.LogError(
-                    $"Failed to remove ownership of '{identity.gameObject.name}' to {change.player} because of missing authority.",
-                    identity);
-                return false;
-            }
 
             if (addToPending)
                 _pendingOwnership.Remove(change.sceneId, id);
 
-            var oldOwner = identity.GetOwner(_asServer);
-
-            if (change.isAdding)
-            {
-                if (module.GiveOwnership(identity, change.player) && oldOwner != change.player)
-                    identity.TriggerOnOwnerChanged(oldOwner, change.player, _asServer, change.isSpawner);
-            }
-            else
-            {
-                if (module.RemoveOwnership(identity))
-                {
-                    identity.TriggerOnOwnerChanged(oldOwner, null, _asServer, false);
-                }
-            }
-
+            module.ApplyReceivedChange(identity, change);
             return true;
         }
 
@@ -1007,7 +966,8 @@ namespace PurrNet.Modules
 
         private void ApplyPendingOwnership(PlayerID actor, OwnershipChange change, NetworkID id, bool fromClient)
         {
-            if (!HandleOwnershipChange(actor, change, id, false, fromClient) || !_asServer)
+            bool denialLogged = false;
+            if (!HandleOwnershipChange(actor, change, id, false, fromClient, ref denialLogged) || !_asServer)
                 return;
 
             using var identities = DisposableList<NetworkID>.Create(1);

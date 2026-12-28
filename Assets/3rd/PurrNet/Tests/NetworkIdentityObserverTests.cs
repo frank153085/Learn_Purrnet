@@ -28,6 +28,41 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void MembershipOwnsOrderingAndVersionAcrossAPendingTransition()
+        {
+            var observers = new IdentityObservers(1);
+            var active = observers.active;
+            Assert.IsTrue(observers.TryActivate(A, false, 4));
+            Assert.IsTrue(observers.TryActivate(B, false, 0));
+            Assert.IsFalse(observers.TryActivate(B, false, 0));
+            Assert.IsTrue(observers.TryDeactivate(A, true));
+            Assert.IsTrue(observers.ContainsOrPending(A));
+            Assert.IsFalse(observers.Contains(A));
+            Assert.IsFalse(observers.TryActivate(A, false, 0));
+            Assert.IsTrue(observers.TryActivate(A, true, 0));
+            Assert.IsFalse(observers.TryActivate(A, true, 0));
+            Assert.IsNull(observers.pending);
+            CollectionAssert.AreEqual(new[] { B, A }, active);
+            Assert.AreEqual(4, observers.version);
+        }
+
+        [Test]
+        public void WaitingForAssetsLeavesBothActiveAndPendingRelationshipsUntouched()
+        {
+            Assert.AreEqual(1, Modules.VisilityV2.ApplyAdmission(A, _identity, Modules.VisilityV2.Admission.Allow));
+            _identity.TryAddObserver(B);
+            _identity.TryMoveObserverToPending(B);
+            int version = _identity.observersVersion;
+            foreach (var player in new[] { A, B, C })
+                Assert.AreEqual(0, Modules.VisilityV2.ApplyAdmission(player, _identity, Modules.VisilityV2.Admission.Wait));
+            Assert.AreEqual(version, _identity.observersVersion);
+            CollectionAssert.AreEqual(new[] { A }, _identity.observers);
+            CollectionAssert.AreEqual(new[] { B }, _identity.pendingObservers);
+            Assert.AreEqual(-1, Modules.VisilityV2.ApplyAdmission(B, _identity, Modules.VisilityV2.Admission.Remove));
+            Assert.IsFalse(_identity.hasPendingObservers);
+        }
+
+        [Test]
         public void PendingPlayerIsExcludedFromSendsAndPromotedAtTheEnd()
         {
             var active = _identity.observers;
@@ -157,9 +192,7 @@ namespace PurrNet.Tests
             observers.whitelist.Add(A);
             observers.blacklist.Add(A);
             observers.SetMuted(B, true);
-            int version = 0;
-
-            observers.Clear(ref version);
+            observers.Clear();
             Assert.IsTrue(observers.whitelist.Contains(A));
             Assert.IsTrue(observers.blacklist.Contains(A));
 
@@ -167,7 +200,7 @@ namespace PurrNet.Tests
             Assert.IsEmpty(observers.whitelist);
             Assert.IsEmpty(observers.blacklist);
             Assert.IsFalse(observers.TryRemoveMuted(B));
-            Assert.AreEqual(1, version);
+            Assert.AreEqual(1, observers.version);
         }
 
         [Test]

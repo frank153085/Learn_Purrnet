@@ -41,6 +41,25 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void ReadmissionInsideAddedCallbackQueuesOnlyTheNewRelationship()
+        {
+            var first = new PlayerID(1, false);
+            var replacement = false;
+            _batch = new ObserverEventBatch((_, _) => _events.Add("late"), (player, nid) =>
+            {
+                _events.Add("admit");
+                if (replacement) return;
+                replacement = true;
+                _batch.Remove(player, nid);
+                _batch.Add(player, nid, false);
+            });
+            _batch.Add(first, _a, true);
+            CollectionAssert.AreEqual(new[] { "admit", "admit" }, _events);
+            _batch.Flush();
+            CollectionAssert.AreEqual(new[] { "admit", "admit", "A1", "late" }, _events);
+        }
+
+        [Test]
         public void GroupsByIdentityAndSpawnerInFirstSeenOrder()
         {
             _batch.Add(new PlayerID(1, false), _a, false);
