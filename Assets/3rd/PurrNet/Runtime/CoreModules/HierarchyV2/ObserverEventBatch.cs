@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using PurrNet.Pooling;
 using Unity.Profiling;
@@ -22,6 +23,45 @@ namespace PurrNet.Modules
         private readonly Dictionary<NetworkIdentity, int> _counts = new();
         private readonly Dictionary<(NetworkIdentity nid, bool isSpawner), List<PlayerID>> _observerBatches = new();
         private readonly List<(NetworkIdentity nid, bool isSpawner)> _observerBatchOrder = new();
+        private readonly List<(NetworkIdentity nid, PlayerID? player)> _cancelled = new();
+        private int _dispatchDepth;
+        private bool _flushing;
+
+        // Removing an observer must also cancel the undelivered part of each active
+        // snapshot. A nested drain starts after earlier cancellations, so a new
+        // registration of the same object/player can be notified independently.
+        [DontPack]
+        internal readonly struct Delivery : IDisposable
+        {
+            private readonly ObserverEventBatch _owner;
+            private readonly int _start;
+
+            public Delivery(ObserverEventBatch owner)
+            {
+                _owner = owner;
+                _start = owner._cancelled.Count;
+                ++owner._dispatchDepth;
+            }
+
+            public bool Cancelled(NetworkIdentity identity, PlayerID player)
+            {
+                if (_owner == null) return false;
+                if (!identity || !identity.isSpawned) return true;
+                for (int i = _start; i < _owner._cancelled.Count; ++i)
+                {
+                    var removed = _owner._cancelled[i];
+                    if (ReferenceEquals(removed.nid, identity) && (!removed.player.HasValue || removed.player == player))
+                        return true;
+                }
+                return false;
+            }
+
+            public void Dispose()
+            {
+                if (--_owner._dispatchDepth == 0)
+                    _owner._cancelled.Clear();
+            }
+        }
 
         public ObserverEventBatch(ObserverAction notify)
         {
@@ -37,6 +77,7 @@ namespace PurrNet.Modules
 
         public void Remove(PlayerID player, NetworkIdentity nid)
         {
+            if (_dispatchDepth > 0) _cancelled.Add((nid, player));
             if (nid is null || !_counts.ContainsKey(nid))
                 return;
 
@@ -49,6 +90,7 @@ namespace PurrNet.Modules
 
         public void Remove(NetworkIdentity nid)
         {
+            if (_dispatchDepth > 0) _cancelled.Add((nid, null));
             if (nid is null || !_counts.ContainsKey(nid))
                 return;
 
@@ -81,19 +123,31 @@ namespace PurrNet.Modules
         // Remote spawns must finish their own callbacks immediately, in queue order.
         public void DrainFor(DisposableList<NetworkIdentity> list)
         {
-            for (int i = 0; i < _items.Count; i++)
-            {
-                var entry = _items[i];
-                if (!ListContainsNid(list, entry.nid)) continue;
-                if (!entry.nid || !entry.nid.isSpawned) continue;
-                entry.nid.TriggerOnObserverAdded(entry.player, entry.isSpawner);
-                _notify.Invoke(entry.player, entry.nid);
-            }
+            if (_items.Count == 0) return;
+            using var selected = DisposableList<Entry>.Create();
             for (int i = _items.Count - 1; i >= 0; i--)
             {
-                if (ListContainsNid(list, _items[i].nid))
-                    RemoveAt(i);
+                if (!ListContainsNid(list, _items[i].nid)) continue;
+                selected.Add(_items[i]);
+                RemoveAt(i);
             }
+            using var delivery = new Delivery(this);
+            for (int i = selected.Count - 1; i >= 0; --i)
+                Deliver(selected[i], delivery);
+        }
+
+        private void Deliver(Entry entry, Delivery delivery)
+        {
+            if (delivery.Cancelled(entry.nid, entry.player)) return;
+            entry.nid.TriggerOnObserverAdded(entry.player, entry.isSpawner, delivery);
+            Notify(entry.player, entry.nid, delivery);
+        }
+
+        private void Notify(PlayerID player, NetworkIdentity nid, Delivery delivery)
+        {
+            if (delivery.Cancelled(nid, player)) return;
+            try { _notify.Invoke(player, nid); }
+            catch (Exception exception) { UnityEngine.Debug.LogException(exception); }
         }
 
         private static bool ListContainsNid(DisposableList<NetworkIdentity> list, NetworkIdentity target)
@@ -107,18 +161,32 @@ namespace PurrNet.Modules
         {
             using var _ = _lateObserversMarker.Auto();
             int count = _items.Count;
-            if (count == 0)
+            if (count == 0 || _flushing)
                 return;
 
+            _flushing = true;
+            using var delivery = new Delivery(this);
+            try
+            {
+                FlushSnapshot(count, delivery);
+            }
+            finally
+            {
+                foreach (var key in _observerBatchOrder)
+                    ListPool<PlayerID>.Destroy(_observerBatches[key]);
+                _observerBatches.Clear();
+                _observerBatchOrder.Clear();
+                _flushing = false;
+            }
+        }
+
+        private void FlushSnapshot(int count, Delivery delivery)
+        {
             if (count == 1)
             {
                 var single = _items[0];
                 ClearPending();
-                if (single.nid && single.nid.isSpawned)
-                {
-                    single.nid.TriggerOnObserverAdded(single.player, single.isSpawner);
-                    _notify.Invoke(single.player, single.nid);
-                }
+                Deliver(single, delivery);
                 return;
             }
 
@@ -160,18 +228,18 @@ namespace PurrNet.Modules
             {
                 var key = _observerBatchOrder[g];
                 var players = _observerBatches[key];
-                if (key.nid && key.nid.isSpawned)
+                if (_cancelled.Count > 0)
                 {
-                    key.nid.TriggerOnObserversAdded(players, key.isSpawner);
-                    for (var i = 0; i < players.Count; i++)
-                        _notify.Invoke(players[i], key.nid);
+                    for (var i = players.Count - 1; i >= 0; --i)
+                        if (delivery.Cancelled(key.nid, players[i]))
+                            players.RemoveAt(i);
                 }
 
-                ListPool<PlayerID>.Destroy(players);
+                if (!key.nid || !key.nid.isSpawned || players.Count == 0) continue;
+                key.nid.TriggerOnObserversAdded(players, key.isSpawner, delivery);
+                for (var i = 0; i < players.Count; i++)
+                    Notify(players[i], key.nid, delivery);
             }
-
-            _observerBatches.Clear();
-            _observerBatchOrder.Clear();
         }
     }
 }

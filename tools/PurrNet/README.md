@@ -1,0 +1,57 @@
+# PurrNet 重构验收
+
+从仓库根目录执行，使用 PowerShell 7.2 以上版本和 Unity 2022.3.62f3 Windows x64 Mono。Unity 需能访问本机许可证，安装 Windows Build Support。每次指定新的输出目录。脚本只在副本中运行 Unity，主工程可保持打开。
+
+## 准备输入
+
+- 保留提交 `eadd8598273732995fdaccf0b0b5fb627f253ae4`，并让主工程先解析一次 `Packages/packages-lock.json` 中的依赖。隔离工程通过本地 `Library/PackageCache` 使用对应版本。
+- 检查 `Assets/3rd/PurrNet` 下的 `System.Runtime.CompilerServices.Unsafe.dll`、`K4os.Compression.LZ4.dll` 和完整工程的 `PurrNet.Analyzers.dll`。该提交只跟踪这些文件的 Unity 元数据。脚本从工作区补入缺失的 DLL 和模型，核验 DLL 摘要。缺失时需先恢复原项目资源。
+- `RuntimeScope-eadd859.csv` 把原有 503 个 Runtime 源文件各归入一个评审任务。任务号按字符串处理。每次导出记录代码路径、原始 SHA-256 和统一换行后的 SHA-256。新增和删除的路径单独写入 `scope-changes.csv`。目录分配本身不代表代码已通过评审。
+
+## 0.01　复现原始测试
+
+```powershell
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination obj/baseline/tests
+& ./tools/PurrNet/Test-PlayModeComparison.ps1 -Baseline obj/baseline/tests -Destination obj/baseline/checks
+```
+
+第一轮仅运行原有 507 项 PlayMode 用例并记录覆盖率。随后在副本中加入 4 份冻结的专项测试，分别启动两个 Unity 进程。专项各 29 项，基线预期各 15 项失败。检查完整用例名称、失败诊断、断言位置和运行次数。Unity 专项进程退出码 2 只在 XML 证明预期失败时接受。历史诊断见 `Expected-eadd859.csv`。
+
+已有 XML 可用 `Compare-PlayMode.ps1 -Results <结果目录>` 单独验证。非基线运行使用工作树。按修复进度选择 `-Stage Lifecycle`、`Sync`、`Rpc`、`Transform` 或 `Fixed`。前两者分别要求生命周期、生命周期及同步问题关闭。Rpc 和 Transform 各自再要求对应问题关闭。Fixed 要求全部通过。
+
+建议同时传入 `-PreviousResults` 指向最近通过的结果目录，防止已通过用例消失或重新失败。约定变更时，用 `-ReviewCases` 指定替换的专项源码目录，`-Migrations` 指定包含 Run、Name 和 Replacement 的 CSV。名称使用 NUnit 完整名，Run 取 suite 或 review，新断言必须通过。原夹具保留供旧版复验。
+
+阶段 1 的候选套件额外包含 `PurrNet.Prediction.PlayModeTests`。按如下方式带上新的回调约定和退场回归，保留全部原始用例的对照关系。
+
+```powershell
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination obj/candidate/tests -Stage Lifecycle `
+    -PreviousResults obj/baseline/tests -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Get-RuntimeCoverage.ps1 -Lcov obj/candidate/tests/Coverage/Report/lcov.info `
+    -Manifest obj/candidate/tests/source-files.csv -Output obj/candidate/tests/per-file.csv
+```
+
+覆盖率脚本用源文件相对路径和行号合并多条 LCOV 记录。纯接口或未出现在 LCOV 中的文件在汇总表显示 0 / 0，不能据此断定已经覆盖。新增源文件需要在脚本中指明归属任务，原始清单保留不变。
+
+## 0.02、0.04　协议与游戏构建
+
+```powershell
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/baseline/game -BuildArena
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/candidate/game -Baseline obj/baseline/game
+```
+
+基线导出旧框架，覆盖当前 Arena 夹具以统一场景和资源路径。候选版使用工作树。各次运行依次做地图正反预检、两次协议采集和逐表比较。基线额外测试比较器能否识别变异和残缺数据。详见[协议表定义](Protocol/README.md)。协议采集与 UDP 探针使用不同副本，避免引入探针专用的 RPC。
+
+`-BuildArena` 另外构建 Probe、开发版客户端与服务端、正式版客户端与服务端，核对五份打包清单。运行旧版与候选版时应固定相同的 Arena、资源、测试与编译条件。清单不一致时先查输入差异，再判断是否影响网络协议。
+
+## 0.03、0.05　独立客户端与容量
+
+```powershell
+$old = & ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/baseline/udp
+& ./tools/PurrNet/Udp/Run-UdpProbe.ps1 -ServerExe $old -ClientExe $old -Expect Baseline -Reorder -Results obj/baseline/order
+& ./tools/PurrNet/Udp/Measure-Udp.ps1 -Player $old -Expect Baseline -Results obj/baseline/perf
+& ./obj/baseline/game/Project/Assets/Demos/Arena/Tests/RunWaveCheck.ps1 -Scenario Capacity
+```
+
+性能测试串行运行。默认 3 轮正常网络和 3 轮模拟弱网，各取 300 个服务端 tick。`runs.csv` 保留逐轮数值，`summary.csv` 给出各指标的最小值、中位数和最大值。P95 的汇总是各轮 P95 的中位数。客户端收到的数组首项与队列长度在基线为 0 和 1，而服务端为 7 和 0。完成 S1、S2 后将期望改为 `Fixed`。混版命令和采样边界见 [UDP 说明](Udp/README.md)。
+
+Arena 分 1、2、4、8 房运行。每档等所有客户端准备完毕，预热 30 秒、采样 120 秒。把输出中的 Capacity 目录传给 `Test-ArenaCapacity.ps1 -Results <目录>`，按原始时间戳和逐 tick 数据复核席位、P99 不超过 1000/30 毫秒、频率至少 29.5 Hz。容量结果与最小 UDP 场景的耗时分列。里程碑 A、B、C 使用配套构建所在副本的 `RunRegression.ps1 -Tier Release`，其中已包含 Capacity。

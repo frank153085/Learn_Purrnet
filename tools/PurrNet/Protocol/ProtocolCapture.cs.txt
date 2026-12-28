@@ -1,0 +1,344 @@
+// Copy to Assets/Editor/PurrNetProtocolCapture.cs in an isolated project. Never save assets.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using PurrNet;
+using PurrNet.Modules;
+using PurrNet.Packing;
+using PurrNet.Utils;
+using UnityEditor;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+public static class PurrNetProtocolCapture
+{
+    const BindingFlags Members = BindingFlags.DeclaredOnly | BindingFlags.Public |
+                                 BindingFlags.NonPublic | BindingFlags.Instance;
+    static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    // An ordinal is part of the key whenever ordering has meaning.
+    sealed class Table : SortedDictionary<string, string>
+    {
+        public Table() : base(StringComparer.Ordinal) { }
+
+        public void Save(string directory, string name)
+        {
+            if (Count == 0) throw new InvalidDataException("Empty table: " + name);
+            using var writer = new StreamWriter(Path.Combine(directory, name + ".tsv"), false, new UTF8Encoding(false));
+            foreach (var row in this)
+            {
+                if (row.Key.Length == 0 || (row.Key + row.Value).IndexOfAny(new[] { '\t', '\r', '\n' }) >= 0)
+                    throw new InvalidDataException("Invalid TSV record in " + name + ": " + row.Key);
+                writer.Write(row.Key + "\t" + row.Value + "\n");
+            }
+        }
+    }
+
+    static string Arg(string key)
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        int i = Array.IndexOf(args, key);
+        if (i < 0 || i + 1 == args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+            throw new ArgumentException("Missing " + key);
+        return args[i + 1];
+    }
+
+    public static void Run()
+    {
+        string directory = Path.GetFullPath(Arg("-purrProtocolOut"));
+        string revision = Arg("-purrProtocolRevision");
+        if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
+            throw new IOException("Use a new or empty capture directory: " + directory);
+
+        // Exactly the registration path used by NetworkManager, including generated RPC manifests.
+        NetworkManager.LoadOrGenerateHashes();
+        var meta = new Table { { "schema", "purr-protocol-v1" }, { "revision", revision },
+            { "unity", Application.unityVersion }, { "target", EditorUserBuildSettings.activeBuildTarget.ToString() } };
+        var tables = new Dictionary<string, Table> { { "rpc", new Table() }, { "slots", new Table() },
+            { "types", new Table() }, { "fields", new Table() }, { "assets", new Table() }, { "samples", new Table() } };
+        CaptureRpc(tables["rpc"]);
+        CaptureTypes(tables["types"], tables["fields"]);
+        CaptureSlots(tables["slots"]);
+        CaptureAssets(tables["assets"]);
+        CaptureSamples(tables["samples"]);
+
+        Directory.CreateDirectory(directory);
+        foreach (var item in tables)
+        {
+            item.Value.Save(directory, item.Key);
+            meta.Add("count." + item.Key, item.Value.Count.ToString(Inv));
+        }
+        // Write last. A partial run must never be accepted by the comparator.
+        meta.Save(directory, "capture");
+        Debug.Log("Protocol capture complete " + directory + " " +
+                  string.Join(", ", tables.Select(p => p.Key + "=" + p.Value.Count)));
+    }
+
+    static string Id(Type t)
+    {
+        if (t.IsGenericParameter)
+            return (t.DeclaringMethod == null ? "!" : "!!") + t.GenericParameterPosition;
+        if (t.HasElementType)
+            return Id(t.GetElementType()) + (t.IsByRef ? "&" : t.IsPointer ? "*" :
+                "[" + new string(',', t.GetArrayRank() - 1) + "]");
+        if (t.IsGenericType && !t.IsGenericTypeDefinition)
+            return Id(t.GetGenericTypeDefinition()) + "<" + string.Join(",", t.GetGenericArguments().Select(Id)) + ">";
+        return t.Assembly.GetName().Name + ":" + t.FullName;
+    }
+
+    static string EnumId(Enum e) => e + "(" + e.ToString("D") + ")";
+    static string Index(int i) => i.ToString("D4", Inv);
+
+    static void CaptureRpc(Table rows)
+    {
+        foreach (var rpc in PurrNet.Manifest.Entries)
+        {
+            var s = rpc.signature;
+            string key = Id(rpc.declaringType) + "/" + Index(rpc.rpcId);
+            string original = s.rpcName + "_Original_" + rpc.rpcId;
+            var method = rpc.declaringType.GetMethods(Members | BindingFlags.Static)
+                .SingleOrDefault(m => m.Name == original);
+            if (method == null) throw new MissingMethodException(key, original);
+            string parameters = string.Join(",", method.GetParameters().Select(p => p.Name + ":" + Id(p.ParameterType)));
+            var signature = s.rpcName + "<" + method.GetGenericArguments().Length + ">(" + parameters + ")->" + Id(method.ReturnType);
+            rows.Add(key, signature + "|kind=" + EnumId(s.type) + "|channel=" + EnumId(s.channel) +
+                "|static=" + s.isStatic + "|local=" + s.runLocally + "|owner=" + s.requireOwnership +
+                "|server=" + s.requireServer + "|excludeOwner=" + s.excludeOwner + "|excludeSender=" + s.excludeSender +
+                "|bufferLast=" + s.bufferLast + "|timeout=" + s.asyncTimeoutInSec.ToString("R", Inv) +
+                "|compression=" + EnumId(s.compressionLevel) + "|delta=" + s.deltaPacked +
+                "|mtu=" + EnumId(s.mtuExceeded) + "|immediate=" + s.immediate);
+        }
+    }
+
+    static IEnumerable<FieldInfo> Fields(Type type)
+    {
+        var hierarchy = new Stack<Type>();
+        for (var t = type; t != null && t != typeof(object); t = t.BaseType)
+            hierarchy.Push(t);
+        return hierarchy.SelectMany(t => t.GetFields(Members).OrderBy(f => f.MetadataToken));
+    }
+
+    static void CaptureTypes(Table types, Table fields)
+    {
+        foreach (var line in Hasher.GetAllHashesAsText().Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            int split = line.LastIndexOf(';');
+            uint hash = uint.Parse(line.Substring(split + 1), Inv);
+            if (!Hasher.TryGetType(hash, out var type) || type.AssemblyQualifiedName != line.Substring(0, split))
+                throw new InvalidDataException("Ambiguous or missing type registration: " + line);
+
+            string key = Id(type);
+            types.Add(key, hash.ToString(Inv));
+            if (type.IsEnum)
+            {
+                fields.Add(key + "/underlying", Id(Enum.GetUnderlyingType(type)));
+                foreach (string name in Enum.GetNames(type))
+                    fields.Add(key + "/enum/" + name, ((Enum)Enum.Parse(type, name)).ToString("D"));
+                continue;
+            }
+
+            // Capture declared layout separately from codec samples. Private caches on a
+            // Unity object, for example, are not the serialized NetworkID.
+            if (type.IsPrimitive || type.IsArray || typeof(Object).IsAssignableFrom(type) ||
+                typeof(NetworkModule).IsAssignableFrom(type) || type.Assembly == typeof(string).Assembly)
+                continue;
+            int ordinal = 0;
+            foreach (var field in Fields(type))
+            {
+                if (typeof(Delegate).IsAssignableFrom(field.FieldType)) continue;
+                var flags = field.GetCustomAttributesData().Select(a => a.AttributeType.Name)
+                    .Where(n => n == "DontPackAttribute" || n == "DontDeltaCompressAttribute").OrderBy(n => n, StringComparer.Ordinal);
+                fields.Add(key + "/" + Index(ordinal++), Id(field.DeclaringType) + "." + field.Name +
+                    ":" + Id(field.FieldType) + "|" + string.Join(",", flags));
+            }
+        }
+    }
+
+    static void CaptureSlots(Table rows)
+    {
+        // Source declarations complement the actual runtime probes below. Manual user
+        // registrations may depend on gameplay and cannot be inferred from field order.
+        foreach (var type in TypeCache.GetTypesDerivedFrom<NetworkIdentity>()
+                     .Concat(TypeCache.GetTypesDerivedFrom<NetworkModule>()).Distinct())
+        {
+            int ordinal = 0;
+            foreach (var field in Fields(type))
+                if (typeof(NetworkModule).IsAssignableFrom(field.FieldType))
+                    rows.Add("declared/" + Id(type) + "/" + Index(ordinal++),
+                        Id(field.DeclaringType) + "." + field.Name + ":" + Id(field.FieldType));
+        }
+
+        var go = new GameObject("Protocol capture") { hideFlags = HideFlags.HideAndDontSave };
+        go.SetActive(false);
+        try
+        {
+            var identity = go.AddComponent<NetworkIdentity>();
+            var first = new ValidatedSyncVar<int>();
+            identity.RegisterModuleInternal("validated", first.GetType().Name, first, true);
+            // Invoke the real weaver's nested registration rather than assigning child IDs ourselves.
+            var initialize = first.GetType().GetMethods(Members)
+                .Single(m => m.Name.EndsWith("_CodeGen_Initialize", StringComparison.Ordinal));
+            initialize.Invoke(first, new object[] { "validated" });
+            identity.RegisterModuleInternal("reserved", "SyncQueue<int>", null, false);
+            identity.RegisterModuleInternal("last", "SyncArray<int>", new SyncArray<int>(1), true);
+            ReadSlots(rows, "probe/nested", identity);
+
+            var machine = go.AddComponent<PurrNet.StateMachine.StateMachine>();
+            var awake = machine.GetType().GetMethod("Awake", Members);
+            if (awake == null) throw new MissingMethodException("StateMachine.Awake");
+            awake.Invoke(machine, null);
+            machine.CallGeneratedInitMethods();
+            ReadSlots(rows, "probe/stateMachine", machine);
+        }
+        finally { Object.DestroyImmediate(go); }
+    }
+
+    static void ReadSlots(Table rows, string prefix, NetworkIdentity identity)
+    {
+        if (identity.modules.Count == 0) throw new InvalidDataException("No generated modules for " + prefix);
+        int last = identity.modules.Max(m => (int)m.index);
+        for (int i = 0; i <= last; ++i)
+        {
+            string key = prefix + "/" + Index(i);
+            if (!identity.TryGetModule(i, out var m))
+            {
+                rows.Add(key, "<null>");
+                continue;
+            }
+            if (m.index != i) throw new InvalidDataException("Module index mismatch " + key);
+            rows.Add(key, m.name + ":" + Id(m.GetType()));
+        }
+    }
+
+    static string AssetId(Object asset)
+    {
+        if (!asset) return "<null>";
+        if (!AssetDatabase.TryGetGUIDAndLocalFileIdentifier(asset, out string guid, out long file))
+            throw new InvalidDataException("Missing asset ID: " + asset.name);
+        return guid + ":" + file.ToString(Inv) + "|" + Id(asset.GetType());
+    }
+
+    static IEnumerable<T> Assets<T>() where T : Object
+    {
+        foreach (string guid in AssetDatabase.FindAssets("t:" + typeof(T).Name, new[] { "Assets" }).Distinct())
+        {
+            string path = AssetDatabase.GUIDToAssetPath(guid);
+            var item = AssetDatabase.LoadAssetAtPath<T>(path);
+            if (!item) throw new InvalidDataException("Could not load registry " + path);
+            yield return item;
+        }
+    }
+
+    static void AddRegistry(Table rows, string prefix, NetworkAssets registry)
+    {
+        rows.Add(prefix + "/count", registry.count.ToString(Inv));
+        foreach (var pair in registry.IndexToAsset)
+        {
+            registry.TryGetPersistentId(pair.Key, out string persistent);
+            rows.Add(prefix + "/" + Index(pair.Key), AssetId(pair.Value) + "|persistent=" + persistent);
+        }
+    }
+
+    static void CaptureAssets(Table rows)
+    {
+        foreach (var registry in Assets<NetworkPrefabs>())
+        {
+            string prefix = "prefabs/" + AssetId(registry);
+            rows.Add(prefix + "/count", registry.count.ToString(Inv));
+            for (int i = 0; i < registry.prefabs.Count; ++i)
+            {
+                var entry = registry.prefabs[i];
+                rows.Add(prefix + "/serialized/" + Index(i), AssetId(entry.prefab) + "|guid=" + entry.guid);
+            }
+            foreach (var item in registry.allPrefabs)
+            {
+                int id = (int)item.prefabId;
+                registry.TryGetPersistentId(id, out string persistent);
+                string key = prefix + "/runtime/" + Index(id);
+                rows.Add(key, AssetId(item.prefab) + "|persistent=" + persistent);
+                var children = item.prefab.GetComponentsInChildren<NetworkIdentity>(true);
+                for (int i = 0; i < children.Length; i++)
+                    rows.Add(key + "/identity/" + Index(i), AssetId(children[i]));
+            }
+        }
+
+        foreach (var registry in Assets<NetworkAssets>())
+            AddRegistry(rows, "assets/" + AssetId(registry), registry);
+
+        // This project may have no saved NetworkAssets provider. Exercise its actual
+        // runtime ID mapping on existing project assets without creating files.
+        var sample = ScriptableObject.CreateInstance<NetworkAssets>();
+        try
+        {
+            sample.hideFlags = HideFlags.HideAndDontSave;
+            foreach (string path in new[] { "Assets/3rd/PurrNet/Defaults/NetworkRules/ServerStrict.asset",
+                         "Assets/3rd/PurrNet/Defaults/NetworkRules/ServerOwner.asset" })
+            {
+                var rule = AssetDatabase.LoadAssetAtPath<NetworkRules>(path);
+                if (!rule) throw new FileNotFoundException("Missing fixture asset", path);
+                sample.assets.Add(rule);
+            }
+            sample.Refresh();
+            AddRegistry(rows, "probe/networkAssets", sample);
+        }
+        finally { Object.DestroyImmediate(sample); }
+
+        int order = 0;
+        foreach (var scene in EditorBuildSettings.scenes)
+            rows.Add("build/" + Index(order++), scene.guid.ToString() + "|enabled=" + scene.enabled + "|" + scene.path);
+        foreach (string guid in AssetDatabase.FindAssets("t:Scene", new[] { "Assets/Demos" }))
+            rows.Add("demo/" + AssetDatabase.GUIDToAssetPath(guid), guid);
+    }
+
+    static void CaptureSamples(Table rows)
+    {
+        Record(rows, "integer", -127, 65537);
+        Record(rows, "packed", new PackedUInt(127), new PackedUInt(128));
+        Record(rows, "player", new PlayerID(17, false), new PlayerID(4097, true));
+        Record(rows, "despawn", new DespawnPacket { sceneId = new SceneID(3), parentId = new NetworkID(33) },
+            new DespawnPacket { sceneId = new SceneID(7), parentId = new NetworkID(300), destroyAsync = true });
+        var h = new NetworkModuleRPCHeader { networkId = new NetworkID(45), sceneId = new SceneID(3),
+            senderId = new PlayerID(5, false), childId = 2, rpcId = 9 };
+        var next = h;
+        next.targetId = new PlayerID(27, false);
+        next.rpcId = 130;
+        Record(rows, "moduleRpc", h, next);
+    }
+
+    static void Record<T>(Table rows, string name, T previous, T current)
+    {
+        if (!Packer<T>.HasPacker()) throw new InvalidDataException("Missing full codec " + Id(typeof(T)));
+        Write("full", current, false);
+        Write("delta", current, true);
+        Write("unchanged", previous, true);
+
+        void Write(string mode, T expected, bool delta)
+        {
+            var key = name + "/" + mode;
+            using var writer = BitPackerPool.Get();
+            Array.Clear(writer.buffer, 0, writer.buffer.Length);
+            if (delta) DeltaPacker<T>.Write(writer, previous, expected);
+            else Packer<T>.Write(writer, expected);
+            int bits = writer.positionInBits;
+            if (bits <= 0) throw new InvalidDataException("Empty sample " + key);
+            byte[] bytes = writer.AsSegment().ToArray();
+            if (bits % 8 != 0) bytes[bytes.Length - 1] &= (byte)((1 << (bits % 8)) - 1);
+
+            using var reader = BitPackerPool.Get(bytes);
+            T decoded = default;
+            if (delta) DeltaPacker<T>.Read(reader, previous, ref decoded);
+            else Packer<T>.Read(reader, ref decoded);
+            // PlayerID equality deliberately ignores the bot flag, but the wire sample must preserve it.
+            bool botMismatch = expected is PlayerID player && decoded is PlayerID copy && player.isBot != copy.isBot;
+            if (reader.positionInBits != bits || botMismatch || !EqualityComparer<T>.Default.Equals(expected, decoded))
+                throw new InvalidDataException("Sample round-trip mismatch " + key + " (" + reader.positionInBits + "/" + bits + " bits)");
+
+            rows.Add(key, Id(typeof(T)) + "|codec=" + (!delta ? "full" : DeltaPacker<T>.HasPacker() ? "delta" : "fallback") +
+                "|bits=" + bits.ToString(Inv) + "|hex=" + BitConverter.ToString(bytes).Replace("-", ""));
+        }
+    }
+}

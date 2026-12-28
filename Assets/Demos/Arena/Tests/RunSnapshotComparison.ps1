@@ -4,7 +4,7 @@ param(
     [int]$Port=16765
 )
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path "$PSScriptRoot/../../..").Path
+$root=(Resolve-Path "$PSScriptRoot/../../../..").Path
 $matrix=Join-Path $root ('obj/ArenaQA/M5-pairs-'+(Get-Date -Format yyyyMMdd-HHmmss))
 New-Item -ItemType Directory -Path $matrix | Out-Null
 Write-Output "Snapshot matrix $matrix"

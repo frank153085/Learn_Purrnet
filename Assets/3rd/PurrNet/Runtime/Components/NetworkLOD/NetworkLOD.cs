@@ -19,7 +19,12 @@ namespace PurrNet
         public NetworkLODProfile profile
         {
             get => _profile;
-            set => _profile = value;
+            set
+            {
+                if (ReferenceEquals(value, _profile)) return;
+                _profile = value;
+                _tiers.Clear();
+            }
         }
 
         /// <summary>
@@ -35,7 +40,7 @@ namespace PurrNet
         /// </summary>
         public byte GetTier(PlayerID player)
         {
-            if (owner == player)
+            if (!_profile || owner == player)
                 return 0;
             return _tiers.GetValueOrDefault(player, (byte)0);
         }
@@ -55,14 +60,14 @@ namespace PurrNet
         /// </summary>
         public bool ShouldSendToPlayer(PlayerID player)
         {
+            var nm = networkManager;
+            if (!_profile || !nm)
+                return true;
+
             byte tier = GetTier(player);
 
             if (tier == NetworkLODProfile.CulledTier)
                 return false;
-
-            var nm = networkManager;
-            if (!nm)
-                return true;
 
             var activeScheduler = scheduler ?? LODIntervalScheduler.instance;
             return activeScheduler.ShouldSendThisTick(this, player, tier, nm.tickModule.localTick);
@@ -108,6 +113,13 @@ namespace PurrNet
             if (asServer)
                 _tiers.Clear();
 
+            if (networkManager.TryGetModule<Modules.NetworkLODFactory>(asServer, out var factory) &&
+                factory.TryGetModule(sceneId, out var module))
+                module.Unregister(this);
+
+            if (IsSpawned(!asServer))
+                return;
+
             for (var i = 0; i < _siblings.Count; i++)
             {
                 if (_siblings[i])
@@ -115,10 +127,6 @@ namespace PurrNet
             }
 
             _siblings.Clear();
-
-            if (networkManager.TryGetModule<Modules.NetworkLODFactory>(asServer, out var factory) &&
-                factory.TryGetModule(sceneId, out var module))
-                module.Unregister(this);
         }
     }
 }

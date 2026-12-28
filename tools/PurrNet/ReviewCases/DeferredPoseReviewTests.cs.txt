@@ -1,0 +1,57 @@
+using System;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Packing;
+using UnityEngine;
+
+namespace PurrNet.Tests
+{
+    public sealed class DeferredPoseReviewTests
+    {
+        [OneTimeSetUp] public void Register() => NetworkManager.CallAllRegisters();
+
+        [TestCase(10, 11, false)]
+        [TestCase(10, 11, true)]
+        [TestCase(65535, 0, true)]
+        public void AlwaysRetainNewestAbsoluteBeforeSpawn(int older, int newer, bool reversed)
+        {
+            var factory = new HierarchyFactory(null, null, null, null);
+            var module = new NetworkTransformModule(null, null, null, default, factory);
+            var receive = (Action<PlayerID, NetworkTransformUnreliableDelta, bool>)Delegate.CreateDelegate(
+                typeof(Action<PlayerID, NetworkTransformUnreliableDelta, bool>), module, "OnUnreliableDelta");
+            var stream = module.GetRecvStream(PlayerID.Server);
+            var id = new NetworkID(44);
+            var go = new GameObject("Sender");
+            go.SetActive(false);
+            try
+            {
+                var transform = go.AddComponent<NetworkTransform>();
+                void Deliver(ushort seq, int tick)
+                {
+                    using var body = BitPackerPool.Get();
+                    body.WriteBits(1, 1);
+                    Packer<byte>.Write(body, 1);
+                    transform.WriteAbsoluteState(body);
+                    using var packet = BitPackerPool.Get();
+                    Packer<int>.Write(packet, 1);
+                    DeltaPacker<PackedInt>.Write(packet, default, body.positionInBits);
+                    DeltaPacker<NetworkID>.Write(packet, default, id);
+                    packet.WriteBitsFrom(body, 0, body.positionInBits);
+                    receive(PlayerID.Server, new NetworkTransformUnreliableDelta(default, seq, (ushort)tick, packet), false);
+                }
+                if (reversed) { Deliver(8, newer); Deliver(7, older); }
+                else { Deliver(7, older); Deliver(8, newer); }
+                Assert.AreEqual(8, stream.acks.window.latestSeq);
+                Assert.AreEqual(1u, stream.acks.window.ackBits);
+                var samples = stream.unknownWaiting[id].entries;
+                var ticks = string.Join(",", samples.ConvertAll(s => s.tick));
+                Assert.IsTrue(samples.Exists(s => s.tick == newer && s.absolute), $"retained ticks [{ticks}], required {newer}");
+            }
+            finally
+            {
+                module.TransferToNewServer();
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+    }
+}

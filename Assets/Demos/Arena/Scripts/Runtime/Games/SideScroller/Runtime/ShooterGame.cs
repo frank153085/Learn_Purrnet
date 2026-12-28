@@ -24,7 +24,7 @@ namespace LearnPurrnet.Arena
         }
         static void Register(GameRegistry registry, ushort id, string name, string scene, ArenaMode mode)
         {
-            registry.Add(new RoomGame(id, name, "Assets/Arena/Scenes/" + scene + ".unity", 2, 2,
+            registry.Add(new RoomGame(id, name, "Assets/Demos/Arena/Scenes/" + scene + ".unity", 2, 2,
                 LocalPhysicsMode.Physics3D, loaded =>
                 {
                     var map = loaded.GetRootGameObjects().Select(g => g.GetComponent<ArenaMap>()).FirstOrDefault(m => m);

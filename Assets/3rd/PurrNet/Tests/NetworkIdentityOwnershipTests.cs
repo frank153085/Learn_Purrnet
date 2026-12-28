@@ -10,7 +10,7 @@ using Object = UnityEngine.Object;
 
 namespace PurrNet.Tests
 {
-    public sealed class NetworkIdentityOwnershipTests
+    public sealed partial class NetworkIdentityOwnershipTests
     {
         private static readonly NetworkID RootId = new(7101);
         private static readonly PlayerID Remote = new(999, false);

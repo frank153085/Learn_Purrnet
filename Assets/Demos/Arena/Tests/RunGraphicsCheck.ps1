@@ -1,7 +1,7 @@
 param([string]$ProbeBuild='obj/ArenaQA/Graphics',[int]$Port=16670,
       [string]$EditorProject,[string]$UnityEditor='C:/Program Files/Unity 2022.3.62f3/Editor/Unity.exe')
 $ErrorActionPreference='Stop'
-$project=(Resolve-Path "$PSScriptRoot/../../..").Path
+$project=(Resolve-Path "$PSScriptRoot/../../../..").Path
 $exe=Join-Path $project "$ProbeBuild/Probe.exe"
 $root=Join-Path $project ('obj/ArenaQA/Graphics-'+(Get-Date -Format yyyyMMdd-HHmmss))
 foreach($repeat in 1..2){

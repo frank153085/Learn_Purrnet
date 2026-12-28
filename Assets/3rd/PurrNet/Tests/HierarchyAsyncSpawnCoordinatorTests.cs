@@ -101,11 +101,11 @@ namespace PurrNet.Tests
                 Object.DestroyImmediate(_host.prefab);
         }
 
-        private static SpawnPacket Packet(NetworkID root, NetworkID? parent = null)
+        private static SpawnPacket Packet(NetworkID root, NetworkID? parent = null, int childCount = 0)
         {
             var pieces = DisposableList<GameObjectFrameworkPiece>.Create();
             var local = new LocalTransform(Vector3.zero, Quaternion.identity, Vector3.one);
-            pieces.Add(new GameObjectFrameworkPiece(local, new PrefabPieceID(17, 0), root, 0, false, null));
+            pieces.Add(new GameObjectFrameworkPiece(local, new PrefabPieceID(17, 0), root, childCount, false, null));
             return new SpawnPacket
             {
                 sceneId = Scene,
@@ -115,17 +115,48 @@ namespace PurrNet.Tests
             };
         }
 
-        private void PreparePrefab()
+        private static void RequireAsyncInstantiation()
         {
             // The runtime assembly's Unity version defines do not propagate to test assemblies.
             if (!Array.Exists(typeof(UnityProxy).GetMethods(),
                     method => method.Name == "InstantiateAsyncDirectly" && method.IsGenericMethod))
                 Assert.Ignore("This Unity version does not support InstantiateAsync.");
+        }
 
+        private void PreparePrefab()
+        {
+            RequireAsyncInstantiation();
             _host.prefab = new GameObject("Remote prefab");
             _host.prefab.SetActive(false);
             _host.prefab.AddComponent<NetworkIdentity>();
             NetworkManager.SetupPrefabInfo(_host.prefab, new PrefabID(17), false);
+        }
+
+        private void AssertNoBufferedFinish(SpawnID id)
+        {
+            using var identities = DisposableList<NetworkIdentity>.Create();
+            Assert.IsTrue(_pending.TryStage(id, identities));
+            _pending.ReplayFinish(id);
+            Assert.IsTrue(_pending.Contains(id));
+            _pending.Rollback(id, true);
+        }
+
+        [Test]
+        public void MissingPrefabReleasesReservationsAndDiscardsBufferedFinishAndDespawn()
+        {
+            RequireAsyncInstantiation();
+            using var packet = Packet(Root);
+            _pending.ReceiveFinish(packet.packetIdx, default);
+            _pending.BufferDespawn(new DespawnPacket { parentId = Root });
+            _coordinator.Begin(packet, false);
+
+            Assert.AreEqual(1, _host.replies.Count);
+            Assert.AreEqual(packet.packetIdx, _host.replies[0].packetIdx);
+            Assert.IsFalse(_host.replies[0].success);
+            Assert.IsFalse(_coordinator.TryParkOrphan(_identity.gameObject, new GameObjectPrototype { parentID = Root }));
+            Assert.IsFalse(_pending.RemoveBufferedDespawnsFor(Root));
+            Assert.IsFalse(_coordinator.TryConsumeDespawn(Root));
+            AssertNoBufferedFinish(packet.packetIdx);
         }
 
         [TestCase(true)]
@@ -248,12 +279,36 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator FailedParentPacketRejectsSpawnWaitingForANestedIdentity()
+        {
+            PreparePrefab();
+            using var parent = Packet(Parent, childCount: 1);
+            parent.prototype.framework.Add(new GameObjectFrameworkPiece(default, new PrefabPieceID(17, 1),
+                Root, 0, false, new[] { 0 }));
+            using var dependant = Packet(Child, Root);
+            _coordinator.Begin(dependant, false);
+            _coordinator.Reject(parent);
+
+            Assert.AreEqual(2, _host.replies.Count);
+            Assert.AreEqual(dependant.packetIdx, _host.replies[0].packetIdx);
+            Assert.AreEqual(parent.packetIdx, _host.replies[1].packetIdx);
+            Assert.IsFalse(_host.replies[0].success || _host.replies[1].success);
+            Assert.IsTrue(_coordinator.TryConsumeDespawn(Parent));
+            Assert.IsTrue(_coordinator.TryConsumeDespawn(Child));
+            Assert.IsFalse(_coordinator.TryConsumeDespawn(Child));
+            yield return null;
+            Assert.IsNull(_host.instance);
+            Assert.AreEqual(2, _host.replies.Count);
+        }
+
+        [UnityTest]
         public IEnumerator CancellingRootFailsItsDependantAndDiscardsBufferedFinishBeforeIdReuse()
         {
             PreparePrefab();
             using var root = Packet(Root, Parent);
             using var child = Packet(Child, Root);
             _pending.ReceiveFinish(root.packetIdx, default);
+            _pending.ReceiveFinish(child.packetIdx, default);
             _coordinator.Begin(root, false);
             _coordinator.Begin(child, false);
             Assert.IsTrue(_coordinator.TryConsumeDespawn(Root));
@@ -265,11 +320,8 @@ namespace PurrNet.Tests
             Assert.AreEqual(child.packetIdx, _host.replies[0].packetIdx);
             Assert.IsFalse(_host.replies[0].success);
 
-            using var identities = DisposableList<NetworkIdentity>.Create();
-            Assert.IsTrue(_pending.TryStage(root.packetIdx, identities));
-            _pending.ReplayFinish(root.packetIdx);
-            Assert.IsTrue(_pending.Contains(root.packetIdx));
-            _pending.Rollback(root.packetIdx, true);
+            AssertNoBufferedFinish(root.packetIdx);
+            AssertNoBufferedFinish(child.packetIdx);
 
             _coordinator.Begin(root, false);
             _coordinator.Clear();

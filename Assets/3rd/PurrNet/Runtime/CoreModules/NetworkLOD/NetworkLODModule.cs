@@ -73,7 +73,10 @@ namespace PurrNet.Modules
 
         public void Unregister(NetworkLOD lod)
         {
-            _lods.Remove(lod);
+            int i = _lods.IndexOf(lod);
+            if (i < 0) return;
+            _lods.RemoveAt(i);
+            if (i < _sweepCursor) --_sweepCursor;
         }
 
         internal void Sweep()
@@ -87,32 +90,36 @@ namespace PurrNet.Modules
             var anchorPlayers = ListPool<PlayerID>.Instantiate();
             var anchorPositions = ListPool<List<Vector3>>.Instantiate();
 
-            for (var i = 0; i < players.Count; i++)
+            try
             {
-                var positions = ListPool<Vector3>.Instantiate();
-                GatherAnchorPositions(players[i], positions);
-                anchorPlayers.Add(players[i]);
-                anchorPositions.Add(positions);
+                for (var i = 0; i < players.Count; i++)
+                {
+                    var positions = ListPool<Vector3>.Instantiate();
+                    anchorPositions.Add(positions);
+                    GatherAnchorPositions(players[i], positions);
+                    anchorPlayers.Add(players[i]);
+                }
+
+                // A tier-change callback may unregister this or another object.
+                int budget = Mathf.Min(_factory.sweepBudgetPerTick, _lods.Count);
+                for (var i = 0; i < budget && _lods.Count > 0; i++)
+                {
+                    if (_sweepCursor >= _lods.Count)
+                        _sweepCursor = 0;
+
+                    var lod = _lods[_sweepCursor++];
+
+                    if (lod && lod.profile)
+                        Evaluate(lod, anchorPlayers, anchorPositions);
+                }
             }
-
-            int budget = Mathf.Min(_factory.sweepBudgetPerTick, _lods.Count);
-
-            for (var i = 0; i < budget; i++)
+            finally
             {
-                if (_sweepCursor >= _lods.Count)
-                    _sweepCursor = 0;
-
-                var lod = _lods[_sweepCursor++];
-
-                if (lod && lod.profile)
-                    Evaluate(lod, anchorPlayers, anchorPositions);
+                for (var i = 0; i < anchorPositions.Count; i++)
+                    ListPool<Vector3>.Destroy(anchorPositions[i]);
+                ListPool<List<Vector3>>.Destroy(anchorPositions);
+                ListPool<PlayerID>.Destroy(anchorPlayers);
             }
-
-            for (var i = 0; i < anchorPositions.Count; i++)
-                ListPool<Vector3>.Destroy(anchorPositions[i]);
-
-            ListPool<List<Vector3>>.Destroy(anchorPositions);
-            ListPool<PlayerID>.Destroy(anchorPlayers);
         }
 
         private static void Evaluate(NetworkLOD lod, List<PlayerID> players, List<List<Vector3>> positionsPerPlayer)
@@ -143,7 +150,11 @@ namespace PurrNet.Modules
                 byte next = profile.ResolveTier(sqrMin, current);
 
                 if (next != current)
+                {
                     lod.ApplyTier(player, current, next);
+                    if (!lod || !lod.IsSpawned(true) || lod.profile != profile)
+                        return;
+                }
             }
         }
 

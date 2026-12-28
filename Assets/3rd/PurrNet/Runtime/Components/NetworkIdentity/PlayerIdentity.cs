@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using UnityEngine;
 
 namespace PurrNet
 {
@@ -8,50 +7,55 @@ namespace PurrNet
         private static FirstElementMap<PlayerID, T> _allPlayers = new();
         public static IReadOnlyDictionary<PlayerID, T> allPlayers => _allPlayers.first;
 
-        private PlayerID? _oldRegisteredOwner;
+        private PlayerID? _registeredOwner;
 
         private static void Init() => _allPlayers = new FirstElementMap<PlayerID, T>();
 
         protected override void OnSpawned()
         {
-            if (owner != _oldRegisteredOwner)
-                OnOwnerChanged(_oldRegisteredOwner, owner, isServer);
+            if (owner != _registeredOwner)
+                OnOwnerChanged(_registeredOwner, owner, isServer);
         }
 
         protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
+            => SetRegisteredOwner(newOwner);
+
+        private void SetRegisteredOwner(PlayerID? newOwner)
         {
-            if (_oldRegisteredOwner == newOwner)
+            if (_registeredOwner == newOwner)
                 return;
 
-            if (oldOwner.HasValue)
-                _allPlayers.Remove(this as T);
+            if (_registeredOwner.HasValue)
+                _allPlayers.Remove(_registeredOwner.Value, this as T);
 
             if (newOwner.HasValue)
                 _allPlayers.AddItem(newOwner.Value, this as T);
 
-            _oldRegisteredOwner = newOwner;
+            _registeredOwner = newOwner;
         }
 
         protected override void OnDespawned(bool asServer)
         {
             base.OnDespawned(asServer);
 
-            _allPlayers.Remove(this as T);
+            // Each role still reports spawned during its own callback. Manual despawns
+            // can reuse this instance with the same owner without a pool reset.
+            if (!IsSpawned(!asServer))
+                SetRegisteredOwner(null);
         }
 
         protected override void OnDestroy()
         {
             base.OnDestroy();
 
-            _allPlayers.Remove(this as T);
+            SetRegisteredOwner(null);
         }
 
         protected override void OnPoolReset()
         {
             base.OnPoolReset();
 
-            _allPlayers.Remove(this as T);
-            _oldRegisteredOwner = null;
+            SetRegisteredOwner(null);
         }
 
         public static bool TryGetLocal(out T player)
@@ -105,17 +109,9 @@ namespace PurrNet
                 return true;
             }
 
-            public bool Remove(P item)
+            public bool Remove(TKey key, P item)
             {
-                TKey foundKey = default;
-                int foundIndex = -1;
-                foreach (var kv in _lists)
-                {
-                    int idx = kv.Value.IndexOf(item);
-                    if (idx >= 0) { foundKey = kv.Key; foundIndex = idx; break; }
-                }
-                if (foundIndex < 0) return false;
-                return RemoveAt(foundKey, foundIndex);
+                return _lists.TryGetValue(key, out var list) && RemoveAt(key, list.IndexOf(item));
             }
 
             public bool RemoveKey(TKey key)

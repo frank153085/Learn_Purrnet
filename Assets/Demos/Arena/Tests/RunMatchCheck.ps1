@@ -1,6 +1,6 @@
 param([int]$Port=5126, [string]$ServerBuild='Builds/Arena', [string]$ProbeBuild='obj/ArenaQA/Client')
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path "$PSScriptRoot/../../..").Path
+$root=(Resolve-Path "$PSScriptRoot/../../../..").Path
 $out=Join-Path "$root/obj" ('ArenaQA/Run-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $out | Out-Null
 Write-Output "QA files: $out"

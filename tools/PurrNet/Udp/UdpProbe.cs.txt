@@ -1,0 +1,334 @@
+using System;
+using System.Collections;
+using System.IO;
+using System.Globalization;
+using Stopwatch = System.Diagnostics.Stopwatch;
+using PurrNet;
+using PurrNet.Packing;
+using PurrNet.Transports;
+using UnityEngine;
+
+namespace PurrNetBaseline
+{
+    // Only process coordination uses files. All object data, poses and task replies cross UDP.
+    public sealed class UdpProbe : MonoBehaviour
+    {
+        public GameObject replicaPrefab;
+        static UdpProbe _self;
+        string _role, _folder, _phase;
+        int _samples;
+        NetworkManager _manager;
+        UDPTransport _udp;
+        UdpReorderTransport _reorder;
+        bool _reorderRun;
+        bool _ended;
+        double _deadline;
+
+        static string Arg(string name)
+        {
+            var args = Environment.GetCommandLineArgs();
+            int index = Array.IndexOf(args, name);
+            if (index < 0 || index + 1 >= args.Length) throw new ArgumentException(name);
+            return args[index + 1];
+        }
+
+        public static void Trace(string message)
+        {
+            if (!_self || _self._ended) return;
+            Debug.Log($"UDP {_self._role} t={Time.realtimeSinceStartupAsDouble:F3} " +
+                      $"tick={_self._manager?.tickModule?.localTick} {message}");
+        }
+
+        string PathFor(string key) => Path.Combine(_folder, key);
+        bool Has(string key) => File.Exists(PathFor(key));
+        void Signal(string key) => File.WriteAllText(PathFor(_role + "." + key), "ok");
+        void Phase(string phase)
+        {
+            _phase = phase;
+            _deadline = Time.realtimeSinceStartupAsDouble + 40;
+            Trace(phase);
+        }
+
+        void Update()
+        {
+            if (_ended || _deadline == 0 || Time.realtimeSinceStartupAsDouble < _deadline) return;
+            Debug.LogError($"UDP timeout {_role}: {_phase}, peers={_manager.playerCount}, " +
+                           $"spawns={UdpReplica.Spawns}, despawns={UdpReplica.Despawns}");
+            _ended = true;
+            Application.Quit(2);
+        }
+
+        IEnumerator Start()
+        {
+            _self = this;
+            Application.logMessageReceived += OnLog;
+            CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+            Application.runInBackground = true;
+            QualitySettings.vSyncCount = 0;
+            Application.targetFrameRate = 120;
+            _role = Arg("-udpRole");
+            _folder = Arg("-udpResults");
+            _samples = int.Parse(Arg("-udpTicks"));
+            Phase("setup");
+            PackCollections.RegisterQueue<int>();
+            var host = new GameObject("UDP");
+            host.SetActive(false);
+            _reorderRun = Array.IndexOf(Environment.GetCommandLineArgs(), "-udpReorder") >= 0;
+            if (_reorderRun && _role == "a")
+            {
+                _reorder = host.AddComponent<UdpReorderTransport>();
+                _reorder.Bind();
+                _udp = _reorder;
+            }
+            else _udp = host.AddComponent<UDPTransport>();
+            _udp.serverPort = ushort.Parse(Arg("-udpPort"));
+            _udp.address = "127.0.0.1";
+            // LiteNetLib holds both outgoing and incoming packets for half the configured RTT.
+            if (_role != "server" && Arg("-udpWeak") == "1")
+            {
+#if !SIMULATE_NETWORK && !UNITY_EDITOR
+                throw new InvalidOperationException("This Player was built without network simulation");
+#endif
+                Trace("weak network RTT=96-104ms loss=2% per direction");
+                _udp.networkSimulation = new NetworkSimulation
+                {
+                    includeInBuild = true, simulateLatency = true, minLatency = 96, maxLatency = 104,
+                    simulatePacketLoss = true, packetLossChance = 2
+                };
+            }
+
+            _manager = host.AddComponent<NetworkManager>();
+            _manager.startServerFlags = _manager.startClientFlags = StartFlags.None;
+            _manager.transport = _udp;
+            _manager.SetNetworkRules(ScriptableObject.CreateInstance<NetworkRules>());
+            var prefabs = ScriptableObject.CreateInstance<NetworkPrefabs>();
+            prefabs.autoGenerate = false;
+            prefabs.prefabs.Add(new NetworkPrefabs.UserPrefabData
+            {
+                // A cold UnityProxy.Instantiate falls back to cloning until the pool has a prototype.
+                prefab = replicaPrefab, pooled = true, warmupCount = 1, guid = "eadd859-udp-replica"
+            });
+            _manager.SetPrefabProvider(prefabs);
+            _manager.onPlayerJoined += (player, again, server) => Trace($"join {player} reconnect={again}");
+            _manager.onPlayerLeft += (player, server) => Trace($"leave {player}");
+            _manager.onPlayerLoadedScene += (player, scene, server) => Trace($"loaded {player} scene={scene}");
+            host.SetActive(true);
+            _udp.SetStatisticsEnabled(true);
+            yield return null;
+            if (_role == "server") yield return RunServer();
+            else yield return RunClient(_role == "a" ? 1 : 2);
+            if (_ended) yield break;
+            Trace($"PASS sent={_udp.nativeBytesSent} received={_udp.nativeBytesReceived} " +
+                  $"spawns={UdpReplica.Spawns} despawns={UdpReplica.Despawns}");
+            Signal("pass");
+            _ended = true;
+            Application.Quit(0);
+        }
+
+        void OnDestroy() => Application.logMessageReceived -= OnLog;
+
+        void OnLog(string message, string stack, LogType type)
+        {
+            if (_ended || (type != LogType.Exception && type != LogType.Assert)) return;
+            _ended = true;
+            Application.Quit(3);
+        }
+
+        bool BothLoaded()
+        {
+            if (_manager.playerCount != 2 || !_manager.TryGetSceneID(gameObject.scene, out var scene)) return false;
+            foreach (var player in _manager.players)
+                if (!_manager.scenePlayersModule.IsPlayerLoadedInScene(player, scene)) return false;
+            return true;
+        }
+
+        UdpReplica Spawn()
+        {
+            var go = (GameObject)UnityProxy.Instantiate(replicaPrefab);
+            return go.GetComponent<UdpReplica>();
+        }
+
+        IEnumerator RunServer()
+        {
+            Phase("listen");
+            _manager.StartServer();
+            while (!_manager.isServer) yield return null;
+            Signal("listening");
+            Phase("waiting for two players");
+            while (!BothLoaded()) yield return null;
+            var state = Spawn();
+            Phase("wait for RPC echoes");
+            while (!state.Seen(1) || !state.Seen(2)) yield return null;
+            state.values[0] = 9;
+            while (!state.Seen(11) || !state.Seen(12)) yield return null;
+            Phase("ordered writes");
+            state.values.Clear();
+            state.values[0] = 7;
+            state.values.OnTick();
+            state.queue.Enqueue(42);
+            if (state.values[0] != 7 || state.queue.Count != 0) throw new Exception("Invalid local state");
+            if (_reorderRun)
+            {
+                for (int x = 1; x < 7; ++x)
+                {
+                    state.transform.position = new Vector3(x, 0, 0);
+                    uint previous = _manager.tickModule.localTick;
+                    while (previous == _manager.tickModule.localTick) yield return null;
+                }
+            }
+            state.transform.position = new Vector3(7, 0, 0);
+            state.Fence(1);
+            Trace("local array=7 queue=0 x=7");
+            while (!state.Seen(21) || !state.Seen(22)) yield return null;
+            Phase("reconnect B");
+            state.Fence(2);
+            while (_manager.playerCount != 1) yield return null;
+            Signal("rejoin");
+            while (!BothLoaded() || !state.Seen(32)) yield return null;
+            if (_samples > 0) yield return Sample(state);
+            Phase("pool reuse");
+            state.Despawn();
+            while (!Has("a.removed") || !Has("b.removed")) yield return null;
+            if (!state || !state.isInPool || state.isSpawned || state.isFullySpawned)
+                throw new Exception("Invalid pool state");
+            var again = Spawn();
+            if (again != state) throw new Exception("Expected the same pooled instance");
+            while (!again.Seen(41) || !again.Seen(42)) yield return null;
+            while (!Has("a.reused") || !Has("b.reused")) yield return null;
+            again.Despawn();
+            while (!Has("a.pass") || !Has("b.pass")) yield return null;
+            if (UdpReplica.Spawns != 2 || UdpReplica.Despawns != 2)
+                throw new Exception("Server callback count mismatch");
+            _manager.StopServer();
+        }
+
+        IEnumerator Echo(UdpReplica state, int code)
+        {
+            var start = Time.realtimeSinceStartupAsDouble;
+            var task = state.Echo(code);
+            while (!task.IsCompleted) yield return null;
+            if (task.GetAwaiter().GetResult() != code + 1) throw new Exception("RPC mismatch");
+            Trace($"echo={code} roundtripMs={(Time.realtimeSinceStartupAsDouble - start) * 1000:F2}");
+        }
+
+        IEnumerator RunClient(int client)
+        {
+            Phase("connect");
+            _manager.StartClient();
+            while (!_manager.isLocalPlayerReady || !UdpReplica.Active) yield return null;
+            var player = _manager.localPlayer;
+            var state = UdpReplica.Active;
+            yield return Echo(state, client);
+            while (state.values[0] != 9) yield return null;
+            if (_reorder) _reorder.Arm();
+            yield return Echo(state, 10 + client);
+            Phase("wait for observer updates");
+            while (state.lastFence < 1 || (_reorder && !_reorder.completed) ||
+                   Mathf.Abs(state.transform.position.x - 7) > .02f) yield return null;
+            if (state.observedEnqueues != 1) throw new Exception("Missing or duplicate enqueue");
+            string result = $"{state.values[0]},{state.queue.Count},{state.transform.position.x:F4}";
+            Trace("array,queue,x=" + result);
+            File.WriteAllText(PathFor(_role + ".csv"), "array,queue,x\n" + result + "\n");
+            yield return Echo(state, 20 + client);
+            while (state.lastFence < 2) yield return null;
+            if (client == 2)
+            {
+                Phase("disconnect");
+                _manager.StopClient();
+                while (_manager.clientState != ConnectionState.Disconnected || UdpReplica.Active ||
+                       !Has("server.rejoin")) yield return null;
+                Phase("restore observer");
+                _manager.StartClient();
+                while (!_manager.isLocalPlayerReady || !UdpReplica.Active) yield return null;
+                state = UdpReplica.Active;
+                if (_manager.localPlayer != player) throw new Exception("Reconnected under a different ID");
+                while (state.values[0] != 7 || state.queue.Count != 0 ||
+                       Mathf.Abs(state.transform.position.x - 7) > .02f) yield return null;
+                Trace("reconnected with current snapshot");
+                yield return Echo(state, 32);
+            }
+            Phase("despawn");
+            _deadline += _samples / (double)_manager.tickRate;
+            while (UdpReplica.Active) yield return null;
+            Signal("removed");
+            Phase("reuse");
+            while (!UdpReplica.Active) yield return null;
+            yield return Echo(UdpReplica.Active, 40 + client);
+            Signal("reused");
+            while (UdpReplica.Active) yield return null;
+            if (UdpReplica.Spawns != client + 1 || UdpReplica.Despawns != client + 1)
+                throw new Exception("Client callback count mismatch");
+            _manager.StopClient();
+        }
+
+        IEnumerator Sample(UdpReplica state)
+        {
+            Phase("sampling server ticks");
+            _deadline += _samples / (double)_manager.tickRate;
+            // The transport exposes byte/packet totals but not per-peer queue depth.
+            // Locate the two peers once, outside warmup and the measured interval.
+            var field = typeof(UDPTransport).GetField("_server",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            if (field?.GetValue(_udp) is not LiteNetLib.NetManager transport)
+                throw new InvalidOperationException("Cannot sample the UDP server");
+            var peers = new System.Collections.Generic.List<LiteNetLib.NetPeer>(2);
+            foreach (LiteNetLib.NetPeer peer in transport)
+                if (peer.ConnectionState == LiteNetLib.ConnectionState.Connected) peers.Add(peer);
+            if (peers.Count != 2) throw new InvalidOperationException("Expected two connected peers");
+            int count = -_manager.tickRate; // one second of warmup
+            var elapsed = new double[_samples];
+            long sent = 0, received = 0, allocated = 0, started = 0, tickStart = 0, finished = 0;
+            long packetsSent = 0, packetsReceived = 0;
+            int peakQueue = 0, queue = 0;
+            void Before(bool server)
+            {
+                if (!server || count >= _samples) return;
+                tickStart = Stopwatch.GetTimestamp();
+                state.values[0] = 1000 + count;
+            }
+            void After(bool server)
+            {
+                if (!server || count >= _samples) return;
+                finished = Stopwatch.GetTimestamp();
+                if (count >= 0)
+                {
+                    elapsed[count] = (finished - tickStart) * 1000.0 / Stopwatch.Frequency;
+                    queue = 0;
+                    foreach (var peer in peers)
+                    {
+                        queue += peer.GetPacketsCountInReliableQueue(0, true);
+                        queue += peer.GetPacketsCountInReliableQueue(0, false);
+                    }
+                    peakQueue = Math.Max(peakQueue, queue);
+                }
+                ++count;
+                // Measure N complete post-tick intervals, not N-1 gaps between sampled starts.
+                if (count == 0)
+                {
+                    started = finished;
+                    sent = _udp.nativeBytesSent;
+                    received = _udp.nativeBytesReceived;
+                    packetsSent = _udp.nativePacketsSent;
+                    packetsReceived = _udp.nativePacketsReceived;
+                    allocated = GC.GetAllocatedBytesForCurrentThread();
+                }
+            }
+            _manager.onPreTick += Before;
+            _manager.onPostTick += After;
+            while (count < _samples) yield return null;
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+            _manager.onPreTick -= Before;
+            _manager.onPostTick -= After;
+            double hz = _samples * (double)Stopwatch.Frequency / (finished - started);
+            Array.Sort(elapsed);
+            double p95 = elapsed[(int)Math.Ceiling(_samples * .95) - 1];
+            File.WriteAllText(PathFor("ticks.csv"),
+                "ticks,rate,hz,p50_ms,p95_ms,main_thread_bytes,sent_bytes,received_bytes," +
+                "sent_packets,received_packets,peak_queued_packets,end_queued_packets\n" +
+                $"{_samples},{_manager.tickRate},{hz:F3},{elapsed[(_samples - 1) / 2]:F6},{p95:F6},{bytes}," +
+                $"{_udp.nativeBytesSent - sent},{_udp.nativeBytesReceived - received}," +
+                $"{_udp.nativePacketsSent - packetsSent},{_udp.nativePacketsReceived - packetsReceived}," +
+                $"{peakQueue},{queue}\n");
+        }
+    }
+}

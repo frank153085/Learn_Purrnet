@@ -174,6 +174,54 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void CancellingBeforeFinalizeDropsOldWorkAndAllowsTheSameManualRegistrationAgain()
+        {
+            var id = new NetworkID(7105);
+            _hierarchy.onIdentityAdded += _ => _events.Add("added");
+            _hierarchy.ManualEarlySpawn(_identity, id);
+            _identity.QueueOnSpawned(() => _events.Add("stale"));
+            _hierarchy.ManualDespawn(_identity);
+            _hierarchy.ManualFinalizeSpawn(_identity);
+            Assert.IsEmpty(_events);
+
+            _hierarchy.ManualEarlySpawn(_identity, id);
+            _identity.QueueOnSpawned(() => _events.Add("new"));
+            _hierarchy.ManualFinalizeSpawn(_identity);
+            _hierarchy.ManualFinalizeSpawn(_identity);
+            Assert.IsTrue(_identity.isFullySpawned);
+            CollectionAssert.AreEqual(new[] { "new", "added" }, _events);
+            _hierarchy.ManualDespawn(_identity);
+            Assert.IsFalse(_identity.isFullySpawned);
+        }
+
+        [Test]
+        public void DeferredManualDespawnCannotRemoveTheSameInstanceRegisteredByARemovalListener()
+        {
+            var id = new NetworkID(7106);
+            _hierarchy.onIdentityAdded += _ => _events.Add("added");
+            _hierarchy.onIdentityRemoved += removed =>
+            {
+                _events.Add("removed");
+                if (_events.Count != 2) return;
+                _hierarchy.ManualEarlySpawn(removed, id);
+                _hierarchy.ManualFinalizeSpawn(removed);
+            };
+            _hierarchy.ManualEarlySpawn(_identity, id);
+            _identity.QueueOnSpawned(() =>
+            {
+                _hierarchy.ManualDespawn(_identity);
+                _hierarchy.ManualDespawn(_identity);
+            });
+            _hierarchy.ManualFinalizeSpawn(_identity);
+            CollectionAssert.AreEqual(new[] { "added", "removed", "added" }, _events);
+            Assert.IsTrue(_hierarchy.TryGetIdentity(id, out var live));
+            Assert.AreSame(_identity, live);
+            Assert.IsTrue(live.isFullySpawned);
+            Assert.IsFalse(live.isInPool);
+            _hierarchy.ManualDespawn(live);
+        }
+
+        [Test]
         public void ManualDespawnReentryPreservesCallbackOrderAndNextSpawnCount()
         {
             var probe = _identity.gameObject.AddComponent<NetworkIdentityOwnershipProbe>();

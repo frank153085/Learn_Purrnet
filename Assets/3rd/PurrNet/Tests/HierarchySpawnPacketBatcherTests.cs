@@ -90,6 +90,48 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void MixedBatchRoundTripPreservesPayloadOrderAndOmitsLocalTargets()
+        {
+            NetworkManager.CallAllRegisters();
+            using var batch = new SpawnPacketBatch(Scene, DisposableList<SpawnPacket>.Create(),
+                DisposableList<DespawnPacket>.Create());
+            var pose = new LocalTransform(Vector3.zero, Quaternion.identity, Vector3.one);
+            for (var i = 0; i < 2; i++)
+            {
+                var packet = Spawn(A, (ulong)(41 + i), (byte)(3 + i));
+                packet.packetIdx.scope = B;
+                packet.isAsync = packet.bypassPool = i == 1;
+                packet.prototype.framework.Add(new GameObjectFrameworkPiece(pose, new PrefabPieceID(17, 0),
+                    new NetworkID((uint)(21 + i)), 0, true, Array.Empty<int>()));
+                batch.spawnPackets.Add(packet);
+                batch.despawnPackets.Add(new DespawnPacket
+                {
+                    sceneId = Scene, parentId = new NetworkID((uint)(31 + i)), destroyAsync = i == 0
+                });
+            }
+
+            using var writer = BitPackerPool.Get();
+            Packer<SpawnPacketBatch>.Write(writer, batch);
+            using var reader = BitPackerPool.Get(writer.ToByteData());
+            using var received = Packer<SpawnPacketBatch>.Read(reader);
+            Assert.AreEqual(writer.positionInBits, reader.positionInBits);
+            Assert.AreEqual(Scene, received.sceneId);
+            Assert.AreEqual(2, received.spawnPackets.Count);
+            Assert.AreEqual(2, received.despawnPackets.Count);
+            for (var i = 0; i < 2; i++)
+            {
+                var expected = batch.spawnPackets[i];
+                var actual = received.spawnPackets[i];
+                Assert.AreEqual(expected.packetIdx.WithTarget(default), actual.packetIdx);
+                Assert.AreEqual(expected.isAsync, actual.isAsync);
+                Assert.AreEqual(expected.bypassPool, actual.bypassPool);
+                Assert.IsTrue(expected.customData.Equals(actual.customData));
+                Assert.AreEqual(expected.prototype.framework[0].id, actual.prototype.framework[0].id);
+                Assert.AreEqual(batch.despawnPackets[i], received.despawnPackets[i]);
+            }
+        }
+
+        [Test]
         public void GroupsIdenticalPayloadsIgnoringTargetsAndNotifiesEachRecipientAfterSending()
         {
             var root = new NetworkID(41);
@@ -137,6 +179,40 @@ namespace PurrNet.Tests
                 identity.SetID(id);
                 _batch.FlushIfRespawningDespawnedId(spawned);
                 CollectionAssert.AreEqual(new[] { "1,2 0/1", "clear" }, _recorder.events);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void FailedDeferredSendKeepsHeldDespawnUntilIdReuse()
+        {
+            var id = new NetworkID(12);
+            var packet = Spawn(PlayerID.Server, 0);
+            _batch.AddSpawn(PlayerID.Server, packet);
+            _batch.AddDespawn(PlayerID.Server, new DespawnPacket { sceneId = Scene, parentId = id });
+            _batch.RecordDespawn(id);
+            _batch.DeferFlush();
+            _recorder.failSend = true;
+            Assert.Throws<InvalidOperationException>(() => _batch.FlushDeferredSpawns());
+            Assert.IsTrue(packet.prototype.framework.isDisposed);
+            CollectionAssert.AreEqual(new[] { "server 1/0", "clear" }, _recorder.events);
+
+            _recorder.failSend = false;
+            _recorder.events.Clear();
+            var go = new GameObject("Reused ID");
+            go.SetActive(false);
+            try
+            {
+                var identity = go.AddComponent<NetworkIdentity>();
+                identity.SetID(id);
+                var respawn = new List<NetworkIdentity> { identity };
+                _batch.FlushIfRespawningDespawnedId(respawn);
+                _batch.FlushIfRespawningDespawnedId(respawn);
+                CollectionAssert.AreEqual(new[] { "server 0/1", "done0", "clear" }, _recorder.events);
+                Assert.IsTrue(_recorder.last.despawnPackets.isDisposed);
             }
             finally
             {

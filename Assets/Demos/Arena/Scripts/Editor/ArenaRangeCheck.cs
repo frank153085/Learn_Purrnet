@@ -24,7 +24,7 @@ namespace LearnPurrnet.Arena.Editor
         }
         public static void Run()
         {
-            EditorSceneManager.OpenScene("Assets/Arena/Scenes/ArenaLobby.unity");
+            EditorSceneManager.OpenScene(ArenaBuild.Lobby);
             SessionState.SetBool(Active, true);
             SessionState.SetFloat("ArenaRangeDeadline", (float)EditorApplication.timeSinceStartup + 85);
             EditorApplication.EnterPlaymode();

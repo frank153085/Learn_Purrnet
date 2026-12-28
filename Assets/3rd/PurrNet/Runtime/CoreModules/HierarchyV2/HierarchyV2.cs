@@ -86,14 +86,22 @@ namespace PurrNet.Modules
         /// This event is typically leveraged to perform custom logic or setup on new identities
         /// before they are fully managed by the hierarchy.
         /// </summary>
-        public event IdentityAction onEarlyIdentityAdded;
+        public event IdentityAction onEarlyIdentityAdded
+        {
+            add => _earlyAdded.Add(value);
+            remove => _earlyAdded.Remove(value);
+        }
 
         /// <summary>
         /// Triggered when a new identity is added to the network hierarchy.
         /// This event is invoked after the identity has been initialized and is ready to participate
         /// in the network lifecycle, such as spawning, synchronization, or visibility evaluation.
         /// </summary>
-        public event IdentityAction onIdentityAdded;
+        public event IdentityAction onIdentityAdded
+        {
+            add => _added.Add(value);
+            remove => _added.Remove(value);
+        }
 
         /// <summary>
         /// Triggered when a network identity is removed from the hierarchy.
@@ -199,6 +207,7 @@ namespace PurrNet.Modules
 
         public void PostPromoteToServerModule()
         {
+            using var callbacks = BeginLifecycleBatch();
             for (var i = 0; i < spawnedIdentities.Count; i++)
             {
                 var identity = spawnedIdentities[i];
@@ -551,6 +560,7 @@ namespace PurrNet.Modules
         {
             if (count > 0 && list[0] && _asServer)
             {
+                bool relayAsync = _pendingSpawns.ConsumeAsyncRelay(id);
                 for (var i = 0; i < count; i++)
                 {
                     var nid = list[i];
@@ -565,11 +575,11 @@ namespace PurrNet.Modules
                 if (lastNid && lastNid.id.HasValue)
                     _playersManager.RegisterClientLastId(spawner, lastNid.id.Value);
 
-                bool relayAsync = _pendingSpawns.ConsumeAsyncRelay(id);
                 RefreshVisibilityAfterRemoteSpawn(list[0], relayAsync);
                 _observerEvents.DrainFor(list);
             }
 
+            using var callbacks = BeginLifecycleBatch();
             bool isHost = IsServerHost();
 
             for (var i = 0; i < count; i++)
@@ -578,9 +588,10 @@ namespace PurrNet.Modules
                 if (!nid || !nid.isSpawned) continue;
 
                 nid.TriggerSpawnEvent(_asServer);
+                if (!nid || !nid.IsSpawned(_asServer)) continue;
                 if (_asServer && isHost)
                     nid.TriggerSpawnEvent(false);
-                onIdentityAdded?.Invoke(nid);
+                _added.Notify(nid);
             }
         }
 
@@ -861,12 +872,8 @@ namespace PurrNet.Modules
                 // Client-authoritative async spawns are integrated synchronously on the server so
                 // reliable packets sent immediately after the source operation cannot overtake the
                 // server identity. They still bypass pooling and relay asynchronously to observers.
-                _pendingSpawns.MarkAsyncRelay(data.packetIdx);
                 if (!CompleteSpawn(data, flushData, true))
-                {
-                    _pendingSpawns.ConsumeAsyncRelay(data.packetIdx);
                     RollbackSpawnOnClient(data.packetIdx.scope, data);
-                }
                 return;
             }
 
@@ -954,7 +961,9 @@ namespace PurrNet.Modules
                 }
                 ownsPendingEntry = true;
 
-                if (data.isAsync && !_asServer)
+                if (data.isAsync && _asServer)
+                    _pendingSpawns.MarkAsyncRelay(data.packetIdx);
+                else if (data.isAsync)
                 {
                     _pendingSpawns.MarkAsync(data.packetIdx);
                     _asyncSpawns.SendReady(data.packetIdx, true);
@@ -1027,6 +1036,7 @@ namespace PurrNet.Modules
             if (!_registry.Rollback(identity))
                 return;
 
+            CancelDeferredDespawn(identity);
             try
             {
                 onIdentityRemoved?.Invoke(identity);
@@ -1285,7 +1295,7 @@ namespace PurrNet.Modules
             for (var i = 0; i < identities.Count; i++)
             {
                 var identity = identities[i];
-                if (!identity || !identity.id.HasValue ||
+                if (!identity || !identity.id.HasValue || !identity.IsObserver(player) ||
                     identity.gameObject.GetComponent<NetworkIdentity>() != identity)
                     continue;
 
@@ -1994,38 +2004,51 @@ namespace PurrNet.Modules
             float msPerFrame)
         {
             var children = ListPool<NetworkIdentity>.Instantiate();
-            using (_despawnCollectMarker.Auto())
-                GetComponentsInChildren(gameObject, children);
-
-            if (children.Count == 0)
+            bool wasDestroyAsync = _despawnDestroyAsync;
+            try
             {
-                ListPool<NetworkIdentity>.Destroy(children);
-                return;
-            }
+                using (_despawnCollectMarker.Auto())
+                    GetComponentsInChildren(gameObject, children);
 
-            int c = children.Count;
-            for (int i = 0; i < c; i++)
-            {
-                if (!children[i].isSpawned)
+                children.RemoveAll(static child => !child || !child.isSpawned);
+                if (children.Count == 0)
+                    return;
+
+                var root = children[0];
+                if (!bypassPermissions && !root.HasDespawnAuthority(_playersManager?.localPlayerId ?? default, _asServer))
                 {
-                    children.RemoveAt(i--);
-                    --c;
+                    PurrLogger.LogError($"Despawn failed for '{gameObject.name}' due to lack of permissions.", gameObject);
+                    return;
                 }
-            }
 
-            if (c == 0)
-            {
-                ListPool<NetworkIdentity>.Destroy(children);
-                return;
-            }
-            if (!bypassPermissions &&
-                !children[0].HasDespawnAuthority(_playersManager?.localPlayerId ?? default, _asServer))
-            {
-                PurrLogger.LogError($"Despawn failed for '{gameObject.name}' due to lack of permissions.", gameObject);
-                ListPool<NetworkIdentity>.Destroy(children);
-                return;
-            }
+                if (root.isManualSpawn)
+                {
+                    ManualDespawn(root);
+                    return;
+                }
 
+                if (_lifecycleDepth != 0)
+                {
+                    DeferDespawn(root, gameObject, children, bypassPermissions, bypassBroadcast, destroyAsync, msPerFrame);
+                    return;
+                }
+
+                // CompleteBeforeDespawn can run user callbacks too. Keep their requests
+                // pending until this entire tree has been unregistered and returned.
+                using var callbacks = BeginLifecycleBatch();
+                DespawnTree(gameObject, children, bypassBroadcast, destroyAsync, msPerFrame);
+            }
+            finally
+            {
+                _despawnDestroyAsync = wasDestroyAsync;
+                ListPool<NetworkIdentity>.Destroy(children);
+            }
+        }
+
+        private void DespawnTree(GameObject gameObject, List<NetworkIdentity> children, bool bypassBroadcast,
+            bool destroyAsync, float msPerFrame)
+        {
+            int c = children.Count;
             NetworkID? localDespawnId = null;
             if (!_asServer && !bypassBroadcast)
             {
@@ -2121,8 +2144,6 @@ namespace PurrNet.Modules
             var pair = _prototypes.pools;
             using (_despawnPutBackInPoolMarker.Auto())
                 HierarchyPool.PutBackInPool(pair, gameObject, false, destroyAsync, msPerFrame);
-
-            ListPool<NetworkIdentity>.Destroy(children);
         }
 
         private void SetupIdsLocally(NetworkIdentity root, ref NetworkID baseNid)
@@ -2282,24 +2303,27 @@ namespace PurrNet.Modules
             _manager.FlushBatchedRPCs();
             onPreFinishSpawn?.Invoke(_sceneId);
             _completions.FlushFinishes(_asServer, _asyncObservers);
-            _completions.FlushLocal(IsServerHost());
+            using (BeginLifecycleBatch())
+                _completions.FlushLocal(IsServerHost());
             _spawnBatches.KickFailedPlayers();
         }
 
         private void CompleteLocalSpawn(NetworkIdentity identity, bool isHost)
         {
             identity.TriggerSpawnEvent(_asServer);
+            if (!identity || !identity.IsSpawned(_asServer)) return;
             if (_asServer && isHost)
             {
                 identity.SetIsSpawned(true, false);
                 identity.TriggerSpawnEvent(false);
             }
 
-            onIdentityAdded?.Invoke(identity);
+            _added.Notify(identity);
         }
 
         private void CatchupClient(PlayerID playerId)
         {
+            using var callbacks = BeginLifecycleBatch();
             HashSet<NetworkIdentity> hostViewRoots = null;
             if (_playersManager.keepsHostView)
                 hostViewRoots = HashSetPool<NetworkIdentity>.Instantiate();
@@ -2335,7 +2359,8 @@ namespace PurrNet.Modules
                 }
 
                 identity.TriggerSpawnEvent(false);
-                onIdentityAdded?.Invoke(identity);
+                if (!identity || !identity.IsSpawned(false)) continue;
+                _added.Notify(identity);
 
                 if (hostViewRoots != null)
                 {
@@ -2576,7 +2601,7 @@ namespace PurrNet.Modules
             identity.TriggerEarlySpawnEvent(_asServer);
             if (isHost) identity.TriggerEarlySpawnEvent(false);
 
-            onEarlyIdentityAdded?.Invoke(identity);
+            _earlyAdded.Notify(identity);
         }
 
         /// <summary>
@@ -2587,6 +2612,12 @@ namespace PurrNet.Modules
         {
             if (!_asServer && !identity.IsSpawned(false))
                 return;
+
+            if (_lifecycleDepth != 0)
+            {
+                DeferDespawn(identity, null, null);
+                return;
+            }
 
             var id = identity.GetNetworkID(_asServer) ?? identity.id;
             if (!id.HasValue || !_registry.TryBeginDestroy(id.Value, identity))
@@ -2641,14 +2672,22 @@ namespace PurrNet.Modules
         /// </summary>
         public void ManualFinalizeSpawn(NetworkIdentity identity)
         {
+            var id = identity.GetNetworkID(_asServer) ?? identity.id;
+            if (!id.HasValue || !_registry.IsRegistered(id.Value, identity) ||
+                !identity.IsSpawned(_asServer) || identity.HasCompletedSpawn(_asServer))
+                return;
+
+            using var callbacks = BeginLifecycleBatch();
             bool isHost = IsServerHost();
 
             identity.TriggerOnSpawnReceived();
 
+            if (!identity || !identity.IsSpawned(_asServer)) return;
             identity.TriggerSpawnEvent(_asServer);
+            if (!identity || !identity.IsSpawned(_asServer)) return;
             if (isHost) identity.TriggerSpawnEvent(false);
 
-            onIdentityAdded?.Invoke(identity);
+            _added.Notify(identity);
         }
 
         /// <summary>
@@ -2766,7 +2805,7 @@ namespace PurrNet.Modules
             if (_asServer && _manager.isClient)
                 identity.TriggerEarlySpawnEvent(false);
 
-            onEarlyIdentityAdded?.Invoke(identity);
+            _earlyAdded.Notify(identity);
         }
 
         private void TriggerDespawnEvent(NetworkIdentity identity, bool preserveModules = false)
@@ -2786,7 +2825,9 @@ namespace PurrNet.Modules
 
         private void UnregisterIdentity(NetworkIdentity identity, NetworkID id)
         {
+            _observerEvents.Remove(identity);
             _asyncObservers.RemoveFailedRoot(id);
+            CancelDeferredDespawn(identity);
             _registry.Remove(id, identity);
             using (UnregisterCallbacksMarker.Auto())
                 onIdentityRemoved?.Invoke(identity);
@@ -2795,6 +2836,7 @@ namespace PurrNet.Modules
         internal void CleanupDestroyedIdentity(NetworkIdentity identity)
         {
             _completions.CancelLocal(identity);
+            _observerEvents.Remove(identity);
 
             var id = identity.GetNetworkID(_asServer) ?? identity.id;
             if (!id.HasValue || !_registry.TryBeginDestroy(id.Value, identity))
@@ -2816,6 +2858,7 @@ namespace PurrNet.Modules
             if (!_registry.IsRegistered(id.Value, identity))
                 return;
 
+            CancelDeferredDespawn(identity);
             _registry.Remove(id.Value, identity);
             onIdentityRemoved?.Invoke(identity);
         }

@@ -6,17 +6,23 @@ namespace PurrNet
 {
     public partial class NetworkIdentity
     {
-        // Host roles enter and leave separately. Shared callbacks observe the count
-        // before a spawn completes and after a despawn starts.
+        // Early registration and completion are separate. A cancelled early registration
+        // must not consume the other host role's completion or the next manual spawn.
         [DontPack]
         private struct SpawnLifecycle
         {
-            private int _spawnedCount;
+            [Flags, DontPack]
+            private enum CompletedRoles : byte { None = 0, Server = 1, Client = 2 }
+
+            private CompletedRoles _completed;
             private bool _wasEarlySpawned;
             private Queue<Action> _pending;
 
-            public bool isFullySpawned => _spawnedCount > 0;
-            public bool canClearModules => _spawnedCount == 0;
+            public bool isFullySpawned => _completed != CompletedRoles.None;
+            public bool canClearModules => !isFullySpawned;
+
+            private static CompletedRoles Role(bool asServer) => asServer ? CompletedRoles.Server : CompletedRoles.Client;
+            public bool HasCompleted(bool asServer) => (_completed & Role(asServer)) != 0;
 
             public void Enqueue(Action action)
             {
@@ -26,7 +32,7 @@ namespace PurrNet
 
             public void ClearPendingSpawns()
             {
-                _spawnedCount = 0;
+                _completed = CompletedRoles.None;
                 _pending?.Clear();
             }
 
@@ -82,6 +88,24 @@ namespace PurrNet
                 }
             }
 
+            private void DrainPendingSpawns(NetworkIdentity identity)
+            {
+                // Callbacks may append more work to this spawn. A failed item is never retried.
+                while (_pending is { Count: > 0 })
+                {
+                    if (!identity) return;
+                    var action = _pending.Dequeue();
+                    try
+                    {
+                        action.Invoke();
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e);
+                    }
+                }
+            }
+
             public void NotifySpawn(NetworkIdentity identity, bool asServer)
             {
                 try
@@ -95,6 +119,7 @@ namespace PurrNet
 
                 for (int i = 0; i < identity._moduleRegistry.registered.Count; i++)
                 {
+                    if (!identity.IsSpawned(asServer)) return;
                     try
                     {
                         identity._moduleRegistry.registered[i].OnSpawn(asServer);
@@ -105,11 +130,13 @@ namespace PurrNet
                     }
                 }
 
-                if (_spawnedCount == 0)
+                if (!isFullySpawned)
                 {
-                    // Drain newly enqueued work too. An exception leaves the remaining queue intact.
-                    while (_pending is { Count: > 0 })
-                        _pending.Dequeue().Invoke();
+                    // DestroyImmediate bypasses hierarchy scheduling and unregisters
+                    // the identity synchronously. Its remaining callbacks are stale.
+                    if (!identity.IsSpawned(asServer)) return;
+                    DrainPendingSpawns(identity);
+                    if (!identity || !identity.IsSpawned(asServer)) return;
 
                     try
                     {
@@ -122,6 +149,7 @@ namespace PurrNet
 
                     for (int i = 0; i < identity._moduleRegistry.registered.Count; i++)
                     {
+                        if (!identity.IsSpawned(asServer)) return;
                         try
                         {
                             identity._moduleRegistry.registered[i].OnSpawn();
@@ -133,13 +161,17 @@ namespace PurrNet
                     }
                 }
 
-                _spawnedCount++;
+                if (identity && identity.IsSpawned(asServer))
+                    _completed |= Role(asServer);
             }
 
             public void NotifyDespawn(NetworkIdentity identity, bool asServer)
             {
-                --_spawnedCount;
+                bool completed = HasCompleted(asServer);
+                _completed &= ~Role(asServer);
                 _wasEarlySpawned = false;
+                if (!completed && !identity.IsSpawned(!asServer))
+                    _pending?.Clear();
 
                 try
                 {
@@ -162,7 +194,7 @@ namespace PurrNet
                     }
                 }
 
-                if (_spawnedCount == 0)
+                if (completed && !isFullySpawned)
                 {
                     try
                     {

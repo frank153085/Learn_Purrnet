@@ -12,9 +12,13 @@ namespace LearnPurrnet.Arena.Editor
         public override void PrepareForBuild(BuildPlayerContext context)
         {
             var options = context.BuildPlayerOptions;
-            var scenes = options.scenes ?? Array.Empty<string>();
-            if (!scenes.Any(p => p.StartsWith("Assets/Arena/",StringComparison.Ordinal))) return;
             bool development = (options.extraScriptingDefines ?? Array.Empty<string>()).Contains("ARENA_DEV");
+            ValidateScenes(options.scenes ?? Array.Empty<string>(), development);
+        }
+
+        internal static void ValidateScenes(string[] scenes, bool development)
+        {
+            if (!scenes.Any(p => p.StartsWith(ArenaBuild.Root, StringComparison.Ordinal))) return;
             var games = ArenaCatalog.Create(development);
             var views = new Dictionary<ushort,Func<Scene,RoomMembership,Action,IRoomView>>();
             ArenaCatalog.RegisterViews(views,null,development);
@@ -24,8 +28,11 @@ namespace LearnPurrnet.Arena.Editor
                 .ToDictionary(g => g.scenePath,g => g.id == ShooterGame.Coop);
             foreach (string path in scenes.Distinct())
             {
+                if (!path.StartsWith(ArenaBuild.Root, StringComparison.Ordinal)) continue;
+                if (!AssetDatabase.LoadAssetAtPath<SceneAsset>(path))
+                    throw new BuildFailedException($"Arena scene not found: {path}");
                 if (shooterMaps.TryGetValue(path,out bool coop)) ShooterMapValidation.Validate(path,coop);
-                else if (path.StartsWith("Assets/Arena/",StringComparison.Ordinal)) ShooterMapValidation.Validate(path,null);
+                else ShooterMapValidation.Validate(path,null);
             }
         }
     }

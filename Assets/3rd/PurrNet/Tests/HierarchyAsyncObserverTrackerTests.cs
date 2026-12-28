@@ -164,6 +164,31 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void LateReadyCannotPromoteTheSameIdentitiesInANewTransaction()
+        {
+            Stage(Player);
+            _tracker.MarkSent(Id);
+            _tracker.CancelIntersecting(Player, _transaction);
+            var replacement = new SpawnID(4, Player, default);
+            Assert.IsTrue(_root.TryAddObserver(Player));
+            Assert.IsTrue(_child.TryAddObserver(Player));
+            Assert.IsTrue(_tracker.MoveToPending(replacement, Player, _transaction));
+            _tracker.MarkSent(replacement);
+
+            _tracker.ReceiveReady(Player, Id, true);
+            _tracker.ReceiveReady(Player, Id, false);
+            Assert.IsTrue(_tracker.IsPending(replacement));
+            Assert.IsFalse(_root.IsObserver(Player));
+            Assert.IsEmpty(_events);
+            Assert.IsEmpty(_finishes);
+
+            _tracker.ReceiveReady(Player, replacement, true);
+            _tracker.ReceiveReady(Player, replacement, true);
+            CollectionAssert.AreEqual(new[] { "Root", "Child", "State" }, _events);
+            CollectionAssert.AreEqual(new[] { replacement }, _finishes);
+        }
+
+        [Test]
         public void ExplicitFailureSuppressesRetryUntilVisibilityLossOfADescendant()
         {
             Stage(Player);

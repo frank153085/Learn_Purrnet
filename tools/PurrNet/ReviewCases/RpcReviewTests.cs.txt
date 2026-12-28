@@ -1,0 +1,159 @@
+using System;
+using System.Collections;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Transports;
+using UnityEngine;
+using UnityEngine.TestTools;
+using Object = UnityEngine.Object;
+
+namespace PurrNet.Tests
+{
+    public sealed class RpcReviewProbe : NetworkIdentity
+    {
+        [ServerRpc(requireOwnership: true, asyncTimeoutInSec: 1f)]
+        public Task<int> OwnerOnlyRequest() => Task.FromResult(42);
+    }
+
+    public sealed class RpcReviewTests
+    {
+        private readonly NetworkManagerHostSmokeTests _host = new NetworkManagerHostSmokeTests();
+        private NetworkManager _manager;
+        private RpcReviewProbe _probe;
+
+        [UnitySetUp]
+        public IEnumerator SetUp()
+        {
+            yield return _host.CreateManager();
+            _manager = NetworkManager.main;
+            var go = new GameObject("RPC review probe");
+            go.SetActive(false);
+            _probe = go.AddComponent<RpcReviewProbe>();
+            _probe.skipSceneAutoSpawning = true;
+        }
+
+        [UnityTearDown]
+        public IEnumerator TearDown()
+        {
+            if (_probe)
+            {
+                _probe.ResetIdentity();
+                Object.Destroy(_probe.gameObject);
+            }
+            yield return _host.DestroyManager();
+        }
+
+        private static IEnumerator Until(Func<bool> ready, string phase)
+        {
+            double deadline = Time.realtimeSinceStartupAsDouble + 8;
+            while (!ready())
+            {
+                Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, phase);
+                yield return null;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator RegularServerRejectionForPlayerTarget() => CheckRejection(false, false);
+
+        [UnityTest]
+        public IEnumerator ImmediateServerRejectionForPlayerTarget() => CheckRejection(true, false);
+
+        [UnityTest]
+        public IEnumerator ControlServerRejectionForServerTarget() => CheckRejection(false, true);
+
+        private IEnumerator CheckRejection(bool immediate, bool serverTarget)
+        {
+            _manager.StartHost();
+            yield return Until(() => _manager.isHost && _manager.isLocalPlayerReady, "host login");
+            var client = _manager.GetModule<RpcRequestResponseModule>(false);
+            var receiver = _manager.GetModule<PlayersManager>(false);
+            var target = serverTarget ? PlayerID.Server : new PlayerID(77, false);
+            var call = client.GetNextId<int>(target, 1f, out var request);
+            var channel = immediate ? Channel.Unreliable : Channel.ReliableOrdered;
+            int received = 0;
+            RpcRejection packet = default;
+            void Observe(RpcRejection value)
+            {
+                if ((uint)value.id != request.id) return;
+                received++;
+                packet = value;
+            }
+            receiver.Subscribe<RpcRejection>((_, data, _) => Observe(data));
+            receiver.Subscribe<ImmediateRpcRejection>((_, data, _) => Observe(data.rejection));
+            if (serverTarget)
+            {
+                _manager.GetModule<RpcRequestResponseModule>(true)
+                    .SendRejection(_manager.localPlayer, request.id, RpcError.NotObserver, channel, immediate);
+            }
+            else
+            {
+                // Enter at server validation for a non-observer. The response traverses LocalTransport.
+                _probe.SetIdentity(_manager, null, default, true, false);
+                Assert.IsFalse(_probe.IsObserver(target));
+                var signature = new RPCSignature { type = RPCType.TargetRPC, channel = channel, immediate = immediate };
+                var info = new RPCInfo { manager = _manager, sender = _manager.localPlayer, asServer = true,
+                    compileTimeSignature = signature, receivedImmediate = immediate };
+                var rpc = new RPCPacket { targetPlayerId = target };
+                Assert.IsFalse(_probe.ValidateIncomingRPC(info, signature, rpc, true, request.id, true));
+            }
+            yield return Until(() => received > 0 && call.IsCompleted, "rejection delivery and task completion");
+            Assert.AreEqual(1, received);
+            Assert.AreEqual(RpcError.NotObserver, packet.error);
+            Assert.IsTrue(call.IsFaulted);
+            var error = call.Exception.GetBaseException();
+            Assert.IsInstanceOf<RpcRejectedException>(error, error.ToString());
+            Assert.AreEqual(RpcError.NotObserver, ((RpcRejectedException)error).error);
+        }
+
+        [UnityTest]
+        public IEnumerator ControlNoReplyTimesOut()
+        {
+            _manager.StartHost();
+            yield return Until(() => _manager.isHost && _manager.isLocalPlayerReady, "host login");
+            var call = _manager.GetModule<RpcRequestResponseModule>(false)
+                .GetNextId<int>(new PlayerID(77, false), 0.1f, out _);
+            yield return Until(() => call.IsCompleted, "no response timeout");
+            Assert.IsTrue(call.IsFaulted);
+            Assert.IsInstanceOf<TimeoutException>(call.Exception.GetBaseException());
+        }
+
+        // Provide just the client role so the generated ServerRpc wrapper takes its remote branch.
+        private sealed class ClientTransport : LocalTransport, ITransport
+        {
+            public new event OnConnectionState onConnectionState;
+            public new ConnectionState clientState { get; private set; } = ConnectionState.Disconnected;
+            protected override void StartClientInternal()
+            {
+                onConnectionState?.Invoke(clientState = ConnectionState.Connecting, false);
+                onConnectionState?.Invoke(clientState = ConnectionState.Connected, false);
+            }
+            void IConnectable.Disconnect() =>
+                onConnectionState?.Invoke(clientState = ConnectionState.Disconnected, false);
+        }
+
+        [UnityTest]
+        public IEnumerator LocalOwnershipFailureMustNotWaitForNetworkTimeout()
+        {
+            _manager.transport = _manager.gameObject.AddComponent<ClientTransport>();
+            _manager.StartClient();
+            yield return Until(() => _manager.isClientOnly, "client role");
+            _probe.SetIdentity(_manager, null, default, false, false);
+            _probe.SetID(new NetworkID(901));
+            Assert.IsTrue(_probe.isSpawned);
+            Assert.IsFalse(_probe.isOwner);
+            Assert.IsFalse(_manager.networkRules.ShouldIgnoreRequireOwner());
+            LogAssert.Expect(LogType.Error, new Regex("without ownership"));
+            var call = _probe.OwnerOnlyRequest();
+            Assert.IsFalse(_manager.GetModule<RPCModule>(false).hasPendingBatchedRPCs);
+            yield return Until(() => call.IsCompleted, "locally rejected task");
+            Assert.IsTrue(call.IsFaulted);
+            var error = call.Exception.GetBaseException();
+            Assert.IsNotInstanceOf<TimeoutException>(error, error.ToString());
+        }
+    }
+}
+
+

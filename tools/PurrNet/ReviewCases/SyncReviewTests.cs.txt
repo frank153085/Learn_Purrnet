@@ -1,0 +1,332 @@
+using System.Collections;
+using System.Collections.Generic;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Transports;
+using UnityEngine;
+using UnityEngine.TestTools;
+using Stats = PurrNet.Profiler.Statistics;
+
+namespace PurrNet.Tests
+{
+    // Capture send order at the real host's observer dispatch boundary. The local host
+    // shares the identity, so this deliberately makes no assertion on remote receipt.
+    public sealed class SyncSendOrderReviewTests
+    {
+        private bool _background;
+        private NetworkManager _manager;
+        private NetworkRules _rules;
+        private NetworkPrefabs _prefabs;
+        private NetworkIdentity _identity;
+        private HierarchyV2 _hierarchy;
+
+        [UnitySetUp]
+        public IEnumerator StartHost()
+        {
+            _background = Application.runInBackground;
+            var host = new GameObject("Sync review host");
+            host.SetActive(false);
+            _rules = ScriptableObject.CreateInstance<NetworkRules>();
+            _prefabs = ScriptableObject.CreateInstance<NetworkPrefabs>();
+            _prefabs.autoGenerate = false;
+            var transport = host.AddComponent<LocalTransport>();
+            _manager = host.AddComponent<NetworkManager>();
+            _manager.startServerFlags = _manager.startClientFlags = StartFlags.None;
+            _manager.transport = transport;
+            _manager.SetNetworkRules(_rules);
+            _manager.SetPrefabProvider(_prefabs);
+            host.SetActive(true);
+            yield return null;
+            _manager.StartHost();
+            var deadline = Time.realtimeSinceStartupAsDouble + 10;
+            while (!_manager.isHost || !_manager.isLocalPlayerReady ||
+                   !_manager.TryGetSceneID(host.scene, out var id) ||
+                   !_manager.scenePlayersModule.IsPlayerLoadedInScene(_manager.localPlayer, id))
+            {
+                Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, "Local host setup");
+                yield return null;
+            }
+            Assert.IsTrue(_manager.TryGetSceneID(host.scene, out var scene));
+            Assert.IsTrue(_manager.GetModule<HierarchyFactory>(true).TryGetHierarchy(scene, out _hierarchy));
+            var go = new GameObject("Sync review sender");
+            go.SetActive(false);
+            _identity = go.AddComponent<NetworkIdentity>();
+            _identity.PreparePrefabInfo(72, 0, false, false);
+            _hierarchy.ManualEarlySpawn(_identity, new NetworkID(751));
+        }
+
+        [UnityTearDown]
+        public IEnumerator StopHost()
+        {
+            try
+            {
+                if (_identity && _identity.isSpawned) _hierarchy.ManualDespawn(_identity);
+                if (_identity) Object.Destroy(_identity.gameObject);
+                if (_manager && _manager.isClient) _manager.StopClient();
+                if (_manager && _manager.isServer) _manager.StopServer();
+                yield return null;
+            }
+            finally
+            {
+                if (_prefabs) NetworkPoolManager.RemovePool(_prefabs);
+                if (_manager) Object.Destroy(_manager.gameObject);
+                if (_prefabs) Object.Destroy(_prefabs);
+                if (_rules) Object.Destroy(_rules);
+                Application.runInBackground = _background;
+            }
+            yield return null;
+        }
+
+        // Play back only these two known-argument sequences against the weaver's actual
+        // handlers on a separate module. The test never pretends to send over a socket.
+        private static T Replay<T>(T module, List<string> names) where T : NetworkModule
+        {
+            var go = new GameObject("Independent review receiver");
+            go.SetActive(false);
+            try
+            {
+                var parent = go.AddComponent<NetworkIdentity>();
+                parent.RegisterModuleInternal("replica", typeof(T).Name, module, true);
+                Assert.IsFalse(module.isHost);
+                if (module is SyncArray<int> array) array[0] = 9;
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic;
+                foreach (var name in names)
+                {
+                    var method = System.Array.Find(typeof(T).GetMethods(flags),
+                        candidate => candidate.Name.StartsWith(name + "_Original_", System.StringComparison.Ordinal));
+                    Assert.IsNotNull(method, name);
+                    object[] args = name switch
+                    {
+                        "SendSetToAll" => new object[] { 0, 7 },
+                        "SendEnqueueToAll" => new object[] { 42 },
+                        "SendClearToAll" or "SendDequeueToAll" => new object[0],
+                        _ => throw new System.InvalidOperationException(name)
+                    };
+                    method.Invoke(module, args);
+                }
+                return module;
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        private List<string> Capture(NetworkModule module, System.Action change)
+        {
+            PurrNet.Packing.PackCollections.RegisterQueue<int>();
+            _identity.RegisterModuleInternal("sample", module.GetType().Name, module, true);
+            _hierarchy.ManualFinalizeSpawn(_identity);
+            _hierarchy.ManualAddObserver(_identity, _manager.localPlayer);
+            Assert.IsTrue(_identity.isFullySpawned);
+            Assert.AreEqual(1, _identity.observers.Count);
+            bool paused = Stats.paused;
+            Stats.paused = false;
+            Stats.inspecting++;
+            try
+            {
+                change();
+                Stats.MarkEndOfSampling();
+                var samples = Stats.samples;
+                var methods = new List<string>();
+                foreach (var rpc in samples[samples.Count - 1].sentRpcs)
+                    if (rpc.context == _identity && rpc.rpcType == RPCType.ObserversRPC)
+                        methods.Add(rpc.method);
+                Debug.Log("Sync dispatch order = " + string.Join(", ", methods));
+                return methods;
+            }
+            finally
+            {
+                Stats.inspecting--;
+                Stats.paused = paused;
+                _manager.GetModule<RPCModule>(true).TransferToNewServer();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ClearThenSetMustDispatchClearFirst()
+        {
+            var a = new SyncArray<int>(1);
+            a[0] = 9;
+            var methods = Capture(a, () => { a.Clear(); a[0] = 7; a.OnTick(); });
+            Assert.AreEqual(7, a[0]);
+            var remote = Replay(new SyncArray<int>(1), methods);
+            Assert.AreEqual(a[0], remote[0], "Sender vs handler replay: " + string.Join(",", methods));
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator ReentrantDequeueMustDispatchAfterEnqueue()
+        {
+            var q = new SyncQueue<int>();
+            var methods = Capture(q, () =>
+            {
+                q.onChanged += c => { if (c.operation == SyncQueueOperation.Enqueued) q.Dequeue(); };
+                q.Enqueue(42);
+            });
+            Assert.AreEqual(0, q.Count);
+            var remote = Replay(new SyncQueue<int>(), methods);
+            Assert.AreEqual(q.Count, remote.Count, "Sender vs handler replay: " + string.Join(",", methods));
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator ControlSequentialEnqueueThenDequeue()
+        {
+            var q = new SyncQueue<int>();
+            var methods = Capture(q, () => { q.Enqueue(42); q.Dequeue(); });
+            CollectionAssert.AreEqual(new[] { "SendEnqueueToAll", "SendDequeueToAll" }, methods);
+            Assert.AreEqual(0, Replay(new SyncQueue<int>(), methods).Count);
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator ControlClearThenFlushThenSet()
+        {
+            var a = new SyncArray<int>(1);
+            a[0] = 9;
+            var methods = Capture(a, () => { a.Clear(); a.OnTick(); a[0] = 7; });
+            CollectionAssert.AreEqual(new[] { "SendClearToAll", "SendSetToAll" }, methods);
+            Assert.AreEqual(7, Replay(new SyncArray<int>(1), methods)[0]);
+            yield break;
+        }
+    }
+
+    // Registry and in-process state only. No transport, spawn or remote delivery.
+    public sealed class SyncReviewTests
+    {
+        private NetworkIdentity _identity;
+
+        [SetUp]
+        public void SetUp()
+        {
+            var go = new GameObject("Sync review");
+            go.SetActive(false);
+            _identity = go.AddComponent<NetworkIdentity>();
+        }
+
+        [TearDown]
+        public void TearDown() => Object.DestroyImmediate(_identity.gameObject);
+
+        private T Register<T>(T module) where T : NetworkModule
+        {
+            _identity.RegisterModuleInternal("sample", typeof(T).Name, module, true);
+            Assert.AreSame(_identity, module.parent);
+            return module;
+        }
+
+        [Test]
+        public void ResetIdentityRestoresInitiallyEmptyQueue()
+        {
+            var q = Register(new SyncQueue<int>());
+            q.Enqueue(42);
+            Assert.AreEqual(42, q.Peek());
+            _identity.ResetIdentity();
+            Assert.AreEqual(0, q.Count);
+        }
+
+        [Test]
+        public void ResetIdentityRestoresInitiallyEmptySet()
+        {
+            var s = Register(new SyncHashSet<int>());
+            Assert.IsTrue(s.Add(42));
+            _identity.ResetIdentity();
+            Assert.AreEqual(0, s.Count);
+        }
+
+        [Test]
+        public void ResetIdentityRestoresArrayContents()
+        {
+            var a = Register(new SyncArray<int>(1));
+            a[0] = 42;
+            Assert.AreEqual(42, a[0]);
+            _identity.ResetIdentity();
+            CollectionAssert.AreEqual(new[] { 0 }, a.ToArray());
+        }
+
+        [Test]
+        public void ControlResetIdentityRestoresList()
+        {
+            var l = Register(new SyncList<int>());
+            l.Add(42);
+            Assert.AreEqual(1, l.Count);
+            _identity.ResetIdentity();
+            Assert.AreEqual(0, l.Count);
+        }
+
+        [Test]
+        public void ControlResetIdentityRestoresDictionary()
+        {
+            var d = Register(new SyncDictionary<int, int>());
+            d.Add(1, 42);
+            Assert.AreEqual(1, d.Count);
+            _identity.ResetIdentity();
+            Assert.AreEqual(0, d.Count);
+        }
+
+        [Test]
+        public void ControlResetIdentityRestoresVariable()
+        {
+            var v = Register(new SyncVar<int>());
+            v.value = 42;
+            Assert.AreEqual(42, v.value);
+            _identity.ResetIdentity();
+            Assert.AreEqual(0, v.value);
+        }
+
+        [Test]
+        public void ReentrantWritePreservesBothOldAndNewValuePairs()
+        {
+            var v = Register(new SyncVar<int>());
+            var pairs = new List<string>();
+            v.onChanged += n => { if (n == 1) v.value = 2; };
+            v.onChangedWithOld += (old, current) => pairs.Add($"{old}->{current}");
+            v.value = 1;
+            Assert.AreEqual(2, v.value);
+            // Verify pair integrity without imposing an order on nested notifications.
+            CollectionAssert.AreEquivalent(new[] { "0->1", "1->2" }, pairs);
+        }
+
+        [Test]
+        public void ControlSequentialWritesReportBothOldAndNewValuePairs()
+        {
+            var v = Register(new SyncVar<int>());
+            var pairs = new List<string>();
+            v.onChangedWithOld += (old, current) => pairs.Add($"{old}->{current}");
+            v.value = 1;
+            v.value = 2;
+            CollectionAssert.AreEqual(new[] { "0->1", "1->2" }, pairs);
+        }
+
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        [TestCase(false, false)]
+        public void ModuleRoleMatchesParent(bool ownerHasAuthority, bool asServer)
+        {
+            var module = Register(new SyncVar<int>());
+            Assert.AreEqual(_identity.IsController(ownerHasAuthority, asServer),
+                module.IsController(ownerHasAuthority, asServer));
+        }
+        [Test, Category("Characterization")]
+        public void CharacterizeToListAliasWithoutNotification()
+        {
+            // Existing clients rely on aliasing. This observation does not require a copy contract.
+            var l = Register(new SyncList<int>());
+            int callbacks = 0;
+            l.onChanged += _ => callbacks++;
+            l.ToList().Add(7);
+            Assert.AreEqual(0, callbacks);
+            Assert.AreEqual(1, l.Count);
+        }
+
+        [Test]
+        public void ControlToDictionarySnapshotDoesNotMutateSource()
+        {
+            var d = Register(new SyncDictionary<int, int>());
+            d.ToDictionary().Add(1, 7);
+            Assert.AreEqual(0, d.Count);
+        }
+    }
+}
+
+
+

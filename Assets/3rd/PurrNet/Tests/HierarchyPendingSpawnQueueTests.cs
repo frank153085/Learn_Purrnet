@@ -123,15 +123,34 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void BufferedFinishBeforeRegistrationKeepsAsyncRootCancellable()
+        {
+            _root.SetIsSpawned(false, true);
+            _queue.ReceiveFinish(Id, Sender);
+            var list = Stage(Id);
+            _queue.MarkAsync(Id);
+            _queue.ReplayFinish(Id);
+            Assert.IsTrue(_queue.Contains(Id));
+            Assert.IsFalse(list.isDisposed);
+
+            _queue.CancelAsyncRoot(_root);
+            Assert.IsFalse(_queue.Contains(Id));
+            Assert.IsTrue(list.isDisposed);
+            Assert.IsEmpty(_finished);
+        }
+
+        [Test]
         public void DestroyedRootDropsBufferedFinishAndReleasesList()
         {
             _queue.ReceiveFinish(Id, Sender);
             var list = Stage(Id);
+            _queue.MarkAsyncRelay(Id);
             _root.SetIsSpawned(false, true);
             Object.DestroyImmediate(_root);
             _queue.ReplayFinish(Id);
             Assert.IsTrue(list.isDisposed);
             Assert.IsFalse(_queue.Contains(Id));
+            Assert.IsFalse(_queue.ConsumeAsyncRelay(Id));
             Assert.IsEmpty(_finished);
         }
 
@@ -158,14 +177,30 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void DuplicateRollbackKeepsOriginalAsyncRootCancellable()
+        {
+            var original = Stage(Id);
+            _queue.MarkAsync(Id);
+            using var duplicate = DisposableList<NetworkIdentity>.Create();
+            Assert.IsFalse(_queue.TryStage(Id, duplicate));
+            Assert.IsTrue(_queue.Rollback(Id, false).isDisposed);
+            _queue.CancelAsyncRoot(_root);
+            Assert.IsFalse(_queue.Contains(Id));
+            Assert.IsTrue(original.isDisposed);
+            Assert.IsFalse(duplicate.isDisposed);
+        }
+
+        [Test]
         public void DuplicateRollbackCannotDisposeOriginalAndOwnedRollbackTransfersTheLease()
         {
             var original = Stage(Id);
+            _queue.MarkAsyncRelay(Id);
             using var duplicate = DisposableList<NetworkIdentity>.Create();
             Assert.IsFalse(_queue.TryStage(Id, duplicate));
             Assert.IsTrue(_queue.Rollback(Id, false).isDisposed);
             Assert.IsTrue(_queue.Contains(Id));
             Assert.IsFalse(original.isDisposed);
+            Assert.IsTrue(_queue.ConsumeAsyncRelay(Id));
 
             _queue.MarkAsyncRelay(Id);
             var owned = _queue.Rollback(Id, true);

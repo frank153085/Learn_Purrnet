@@ -15,7 +15,7 @@ namespace LearnPurrnet.Arena.Editor
             {
                 if (!views.TryGetValue(game.id, out var view) || view == null)
                     throw new BuildFailedException($"Game {game.id} ({game.name}) has no client view");
-                if (selectedScenes.Contains("Assets/Arena/Scenes/ArenaLobby.unity") && !selectedScenes.Contains(game.scenePath))
+                if (selectedScenes.Contains(ArenaBuild.Lobby) && !selectedScenes.Contains(game.scenePath))
                     throw new BuildFailedException($"Lobby game {game.id} ({game.name}) missing from build: {game.scenePath}");
                 if (!AssetDatabase.LoadAssetAtPath<SceneAsset>(game.scenePath))
                     throw new BuildFailedException($"Game {game.id} scene not found: {game.scenePath}");

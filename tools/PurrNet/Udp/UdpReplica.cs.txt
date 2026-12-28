@@ -1,0 +1,57 @@
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using PurrNet;
+using UnityEngine;
+
+namespace PurrNetBaseline
+{
+    public sealed class UdpReplica : NetworkBehaviour
+    {
+        public readonly SyncArray<int> values = new SyncArray<int>(1);
+        public readonly SyncQueue<int> queue = new SyncQueue<int>();
+        public static UdpReplica Active { get; private set; }
+        public static int Spawns { get; private set; }
+        public static int Despawns { get; private set; }
+        readonly HashSet<int> _receipts = new HashSet<int>();
+        public int lastFence { get; private set; }
+        public int observedEnqueues { get; private set; }
+
+        protected override void OnSpawned()
+        {
+            Active = this;
+            ++Spawns;
+            _receipts.Clear();
+            lastFence = observedEnqueues = 0;
+            queue.onChanged += RecordQueue;
+            UdpProbe.Trace($"spawn {Spawns} instance={GetInstanceID()} id={id} full={isFullySpawned}");
+        }
+
+        protected override void OnDespawned()
+        {
+            queue.onChanged -= RecordQueue;
+            if (Active == this) Active = null;
+            UdpProbe.Trace($"despawn {++Despawns} instance={GetInstanceID()}");
+        }
+
+        protected override void OnPoolReset() => UdpProbe.Trace($"reset instance={GetInstanceID()}");
+
+        void RecordQueue(SyncQueueChange<int> change)
+        {
+            if (change.operation != SyncQueueOperation.Enqueued) return;
+            ++observedEnqueues;
+            if (isServer) queue.Dequeue();
+        }
+
+        [ServerRpc(requireOwnership: false)]
+        public Task<int> Echo(int code)
+        {
+            _receipts.Add(code);
+            return Task.FromResult(code + 1);
+        }
+
+        public bool Seen(int code) => _receipts.Contains(code);
+
+        [ObserversRpc]
+        public void Fence(int phase) => lastFence = phase;
+    }
+}

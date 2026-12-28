@@ -79,6 +79,71 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void DrainDuringRemovalKeepsOtherObserversAndDefersTheNewRegistration()
+        {
+            var first = new PlayerID(1, false);
+            var next = new PlayerID(2, false);
+            bool removed = false;
+            _a.onObserverAdded += player =>
+            {
+                if (removed || player != first) return;
+                removed = true;
+                _batch.Remove(player, _a);
+                _batch.Add(player, _a, false);
+            };
+            _batch.Add(first, _a, false);
+            _batch.Add(next, _a, false);
+            using var selected = DisposableList<NetworkIdentity>.Create();
+            selected.Add(_a);
+            _batch.DrainFor(selected);
+            CollectionAssert.AreEqual(new[] { "A1", "A2", "late2" }, _events);
+            _events.Clear();
+            _batch.Flush();
+            CollectionAssert.AreEqual(new[] { "A1", "late1" }, _events);
+        }
+
+        [Test]
+        public void RemovalDuringGroupedNotificationSuppressesCancelledPlayersAndReusedIdentities()
+        {
+            var first = new PlayerID(1, false);
+            var other = new PlayerID(2, false);
+            _a.onObserverAdded += _ =>
+            {
+                _batch.Remove(other, _a);
+                _batch.Remove(_b);
+                _b.SetIsSpawned(false, true);
+                _b.SetIsSpawned(true, true);
+                _batch.Add(other, _b, false);
+                _batch.Flush();
+            };
+            _batch.Add(first, _a, false);
+            _batch.Add(other, _a, false);
+            _batch.Add(first, _b, false);
+            _batch.Flush();
+            CollectionAssert.AreEqual(new[] { "A1", "late1" }, _events);
+            _events.Clear();
+            _batch.Flush();
+            CollectionAssert.AreEqual(new[] { "B2", "late2" }, _events);
+        }
+
+        [Test]
+        public void LateObserverExceptionDoesNotReplayOrDropTheNextGroup()
+        {
+            _batch = new ObserverEventBatch((player, _) =>
+            {
+                if (player.id.value == 1) throw new System.InvalidOperationException("late observer");
+                _events.Add($"late{player.id.value}");
+            });
+            _batch.Add(new PlayerID(1, false), _a, false);
+            _batch.Add(new PlayerID(2, false), _b, false);
+            UnityEngine.TestTools.LogAssert.Expect(LogType.Exception,
+                new System.Text.RegularExpressions.Regex("InvalidOperationException: late observer"));
+            _batch.Flush();
+            _batch.Flush();
+            CollectionAssert.AreEqual(new[] { "A1", "B2", "late2" }, _events);
+        }
+
+        [Test]
         public void RollbackAndDespawnSuppressCallbacksWhileNewEventsWaitForNextFlush()
         {
             _batch.Add(new PlayerID(1, false), _a, false);

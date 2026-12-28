@@ -7,8 +7,14 @@ namespace LearnPurrnet.Arena
     {
         public ArenaRoomView prefab;
 #if UNITY_EDITOR
-        public static ArenaRoomView EditorPrefab() =>
-            UnityEditor.AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Arena/Prefabs/DuelView.prefab").GetComponent<ArenaRoomView>();
+        public static ArenaRoomView EditorPrefab()
+        {
+            const string path = "Assets/Demos/Arena/Prefabs/DuelView.prefab";
+            var root = UnityEditor.AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            if (!root || !root.TryGetComponent<ArenaRoomView>(out var view))
+                throw new System.InvalidOperationException($"Missing ArenaRoomView at {path}");
+            return view;
+        }
 #endif
     }
 }

@@ -125,8 +125,19 @@ namespace PurrNet.Modules
             _heldDespawnedIds.Clear();
             _heldDespawnedIds.AddRange(_despawnedSinceFlush);
 
-            Flush();
+            try
+            {
+                Flush();
+            }
+            finally
+            {
+                // A failed spawn send must not drop unrelated despawns or their ordering barrier.
+                RestoreHeldDespawns();
+            }
+        }
 
+        private void RestoreHeldDespawns()
+        {
             for (var i = 0; i < _heldDespawns.Count; i++)
             {
                 var (player, despawns) = _heldDespawns[i];

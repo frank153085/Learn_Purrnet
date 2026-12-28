@@ -1213,8 +1213,13 @@ namespace PurrNet
             }
         }
 
+        internal bool HasCompletedSpawn(bool asServer) => _spawnLifecycle.HasCompleted(asServer);
+
         internal void TriggerSpawnEvent(bool asServer)
         {
+            if (_spawnLifecycle.HasCompleted(asServer))
+                return;
+
             RecacheHasConnectedOwner();
 
             _subscriptions.OnSpawn(this, asServer);
@@ -1437,6 +1442,10 @@ namespace PurrNet
         protected virtual void OnObserversAdded(IReadOnlyList<PlayerID> players, bool isSpawner) { }
 
         public void TriggerOnObserversAdded(IReadOnlyList<PlayerID> players, bool isSpawner)
+            => TriggerOnObserversAdded(players, isSpawner, default);
+
+        internal void TriggerOnObserversAdded(IReadOnlyList<PlayerID> players, bool isSpawner,
+            ObserverEventBatch.Delivery delivery)
         {
             try
             {
@@ -1448,16 +1457,20 @@ namespace PurrNet
             }
 
             for (int i = 0; i < players.Count; i++)
-                TriggerOnObserverAddedCore(players[i], isSpawner);
+                if (!delivery.Cancelled(this, players[i]))
+                    TriggerOnObserverAddedCore(players[i], isSpawner);
         }
 
         public void TriggerOnObserverAdded(PlayerID target, bool isSpawner)
+            => TriggerOnObserverAdded(target, isSpawner, default);
+
+        internal void TriggerOnObserverAdded(PlayerID target, bool isSpawner, ObserverEventBatch.Delivery delivery)
         {
             var single = ListPool<PlayerID>.Instantiate();
             single.Add(target);
             try
             {
-                TriggerOnObserversAdded(single, isSpawner);
+                TriggerOnObserversAdded(single, isSpawner, delivery);
             }
             finally
             {

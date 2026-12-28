@@ -8,7 +8,7 @@ param(
     [int]$Port=17340
 )
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path "$PSScriptRoot/../../..").Path
+$root=(Resolve-Path "$PSScriptRoot/../../../..").Path
 if (!$RangeProject) { $RangeProject=$root }
 $RangeProject=(Resolve-Path $RangeProject).Path
 Push-Location $root

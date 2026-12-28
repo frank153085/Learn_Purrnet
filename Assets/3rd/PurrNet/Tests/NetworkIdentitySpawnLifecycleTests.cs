@@ -1,7 +1,9 @@
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using NUnit.Framework;
 using PurrNet.Transports;
 using UnityEngine;
+using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
 
 namespace PurrNet.Tests
@@ -95,18 +97,30 @@ namespace PurrNet.Tests
         }
 
         [Test]
-        public void QueuedExceptionLeavesTheRemainingWorkForTheNextSpawnAttempt()
+        public void QueuedExceptionLogsOnceAndDrainsInOrderBeforeSharedSpawn()
         {
-            _probe.SetIdentity(_manager, null, default, true, false);
-            _probe.QueueOnSpawned(() => throw new System.InvalidOperationException("queued work"));
-            _probe.QueueOnSpawned(() => _probe.Record("pending"));
-            Assert.Throws<System.InvalidOperationException>(() => _probe.TriggerSpawnEvent(true));
-            Expect(false, true, false, "spawn server", "module spawn server");
-            Assert.IsFalse(_probe.isFullySpawned);
+            BindHost();
+            _probe.QueueOnSpawned(() =>
+            {
+                _probe.Record("A");
+                throw new System.InvalidOperationException("queued work");
+            });
+            _probe.QueueOnSpawned(() =>
+            {
+                _probe.Record("B");
+                _probe.QueueOnSpawned(() => _probe.Record("D"));
+            });
+            _probe.QueueOnSpawned(() => _probe.Record("C"));
 
+            LogAssert.Expect(LogType.Exception, new Regex("InvalidOperationException: queued work"));
             _probe.TriggerSpawnEvent(true);
-            Expect(false, true, false, "spawn server", "module spawn server", "pending", "spawn", "module spawn");
+            Expect(false, true, true, "spawn server", "module spawn server", "A", "B", "C", "D",
+                "spawn", "module spawn");
             Assert.IsTrue(_probe.isFullySpawned);
+
+            _probe.TriggerSpawnEvent(false);
+            Expect(true, true, true, "spawn client", "module spawn client");
+            LogAssert.NoUnexpectedReceived();
         }
 
         [Test]

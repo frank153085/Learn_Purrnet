@@ -8,7 +8,7 @@ param(
     [ValidateRange(1,86400)][int]$SoakSeconds=7200
 )
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path "$PSScriptRoot/../../..").Path
+$root=(Resolve-Path "$PSScriptRoot/../../../..").Path
 $index=Join-Path $root ('obj/ArenaQA/M4-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $index | Out-Null
 Write-Output "M4 run directory $index"

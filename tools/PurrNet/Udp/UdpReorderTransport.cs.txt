@@ -1,0 +1,67 @@
+using System;
+using PurrNet;
+using PurrNet.Packing;
+using PurrNet.Transports;
+using PurrNet.Utils;
+
+namespace PurrNetBaseline
+{
+    // Client A only. Deliver two real pose updates newer first, without editing the payload.
+    public sealed class UdpReorderTransport : UDPTransport, ITransport
+    {
+        event OnDataReceived _deliver;
+        event OnDataReceived ITransport.onDataReceived
+        {
+            add => _deliver += value;
+            remove => _deliver -= value;
+        }
+
+        bool _armed;
+        uint _poseType;
+        ByteData _held;
+        ushort _firstTick;
+        public bool completed { get; private set; }
+
+        public void Bind() => onDataReceived += Receive;
+
+        public void Arm()
+        {
+            var type = typeof(NetworkTransform).Assembly.GetType("PurrNet.Modules.NetworkTransformUnreliableDelta", true);
+            _poseType = Hasher.GetStableHashU32(type);
+            _armed = true;
+        }
+
+        void Receive(Connection connection, ByteData data, bool server)
+        {
+            if (!_armed || server || data.length < 4 || BitConverter.ToUInt32(data.data, data.offset) != _poseType)
+            {
+                _deliver?.Invoke(connection, data, server);
+                return;
+            }
+
+            // NetworkTransformUnreliableDelta.Write prefixes scene, sequence and tick.
+            using var stream = BitPackerPool.Get(data);
+            stream.SkipBits(32);
+            Packer<SceneID>.Read(stream);
+            Packer<ushort>.Read(stream);
+            ushort tick = Packer<ushort>.Read(stream);
+            if (_held.length == 0)
+            {
+                _held = data.Duplicate(); // the socket retains ownership of the original
+                _firstTick = tick;
+                return;
+            }
+            if ((short)(tick - _firstTick) <= 0)
+            {
+                _deliver?.Invoke(connection, data, false);
+                return;
+            }
+            _armed = false;
+            _deliver?.Invoke(connection, data, false);
+            _deliver?.Invoke(connection, _held, false);
+            _held = default;
+            completed = true;
+            UdpProbe.Trace($"reordered pose ticks {tick} then {_firstTick}");
+        }
+    }
+}

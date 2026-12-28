@@ -1,0 +1,162 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Pooling;
+using PurrNet.Transports;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using UnityEngine.TestTools;
+using Object = UnityEngine.Object;
+
+namespace PurrNet.Tests
+{
+    public sealed class LifecycleReviewTests
+    {
+        private const int Prefab = 79;
+        private sealed class Probe : NetworkIdentity
+        {
+            public readonly List<string> calls = new();
+            public bool retireAtSpawn;
+            protected override void OnSpawned()
+            {
+                calls.Add("spawn");
+                if (!retireAtSpawn) return;
+                retireAtSpawn = false;
+                Despawn();
+            }
+            protected override void OnDespawned() => calls.Add("despawn");
+            protected override void OnPoolReset() => calls.Add("reset");
+        }
+
+        private NetworkManager manager;
+        private NetworkRules rules;
+        private NetworkPrefabs prefabs;
+        private HierarchyV2 hierarchy;
+        private Probe probe;
+        private bool background;
+
+        private IEnumerator StartServer()
+        {
+            background = Application.runInBackground;
+            var server = new GameObject("Review server");
+            server.SetActive(false);
+            var transport = server.AddComponent<LocalTransport>();
+            manager = server.AddComponent<NetworkManager>();
+            manager.startServerFlags = manager.startClientFlags = StartFlags.None;
+            manager.transport = transport;
+            rules = ScriptableObject.CreateInstance<NetworkRules>();
+            prefabs = ScriptableObject.CreateInstance<NetworkPrefabs>();
+            prefabs.autoGenerate = false;
+            manager.SetNetworkRules(rules);
+            manager.SetPrefabProvider(prefabs);
+            server.SetActive(true);
+            manager.StartServer();
+            yield return null;
+            Assert.IsTrue(manager.isServer);
+            Assert.IsTrue(manager.TryGetSceneID(server.scene, out var sceneId));
+            Assert.IsTrue(manager.GetModule<HierarchyFactory>(true).TryGetHierarchy(sceneId, out hierarchy));
+            var go = new GameObject("Review probe");
+            go.SetActive(false);
+            probe = go.AddComponent<Probe>();
+            probe.PreparePrefabInfo(Prefab, 0, true, false);
+            hierarchy.onIdentityAdded += n => { if (n == probe) probe.calls.Add("added"); };
+            hierarchy.onIdentityRemoved += n => { if (n == probe) probe.calls.Add("removed"); };
+        }
+
+        [UnityTearDown]
+        public IEnumerator TearDown()
+        {
+            try
+            {
+                if (probe && probe.isSpawned) probe.Despawn();
+                if (probe) Object.DestroyImmediate(probe.gameObject);
+                if (manager && manager.isServer) manager.StopServer();
+                yield return null;
+            }
+            finally
+            {
+                if (prefabs) NetworkPoolManager.RemovePool(prefabs);
+                if (manager) Object.Destroy(manager.gameObject);
+                if (rules) Object.Destroy(rules);
+                if (prefabs) Object.Destroy(prefabs);
+                Application.runInBackground = background;
+            }
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator NormalDespawnThenReuse()
+        {
+            yield return StartServer();
+            RunReuse(false);
+        }
+
+        [UnityTest]
+        public IEnumerator DespawnInsideSpawnThenReuse()
+        {
+            yield return StartServer();
+            RunReuse(true);
+        }
+
+        private void RunReuse(bool selfDespawn)
+        {
+            var original = probe.gameObject;
+            var scene = original.scene;
+            probe.retireAtSpawn = selfDespawn;
+            hierarchy.InternalSpawn(original);
+            hierarchy.PostNetworkMessages();
+            if (!selfDespawn) probe.Despawn();
+            var pool = NetworkPoolManager.GetPool(manager);
+            var inPool = probe.isInPool;
+            var spawned = probe.isSpawned;
+            var full = probe.isFullySpawned;
+            var first = string.Join(",", probe.calls);
+            Assert.AreEqual(1, pool.GetPooledCount(Prefab), first);
+            using var prototype = new GameObjectPrototype
+            {
+                framework = DisposableList<GameObjectFrameworkPiece>.Create(1)
+            };
+            var pose = new LocalTransform(Vector3.zero, Quaternion.identity, Vector3.one);
+            prototype.framework.Add(new GameObjectFrameworkPiece(pose, new PrefabPieceID(Prefab, 0),
+                new NetworkID(7902), 0, false, null));
+            var pair = new PoolPair(null, pool);
+            Assert.IsTrue(HierarchyPool.TryBuildPrototype(pair, prototype, null, out var reused, out _));
+            Assert.AreSame(original, reused);
+            Assert.AreSame(probe, reused.GetComponent<Probe>());
+            reused.transform.SetParent(null, false);
+            if (reused.scene != scene) SceneManager.MoveGameObjectToScene(reused, scene);
+            probe.calls.Clear();
+            hierarchy.InternalSpawn(reused);
+            hierarchy.PostNetworkMessages();
+            probe.Despawn();
+            var second = string.Join(",", probe.calls);
+            var detail = $"first={first} pool={inPool} spawned={spawned} full={full} reuse={second}";
+            Debug.Log(detail);
+            Assert.IsTrue(inPool && !spawned && !full && second == "spawn,added,despawn,removed,reset", detail);
+        }
+
+        [UnityTest]
+        public IEnumerator QueuedFailureDoesNotLeavePartialSpawn()
+        {
+            yield return StartServer();
+            probe.QueueOnSpawned(() => throw new InvalidOperationException("review injection"));
+            probe.QueueOnSpawned(() => probe.calls.Add("second"));
+            hierarchy.InternalSpawn(probe.gameObject);
+            var id = probe.id.Value;
+            bool threw = false;
+            try { hierarchy.PostNetworkMessages(); }
+            catch (InvalidOperationException e) when (e.Message == "review injection") { threw = true; }
+            hierarchy.PostNetworkMessages();
+            hierarchy.PostNetworkMessages();
+            bool registered = hierarchy.TryGetIdentity(id, out var current) && current == probe;
+            var events = string.Join(",", probe.calls);
+            var detail = $"threw={threw} registered={registered} spawned={probe.isSpawned} full={probe.isFullySpawned} events=[{events}]";
+            Debug.Log(detail);
+            bool completed = registered && probe.isSpawned && probe.isFullySpawned && events == "second,spawn,added";
+            bool rolledBack = !registered && !probe.isSpawned && !probe.isFullySpawned;
+            Assert.IsTrue(completed || rolledBack, detail);
+        }
+    }
+}

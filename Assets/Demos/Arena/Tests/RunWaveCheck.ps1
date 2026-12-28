@@ -17,7 +17,7 @@ param(
     [string]$DevelopmentBuild='Builds/ArenaDev'
 )
 $ErrorActionPreference='Stop'
-$project=(Resolve-Path "$PSScriptRoot/../../..").Path
+$project=(Resolve-Path "$PSScriptRoot/../../../..").Path
 $serverExe=Join-Path $project "$DevelopmentBuild/Server/ArenaServer.exe"
 $clientExe=Join-Path $project "$ProbeBuild/Probe.exe"
 if($Scenario -in @('CoopTie','Recovery','InitialLoad','RoundTasks','RoomLimits','CommandRoutes','ViewRecovery')){$serverExe=$clientExe}

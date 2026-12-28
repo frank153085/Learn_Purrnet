@@ -9,7 +9,7 @@ namespace LearnPurrnet.Arena
     public sealed class RangeSession : MonoBehaviour
     {
         public const string EntryLabel = "进入离线双武器靶场";
-        public const string Path = "Assets/Arena/Scenes/WeaponRange.unity";
+        public const string Path = "Assets/Demos/Arena/Scenes/WeaponRange.unity";
         public static void Open() => SceneManager.LoadScene(Path);
         public NetworkManager host;
         IEnumerator Start()

@@ -13,6 +13,8 @@ namespace PurrNet.Prediction
     internal interface IPredictedNetworkBridge
     {
         NetworkID ReserveNetworkIds(int count);
+        event IdentityAction onIdentityRemoved;
+        bool IsRegistered(NetworkIdentity identity, NetworkID id);
         void EarlySpawn(NetworkIdentity identity, NetworkID id);
         void FinalizeSpawn(NetworkIdentity identity);
         void Despawn(NetworkIdentity identity);
@@ -27,12 +29,14 @@ namespace PurrNet.Prediction
         private readonly PredictionManager _prediction;
         private readonly HierarchyV2 _hierarchy;
         private readonly GlobalOwnershipModule _ownership;
+        private readonly bool _asServer;
 
         private HierarchyNetworkBridge(PredictionManager prediction, HierarchyV2 hierarchy, GlobalOwnershipModule ownership)
         {
             _prediction = prediction;
             _hierarchy = hierarchy;
             _ownership = ownership;
+            _asServer = prediction.isServer;
         }
 
         public static bool TryCreate(PredictionManager prediction, out HierarchyNetworkBridge bridge)
@@ -50,6 +54,16 @@ namespace PurrNet.Prediction
         }
 
         public NetworkID ReserveNetworkIds(int count) => _hierarchy.ReserveNetworkIDs(count);
+        public event IdentityAction onIdentityRemoved
+        {
+            add => _hierarchy.onIdentityRemoved += value;
+            remove => _hierarchy.onIdentityRemoved -= value;
+        }
+
+        public bool IsRegistered(NetworkIdentity identity, NetworkID id) =>
+            identity && identity.IsSpawned(_asServer) && identity.GetNetworkID(_asServer) == id &&
+            _hierarchy.TryGetIdentity(id, out var current) && ReferenceEquals(current, identity);
+
         public void EarlySpawn(NetworkIdentity identity, NetworkID id) => _hierarchy.ManualEarlySpawn(identity, id);
         public void FinalizeSpawn(NetworkIdentity identity) => _hierarchy.ManualFinalizeSpawn(identity);
         public void Despawn(NetworkIdentity identity) => _hierarchy.ManualDespawn(identity);
@@ -102,7 +116,10 @@ namespace PurrNet.Prediction
 
         private readonly Dictionary<PredictedObjectID, Entry> _spawned = new();
         private readonly Dictionary<PredictedObjectID, Entry> _keptForHost = new();
-        private readonly Dictionary<NetworkIdentity, PredictedObjectID> _pieceByIdentity = new();
+        // Each attempt already owns a distinct component array. A callback can reuse
+        // both the piece ID and the same components before the previous call returns.
+        private readonly Dictionary<PredictedObjectID, NetworkIdentity[]> _spawning = new();
+        private readonly Dictionary<NetworkIdentity, (PredictedObjectID piece, NetworkIdentity[] attempt)> _pieceByIdentity = new();
         private readonly Dictionary<PlayerID, HashSet<PredictedObjectID>> _observed = new();
         private readonly List<NetworkIdentity> _identityScratch = new();
         private readonly List<PredictedObjectID> _idScratch = new();
@@ -404,6 +421,7 @@ namespace PurrNet.Prediction
         /// </summary>
         internal void PromoteToServer()
         {
+            _spawning.Clear();
             _bridge = null;
             _bridgeResolved = false;
             _observed.Clear();
@@ -412,6 +430,7 @@ namespace PurrNet.Prediction
 
         internal void Clear()
         {
+            _spawning.Clear();
             _idScratch.Clear();
             _idScratch.AddRange(_spawned.Keys);
             for (var i = 0; i < _idScratch.Count; i++)
@@ -453,43 +472,99 @@ namespace PurrNet.Prediction
                 return;
             }
 
-            var baseId = record.networkId!.Value;
             var identities = _identityScratch.ToArray();
             _identityScratch.Clear();
 
+            var pieceId = record.instanceId;
+            var entry = new Entry { baseId = record.networkId!.Value, identities = identities, rootId = record.rootId };
+            _spawning[pieceId] = identities;
+            bool committed = false;
+            target.onIdentityRemoved += OnRemovedDuringSpawn;
+            try
+            {
+                if (!TryRegister(target, pieceId, entry, owner))
+                    return;
+
+                entry.spawnTick = _manager.nextOutgoingFrameTick;
+                _spawned.Add(pieceId, entry);
+                committed = true;
+            }
+            finally
+            {
+                target.onIdentityRemoved -= OnRemovedDuringSpawn;
+                if (IsSpawning(pieceId, identities))
+                    _spawning.Remove(pieceId);
+                if (!committed)
+                    DespawnIdentities(entry, target);
+            }
+
+            if (_hostPlayer.HasValue)
+                AddObserver(target, _hostPlayer.Value, pieceId, identities);
+        }
+
+        private bool IsSpawning(PredictedObjectID pieceId, NetworkIdentity[] attempt) =>
+            _spawning.TryGetValue(pieceId, out var current) && ReferenceEquals(current, attempt);
+
+        private void OnRemovedDuringSpawn(NetworkIdentity identity)
+        {
+            // An onIdentityRemoved listener can immediately reuse the same identity and ID.
+            if (_pieceByIdentity.TryGetValue(identity, out var claim) && IsSpawning(claim.piece, claim.attempt))
+            {
+                _pieceByIdentity.Remove(identity);
+                _spawning.Remove(claim.piece);
+            }
+        }
+
+        private bool TryRegister(IPredictedNetworkBridge target, PredictedObjectID pieceId, Entry entry, PlayerID? owner)
+        {
+            var identities = entry.identities;
             for (var i = 0; i < identities.Length; i++)
             {
                 // A pooled object can still carry the spawn of a previous piece.
-                if (_pieceByIdentity.TryGetValue(identities[i], out var stalePiece))
-                    Despawn(stalePiece);
+                if (_pieceByIdentity.TryGetValue(identities[i], out var stale))
+                    Despawn(stale.piece);
+                if (!IsSpawning(pieceId, identities))
+                    return false;
             }
 
             for (var i = 0; i < identities.Length; i++)
             {
-                target.EarlySpawn(identities[i], new NetworkID(baseId, (ulong)i));
-                _pieceByIdentity[identities[i]] = record.instanceId;
+                var id = new NetworkID(entry.baseId, (ulong)i);
+                if (!identities[i] || target.IsRegistered(identities[i], id))
+                    return false;
+                _pieceByIdentity[identities[i]] = (pieceId, identities);
+                target.EarlySpawn(identities[i], id);
+                if (!IsSpawning(pieceId, identities) || !target.IsRegistered(identities[i], id))
+                    return false;
             }
 
             // Clients apply the verified owner locally so OnSpawned already sees it, as with regular spawns.
             if (isServer || owner.HasValue)
             {
                 for (var i = 0; i < identities.Length; i++)
+                {
                     target.SetOwner(identities[i], owner);
+                    if (!IsSpawning(pieceId, identities))
+                        return false;
+                }
             }
 
             for (var i = 0; i < identities.Length; i++)
-                target.FinalizeSpawn(identities[i]);
-
-            _spawned[record.instanceId] = new Entry
             {
-                baseId = baseId,
-                identities = identities,
-                rootId = record.rootId,
-                spawnTick = _manager.nextOutgoingFrameTick
-            };
+                if (!target.IsRegistered(identities[i], new NetworkID(entry.baseId, (ulong)i)))
+                    return false;
+                target.FinalizeSpawn(identities[i]);
+                if (!IsSpawning(pieceId, identities))
+                    return false;
+            }
 
-            if (_hostPlayer.HasValue)
-                AddObserver(target, _hostPlayer.Value, record.instanceId, identities);
+            // A later callback can retire any earlier component of the piece.
+            for (var i = 0; i < identities.Length; i++)
+            {
+                if (!target.IsRegistered(identities[i], new NetworkID(entry.baseId, (ulong)i)))
+                    return false;
+            }
+            return true;
         }
 
         private void AddObserver(IPredictedNetworkBridge target, PlayerID player, PredictedObjectID pieceId, NetworkIdentity[] identities)
@@ -509,6 +584,7 @@ namespace PurrNet.Prediction
 
         private void Despawn(PredictedObjectID pieceId)
         {
+            _spawning.Remove(pieceId);
             if (_keptForHost.Remove(pieceId, out var kept))
             {
                 DespawnIdentities(kept);
@@ -524,16 +600,18 @@ namespace PurrNet.Prediction
             DespawnIdentities(entry);
         }
 
-        private void DespawnIdentities(Entry entry)
+        private void DespawnIdentities(Entry entry, IPredictedNetworkBridge target = null)
         {
-            var target = bridge;
+            target ??= bridge;
             for (var i = 0; i < entry.identities.Length; i++)
             {
                 var identity = entry.identities[i];
-                if (!identity)
+                if (!_pieceByIdentity.TryGetValue(identity, out var claim) ||
+                    !ReferenceEquals(claim.attempt, entry.identities))
                     continue;
                 _pieceByIdentity.Remove(identity);
-                target?.Despawn(identity);
+                if (target != null && target.IsRegistered(identity, new NetworkID(entry.baseId, (ulong)i)))
+                    target.Despawn(identity);
             }
         }
     }

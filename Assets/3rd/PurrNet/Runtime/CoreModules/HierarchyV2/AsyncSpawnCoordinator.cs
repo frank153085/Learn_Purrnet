@@ -193,12 +193,17 @@ namespace PurrNet.Modules
 
         public void Reject(SpawnPacket packet)
         {
+            // A rejected packet must not complete a later spawn that reuses its ID.
+            // A duplicate can also be rejected while the original still owns the entry.
+            if (!_pendingSpawns.Contains(packet.packetIdx))
+                _pendingSpawns.RemoveBufferedFinishes(packet.packetIdx);
+
             if (packet.prototype.framework.Count > 0)
             {
                 var rootId = packet.prototype.framework[0].id;
                 _failedRoots.Add(rootId);
 #if PURRNET_UNITY_INSTANTIATE_ASYNC
-                FailDependants(rootId);
+                FailDependants(packet);
 #endif
                 if (_pendingSpawns.RemoveBufferedDespawnsFor(rootId))
                     _failedRoots.Remove(rootId);
@@ -536,16 +541,28 @@ namespace PurrNet.Modules
             state.DisposePacket();
         }
 
-        private void FailDependants(NetworkID failedParent)
+        private void FailDependants(SpawnPacket failedParent)
         {
             if (_pending.Count == 0)
                 return;
 
-            var dependants = ListPool<(NetworkID id, PendingInstantiation state)>.Instantiate();
+            // A separately spawned child may point to any piece in the parent packet.
+            // A rejected duplicate must not cancel children of another live reservation.
+            var framework = failedParent.prototype.framework;
+            using var dependants = DisposableList<(NetworkID id, PendingInstantiation state)>.Create();
             foreach (var pair in _pending)
             {
-                if (pair.Value.packet.prototype.parentID == failedParent)
+                var parent = pair.Value.packet.prototype.parentID;
+                if (!parent.HasValue || _reservedIds.Contains(parent.Value) || _registry.Contains(parent.Value))
+                    continue;
+
+                for (var i = 0; i < framework.Count; i++)
+                {
+                    if (framework[i].id != parent.Value)
+                        continue;
                     dependants.Add((pair.Key, pair.Value));
+                    break;
+                }
             }
 
             for (var i = 0; i < dependants.Count; i++)
@@ -555,7 +572,6 @@ namespace PurrNet.Modules
                     current == dependant.state)
                     FailInstantiation(dependant.id, dependant.state, dependant.state.result);
             }
-            ListPool<(NetworkID id, PendingInstantiation state)>.Destroy(dependants);
         }
 
         private void ReleaseReservations(SpawnPacket packet)
@@ -594,7 +610,7 @@ namespace PurrNet.Modules
             if (state.result)
                 UnityProxy.DestroyDirectly(state.result);
             state.result = null;
-            FailDependants(rootId);
+            FailDependants(state.packet);
             _failedRoots.Remove(rootId);
             DropOrphans(state.packet);
             state.DisposePacket();

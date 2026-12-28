@@ -48,24 +48,13 @@ namespace PurrNet.Modules
         // The caller needs the identities for rollback and returns the list to the pool.
         public DisposableList<NetworkIdentity> Rollback(SpawnID id, bool ownsPendingEntry)
         {
-            DisposableList<NetworkIdentity> identities = default;
-            if (ownsPendingEntry)
-                _pending.Remove(id, out identities);
+            if (!ownsPendingEntry)
+                return default;
 
+            _pending.Remove(id, out var identities);
             _asyncPending.Remove(id);
             _asyncRelays.Remove(id);
             return identities;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool TryTake(SpawnID id, out DisposableList<NetworkIdentity> identities)
-        {
-            if (!_pending.Remove(id, out identities))
-                return false;
-
-            if (_asyncPending.Count > 0)
-                _asyncPending.Remove(id);
-            return true;
         }
 
         public void ReceiveFinish(SpawnID id, PlayerID sender)
@@ -73,23 +62,27 @@ namespace PurrNet.Modules
             if (_cancelled.Count > 0 && _cancelled.Remove(id))
                 return;
 
-            if (!TryTake(id, out var list))
-            {
+            if (!TryFinish(id, id.scope))
                 _finishes.Add((id, sender));
-                return;
-            }
+        }
+
+        private bool TryFinish(SpawnID id, PlayerID spawner)
+        {
+            if (!_pending.Remove(id, out var list))
+                return false;
+
+            if (_asyncPending.Count > 0)
+                _asyncPending.Remove(id);
 
             using (list)
             {
                 int count = list.Count;
                 if (count > 0 && (!list[0] || !list[0].isSpawned))
-                {
                     ConsumeAsyncRelay(id);
-                    return;
-                }
-
-                _finish(id, id.scope, list, count);
+                else
+                    _finish(id, spawner, list, count);
             }
+            return true;
         }
 
         public void ReplayFinish(SpawnID id)
@@ -103,32 +96,11 @@ namespace PurrNet.Modules
                     continue;
 
                 _finishes.RemoveAt(i);
-                if (!TryTake(id, out var list))
+                // Keep both the list and its async cancellation marker until registration.
+                if (_pending.TryGetValue(id, out var list) && list.Count > 0 && list[0] && !list[0].isSpawned)
                     return;
 
-                bool disposeList = true;
-                try
-                {
-                    int count = list.Count;
-                    if (count > 0 && !list[0])
-                        return;
-
-                    // A live root can still be awaiting registration. Transfer its
-                    // list back to the queue until another Finish arrives.
-                    if (count > 0 && !list[0].isSpawned)
-                    {
-                        _pending.Add(id, list);
-                        disposeList = false;
-                        return;
-                    }
-
-                    _finish(id, sender, list, count);
-                }
-                finally
-                {
-                    if (disposeList && !list.isDisposed)
-                        list.Dispose();
-                }
+                TryFinish(id, sender);
                 return;
             }
         }

@@ -11,7 +11,10 @@ namespace LearnPurrnet.Arena.Editor
 {
     public sealed class ArenaBuild : IProcessSceneWithReport, IPreprocessBuildWithReport
     {
-        const string Scenes = "Assets/Arena/Scenes/";
+        internal const string Root = "Assets/Demos/Arena/";
+        internal const string Scenes = Root + "Scenes/";
+        internal const string Lobby = Scenes + "ArenaLobby.unity";
+        internal const string Rules = Root + "MatchRules.asset";
         static readonly string[] TestResources = { "Assets/Resources/PerformanceTestRunInfo.json",
                                                    "Assets/Resources/PerformanceTestRunSettings.json" };
         static string[] generatedResources = Array.Empty<string>();
@@ -62,6 +65,14 @@ namespace LearnPurrnet.Arena.Editor
                               "@echo off\r\ncd /d \"%~dp0\"\r\nArenaServer.exe -arena-server -batchmode -nographics " +
                                   "-logFile ArenaServer.log %*\r\n");
         }
+        internal static string[] GetScenes(bool development, bool server)
+        {
+            var scenes = ArenaCatalog.Create(development).Games.Select(g => g.scenePath).Prepend(Lobby);
+            if (!server)
+                scenes = scenes.Append(RangeSession.Path);
+            return scenes.Distinct().ToArray();
+        }
+
         public static void Build(string path, params string[] defines)
         {
             var allowed = new[] { "Arena.Rooms", "PurrNet.Runtime" };
@@ -73,11 +84,7 @@ namespace LearnPurrnet.Arena.Editor
             Debug.Log("Arena.Lobby assembly references: " + string.Join(", ", dependencies));
             bool server = Path.GetFileName(path) == "ArenaServer.exe";
             bool development = defines.Contains("ARENA_DEV");
-            var games = ArenaCatalog.Create(development);
-            var scenes = games.Games.Select(g => g.scenePath)
-                .Prepend(Scenes + "ArenaLobby.unity").Distinct().ToArray();
-            if (!server)
-                scenes = scenes.Append(RangeSession.Path).ToArray();
+            var scenes = GetScenes(development, server);
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             generatedResources = server ? TestResources.Where(p => !File.Exists(p)).ToArray() : Array.Empty<string>();
             var options = BuildOptions.DetailedBuildReport | BuildOptions.CleanBuildCache;
@@ -103,7 +110,7 @@ namespace LearnPurrnet.Arena.Editor
                             .Distinct()
                             .OrderBy(s => s)
                             .ToArray();
-            if (!paths.Contains("Assets/Arena/MatchRules.asset"))
+            if (!paths.Contains(Rules))
                 throw new Exception("Unity build report has no packed Arena rules: " + path);
             var manifest = scenes.Concat(paths).Distinct().ToArray();
             foreach (var definition in ArenaCatalog.Create(true).Games)
@@ -117,9 +124,9 @@ namespace LearnPurrnet.Arena.Editor
             {
                 var invalid =
                     paths
-                        .Where(s => s.StartsWith("Assets/Arena/Prefabs/") || s.StartsWith("Assets/Arena/Materials/") ||
-                                    s.StartsWith("Assets/Arena/Audio/") ||
-                                    s.StartsWith("Assets/Toon Shooter Game Kit") || s.EndsWith("WeaponRange.unity") ||
+                        .Where(s => s.StartsWith(Root + "Prefabs/") || s.StartsWith(Root + "Materials/") ||
+                                    s.StartsWith(Root + "Audio/") || s.StartsWith("Assets/RawRes/") ||
+                                    s == RangeSession.Path ||
                                     TestResources.Contains(s))
                         .ToArray();
                 if (invalid.Length > 0)

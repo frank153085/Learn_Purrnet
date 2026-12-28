@@ -155,6 +155,80 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator ReparentedChildRetiresWithNewParentAndReturnsToOriginalSlotOnCleanup()
+        {
+            var original = Place("Original").AddComponent<NetworkIdentity>();
+            var slot = Place("Slot", original.transform).transform;
+            var child = Place("Child", slot).AddComponent<NetworkIdentity>();
+            var target = Place("Target").AddComponent<NetworkIdentity>();
+            CreateHierarchy(true);
+            var childId = child.id.Value;
+            var removed = new List<NetworkIdentity>();
+            _hierarchy.onIdentityRemoved += identity => removed.Add(identity);
+
+            child.transform.SetParent(target.transform, false);
+            _hierarchy.OnParentChanged(child, target.transform, false);
+            _hierarchy.Despawn(original.gameObject, true, true);
+
+            CollectionAssert.AreEqual(new[] { original }, removed);
+            Assert.IsTrue(_hierarchy.TryGetIdentity(childId, out var stillLive));
+            Assert.AreSame(child, stillLive);
+            Assert.AreSame(target, child.parent);
+            Assert.IsFalse(child.isInPool);
+
+            _hierarchy.Despawn(target.gameObject, true, true);
+            CollectionAssert.AreEqual(new[] { original, target, child }, removed);
+            Assert.IsFalse(_hierarchy.TryGetIdentity(childId, out _));
+            Assert.IsTrue(NetworkPoolManager.TryGetScenePool(_id, out var pool));
+            Assert.AreEqual(2, pool.GetPooledCount(original.scopedPrefabId));
+            Assert.AreEqual(1, pool.GetPooledCount(target.scopedPrefabId));
+
+            Assert.IsTrue(_hierarchy.Cleanup());
+            Assert.AreSame(slot, child.transform.parent);
+            Assert.AreSame(original, child.parent);
+            CollectionAssert.AreEqual(new[] { child }, original.directChildren);
+            Assert.IsEmpty(target.directChildren);
+            Assert.AreEqual(0, pool.GetPooledCount(original.scopedPrefabId));
+            Assert.AreEqual(0, pool.GetPooledCount(target.scopedPrefabId));
+            CollectionAssert.AreEqual(new[] { original, target, child }, removed);
+            yield break;
+        }
+
+        [UnityTest]
+        public IEnumerator SceneShutdownEvictsScopedPrototypeAndPreservesSameIndexGlobalPiece()
+        {
+            CreateHierarchy(true);
+            var scopedId = new PrefabID(73, _id);
+            var global = NetworkPoolManager.GetPool(_manager);
+            var prefab = Place("Pool template");
+            prefab.SetActive(false);
+            prefab.AddComponent<NetworkIdentity>();
+            Assert.IsTrue(NetworkPoolManager.TryGetScenePool(_id, out var scoped));
+            scoped.Warmup(new PrefabData { prefab = prefab, prefabId = scopedId, pooled = true });
+            NetworkManager.SetupPrefabInfo(prefab, 73, true);
+            global.PutBackInPool(prefab);
+            Assert.AreEqual(1, scoped.GetPooledCount(scopedId));
+            Assert.IsTrue(HierarchyPool.HasPrototype(scopedId));
+            Assert.AreEqual(1, global.GetPooledCount(73));
+
+            // The factory disables the hierarchy as part of unloading a tracked scene.
+            _hierarchy.Enable();
+            _hierarchy.Disable();
+            Assert.IsFalse(NetworkPoolManager.TryGetScenePool(_id, out _));
+            Assert.IsFalse(HierarchyPool.HasPrototype(scopedId));
+            Assert.AreEqual(0, scoped.GetPooledCount(scopedId));
+            yield return SceneManager.UnloadSceneAsync(_scene);
+
+            Assert.IsFalse(_scene.isLoaded);
+            Assert.AreEqual(1, global.GetPooledCount(73));
+            using var prototype = HierarchyPool.GetFullPrototype(prefab.transform, null, true);
+            Assert.IsTrue(HierarchyPool.TryBuildPrototype(new PoolPair(null, global), prototype, null,
+                out var reused, out _));
+            Assert.AreSame(prefab, reused);
+            Assert.AreEqual(0, global.GetPooledCount(73));
+        }
+
+        [UnityTest]
         public IEnumerator ClientRestoresUnclaimedScenePiecesAfterReconciliation()
         {
             var root = Place("Client scene object").AddComponent<NetworkIdentity>();

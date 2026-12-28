@@ -1,0 +1,51 @@
+using System;
+using System.IO;
+using PurrNet;
+using UnityEditor;
+using UnityEditor.Build.Reporting;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+namespace PurrNetBaseline.Editor
+{
+    public static class UdpBuild
+    {
+        public static void Build()
+        {
+            var args = Environment.GetCommandLineArgs();
+            int index = Array.IndexOf(args, "-udpOutput");
+            if (index < 0 || index + 1 >= args.Length || !Path.IsPathRooted(args[index + 1]))
+                throw new ArgumentException("Pass -udpOutput with an absolute path.");
+            string output = args[index + 1];
+            Directory.CreateDirectory(output);
+            const string folder = "Assets/UdpProbe/Generated";
+            string scenePath = folder + "/UdpProbe.unity";
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/UdpReplica.prefab");
+            if (!prefab) throw new InvalidOperationException("Missing UDP replica prefab.");
+            var identities = prefab.GetComponents<NetworkIdentity>();
+            if (identities.Length != 2 || !(identities[0] is UdpReplica) || !(identities[1] is NetworkTransform))
+                throw new InvalidOperationException("UDP prefab component slots changed.");
+            var scene = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
+            var roots = scene.GetRootGameObjects();
+            if (roots.Length != 1 || !roots[0].TryGetComponent<UdpProbe>(out var root) ||
+                root.replicaPrefab != prefab)
+                throw new InvalidOperationException("UDP scene lost its prefab reference.");
+
+            if (PlayerSettings.GetScriptingBackend(BuildTargetGroup.Standalone) != ScriptingImplementation.Mono2x)
+                throw new InvalidOperationException("Select Mono for the isolated Standalone build.");
+            var result = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+            {
+                scenes = new[] { scenePath },
+                target = BuildTarget.StandaloneWindows64,
+                subtarget = (int)StandaloneBuildSubtarget.Player,
+                // LiteNetLib otherwise excludes delayed packet processing in release Players.
+                extraScriptingDefines = new[] { "SIMULATE_NETWORK" },
+                locationPathName = Path.Combine(output, "UdpProbe.exe"),
+                options = BuildOptions.None
+            });
+            if (result.summary.result != BuildResult.Succeeded)
+                throw new InvalidOperationException($"UDP build failed: {result.summary.totalErrors} errors");
+            Debug.Log("UDP BUILD PASS");
+        }
+    }
+}

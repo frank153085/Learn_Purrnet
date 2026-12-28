@@ -22,7 +22,7 @@ namespace LearnPurrnet.Arena.Tokens
     public sealed class TokenTable : MonoBehaviour, IRoomGame, IGameInspection
     {
         public const ushort GameId = 101;
-        public const string Path = "Assets/Arena/Games/TakeTokens/TokenTable.unity";
+        public const string Path = "Assets/Demos/Arena/Scripts/Runtime/Games/TakeTokens/TokenTable.unity";
         RoundContext round;
         TokenState state;
         public string Describe() => $"Turn {state.revision + 1}   seat {state.turn}   remaining {state.remaining}";
