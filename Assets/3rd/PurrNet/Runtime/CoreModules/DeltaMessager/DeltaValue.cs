@@ -21,27 +21,58 @@ namespace PurrNet.Modules
             this.type = type;
         }
 
+        internal DeltaValue Duplicate()
+        {
+            if (container == null)
+                return default;
+            var copy = BitPackerPool.Get();
+            try
+            {
+                copy.WriteBytes(payload);
+                return new DeltaValue(copy, type);
+            }
+            catch
+            {
+                copy.Dispose();
+                throw;
+            }
+        }
+
         public static DeltaValue FromValue<T>(T value) where T : struct
         {
             var container = BitPackerPool.Get();
-            Packer<T>.Write(container, value);
-            return new DeltaValue(container, Hasher.GetStableHashU32<T>());
+            try
+            {
+                Packer<T>.Write(container, value);
+                return new DeltaValue(container, Hasher.GetStableHashU32<T>());
+            }
+            catch
+            {
+                container.Dispose();
+                throw;
+            }
         }
 
         public static DeltaValue FromValue(Type type, object value)
         {
             var container = BitPackerPool.Get();
-            Packer.Write(container, type, value);
-            return new DeltaValue(container, Hasher.GetStableHashU32(type));
+            try
+            {
+                Packer.Write(container, type, value);
+                return new DeltaValue(container, Hasher.GetStableHashU32(type));
+            }
+            catch
+            {
+                container.Dispose();
+                throw;
+            }
         }
 
         public object Deserialize(Type type)
         {
-            var pos = container.positionInBits;
-            container.ResetPositionAndMode(true);
+            using var reader = BitPackerPool.Get(payload);
             object value = null;
-            Packer.Read(container, type, ref value);
-            container.SetBitPosition(pos);
+            Packer.Read(reader, type, ref value);
             return value;
         }
 
@@ -55,27 +86,14 @@ namespace PurrNet.Modules
                     PurrLogger.FormatMessage($"Type mismatch: expected {type}, got {t}"));
             }
 
-            var pos = container.positionInBits;
-            container.ResetPositionAndMode(true);
-            Packer<T>.Read(container, ref value);
-            container.SetBitPosition(pos);
+            using var reader = BitPackerPool.Get(payload);
+            Packer<T>.Read(reader, ref value);
         }
 
         public T Deserialize<T>()
         {
-            var t = Hasher.GetStableHashU32<T>();
-
-            if (t != type)
-            {
-                throw new InvalidOperationException(
-                    PurrLogger.FormatMessage($"Type mismatch: expected {type}, got {t}"));
-            }
-
-            var pos = container.positionInBits;
-            container.ResetPositionAndMode(true);
             var value = default(T);
-            Packer<T>.Read(container, ref value);
-            container.SetBitPosition(pos);
+            Deserialize(ref value);
             return value;
         }
 

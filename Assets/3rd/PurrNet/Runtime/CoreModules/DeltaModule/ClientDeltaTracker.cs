@@ -38,18 +38,18 @@ namespace PurrNet.Modules
 
         public void ValidateId(PackedUInt dataValueId)
         {
-            if (dataValueId.value <= _ackFloor)
+            if (dataValueId.value <= _ackFloor || dataValueId.value <= mostRecentId ||
+                !ContainsKey(dataValueId.value))
                 return;
 
-            if (dataValueId.value > mostRecentId)
-                mostRecentId = dataValueId.value;
+            mostRecentId = dataValueId.value;
         }
 
         protected abstract void ClearHistory();
 
         public void ResetBaseline(uint missingId)
         {
-            if (missingId == 0)
+            if (missingId == 0 || missingId >= nextId)
                 return;
 
             uint generated = nextId - 1;
@@ -64,9 +64,8 @@ namespace PurrNet.Modules
                 return;
             }
 
-            uint bounded = missingId < generated ? missingId : generated;
-            if (bounded > _ackFloor)
-                _ackFloor = bounded;
+            if (missingId > _ackFloor)
+                _ackFloor = missingId;
 
             if (mostRecentId != 0 && mostRecentId <= missingId)
                 mostRecentId = 0;

@@ -39,15 +39,22 @@ namespace PurrNet
             _generation = generation;
             _source = GenerationSource.Authoritative;
             if (!alreadyAhead)
+            {
                 _hasOrder = false;
+                _hasPrevious = false;
+            }
             return !alreadyAhead;
         }
 
         // Resolve generation before checking the parent. An entry with a missing parent
         // may start a new generation, but must not consume its packet order.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool AcceptGeneration(byte generation, bool absolute)
+        public bool AcceptGeneration(byte generation, bool absolute) =>
+            AcceptGeneration(generation, absolute, out _);
+
+        public bool AcceptGeneration(byte generation, bool absolute, out bool replacedStream)
         {
+            replacedStream = false;
             if (_source != GenerationSource.Unknown)
             {
                 int difference = (sbyte)(generation - _generation);
@@ -55,12 +62,14 @@ namespace PurrNet
                     return true;
                 if (difference < 0 && (_source == GenerationSource.Authoritative || !absolute || difference >= -8))
                     return false;
+                replacedStream = true;
             }
             else
                 _source = GenerationSource.Observed;
 
             _generation = generation;
             _hasOrder = false;
+            _hasPrevious = false;
             return true;
         }
 

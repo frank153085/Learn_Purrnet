@@ -31,6 +31,7 @@ namespace PurrNet.Modules
 
         private readonly PlayersManager _players;
         private readonly PlayersBroadcaster _broadcaster;
+        private readonly WeakReference<DeltaModule> _readOwner;
         private readonly Dictionary<PlayerID, Dictionary<KeyHash, ClientDeltaTracker>> _receivingTrackers;
         private readonly Dictionary<PlayerID, Dictionary<KeyHash, ClientDeltaTracker>> _sendingTrackers;
 
@@ -42,6 +43,7 @@ namespace PurrNet.Modules
         private Dictionary<KeyHash, ClientDeltaTracker> _cachedReadDict;
 
         private bool _asServer;
+        private bool _enabled;
 
         internal abstract class SenderKeyState : IDisposable
         {
@@ -168,7 +170,7 @@ namespace PurrNet.Modules
                 return changed;
             }
 
-            public override void ValidateAck(int playerSlot, uint valueId)
+            private void EnsureSlot(int playerSlot)
             {
                 if (playerSlot >= _acked.Length)
                 {
@@ -181,7 +183,15 @@ namespace PurrNet.Modules
 
                 if (playerSlot >= _ackedLength)
                     _ackedLength = playerSlot + 1;
+            }
 
+            public override void ValidateAck(int playerSlot, uint valueId)
+            {
+                // A delayed id must never become valid later just because the history grew.
+                if (IndexOf(valueId) < 0)
+                    return;
+
+                EnsureSlot(playerSlot);
                 if (valueId <= _ackFloor[playerSlot])
                     return;
 
@@ -205,13 +215,13 @@ namespace PurrNet.Modules
 
             public override void ResetAck(int playerSlot, uint missingId)
             {
-                if (missingId == 0 || playerSlot >= _ackedLength)
+                if (missingId == 0 || missingId >= _nextId)
                     return;
 
-                uint generated = _nextId - 1;
-                uint bounded = missingId < generated ? missingId : generated;
-                if (bounded > _ackFloor[playerSlot])
-                    _ackFloor[playerSlot] = bounded;
+                // The receiver can reject its very first value before sending any ACK.
+                EnsureSlot(playerSlot);
+                if (missingId > _ackFloor[playerSlot])
+                    _ackFloor[playerSlot] = missingId;
 
                 _refreshHead |= headId != 0 && headId <= _ackFloor[playerSlot];
 
@@ -311,6 +321,7 @@ namespace PurrNet.Modules
 
         public DeltaModule(PlayersManager players, PlayersBroadcaster broadcaster)
         {
+            _readOwner = new WeakReference<DeltaModule>(this);
             _players = players;
             _broadcaster = broadcaster;
             _receivingTrackers = new Dictionary<PlayerID, Dictionary<KeyHash, ClientDeltaTracker>>();
@@ -320,7 +331,6 @@ namespace PurrNet.Modules
         public void PromoteToServerModule()
         {
             _asServer = true;
-            _acknowledgements.Clear();
             ClearTrackers();
         }
 
@@ -329,6 +339,9 @@ namespace PurrNet.Modules
         public void Enable(bool asServer)
         {
             _asServer = asServer;
+            if (_enabled)
+                return;
+            _enabled = true;
             _players.onPlayerLeft += OnPlayerLeft;
             _broadcaster.Subscribe<DeltaBatch>(AcknowledgeBatch);
             _broadcaster.Subscribe<DeltaAcknowledge>(Acknowledge);
@@ -339,6 +352,7 @@ namespace PurrNet.Modules
 
         public void Disable(bool asServer)
         {
+            _enabled = false;
             _players.onPlayerLeft -= OnPlayerLeft;
             _broadcaster.Unsubscribe<DeltaBatch>(AcknowledgeBatch);
             _broadcaster.Unsubscribe<DeltaAcknowledge>(Acknowledge);
@@ -351,6 +365,12 @@ namespace PurrNet.Modules
 
         private void ClearTrackers()
         {
+            _ackTarget = null;
+            _frameTime = 0f;
+            foreach (var batch in _acknowledgements)
+                batch.Dispose();
+            _acknowledgements.Clear();
+
             foreach (var clientDict in _sendingTrackers.Values)
             {
                 foreach (var tracker in clientDict.Values)
@@ -377,6 +397,17 @@ namespace PurrNet.Modules
 
         private void OnPlayerLeft(PlayerID player, bool asServer)
         {
+            if (_ackTarget == player)
+                _ackTarget = null;
+            for (int i = _acknowledgements.Count - 1; i >= 0; i--)
+            {
+                var batch = _acknowledgements[i];
+                if (batch.playerId != player)
+                    continue;
+                _acknowledgements.RemoveAt(i);
+                batch.Dispose();
+            }
+
             _playerSlots.Release(player, in _senderKeys);
 
             if (_receivingTrackers.Remove(player, out var receiveDict))
@@ -404,15 +435,14 @@ namespace PurrNet.Modules
             }
         }
 
+        // Each server-side caller has an independent stream. Clients receive
+        // through the server even if a relayed RPC names a different sender.
+        private PlayerID ReceivePeer(PlayerID sender) => _asServer ? sender : PlayerID.Server;
+
         private ClientDeltaTracker GetTracker(PlayerID player, KeyHash key, bool isWriting)
         {
             var dictionary = isWriting ? _sendingTrackers : _receivingTrackers;
-            if (!dictionary.TryGetValue(player, out var clientDict))
-            {
-                clientDict = new Dictionary<KeyHash, ClientDeltaTracker>();
-                dictionary[player] = clientDict;
-            }
-            return clientDict.GetValueOrDefault(key);
+            return dictionary.TryGetValue(player, out var clientDict) ? clientDict.GetValueOrDefault(key) : null;
         }
 
         private ClientDeltaTracker<T> GetOrCreateTracker<T>(PlayerID player, uint keyHash, bool isWriting)
@@ -661,7 +691,7 @@ namespace PurrNet.Modules
         public void ReadReliable<Key, T>(BitPacker packer, Key key, PlayerID sender, ref T newValue) where Key : struct, IStableHashable
         {
             using var _ = _readReliableMarker.Auto();
-            var player = _players?.localPlayerId ?? default;
+            var player = ReceivePeer(sender);
 
             var keyHash = GetKeyHash(key);
             var tracker = GetOrCreateTracker<T>(player, keyHash, false);
@@ -675,12 +705,12 @@ namespace PurrNet.Modules
                 DeltaPacker<T>.Read(packer, oldValue, ref newValue);
                 DeltaPacker<PackedUInt>.Read(packer, baselineId, ref newId);
                 tracker.SetReliable(newId, newValue, true);
-                LastRead<T>.Record(this, sender, keyHash, baselineId, newId, true);
+                LastRead<T>.Record(this, tracker, sender, keyHash, baselineId, newId, true);
             }
             else if (baselineId != 0)
             {
                 newValue = Packer.Copy(oldValue);
-                LastRead<T>.Record(this, sender, keyHash, baselineId, 0, true);
+                LastRead<T>.Record(this, tracker, sender, keyHash, baselineId, 0, true);
             }
             else
             {
@@ -697,7 +727,7 @@ namespace PurrNet.Modules
         public void ReadReliableWithModifier<Key, T>(BitPacker packer, Key key, PlayerID sender, ref T newValue, ValueModifier<T> modifier) where Key : struct, IStableHashable
         {
             using var _ = _readReliableMarker.Auto();
-            var player = _players?.localPlayerId ?? default;
+            var player = ReceivePeer(sender);
 
             var keyHash = GetKeyHash(key);
             var tracker = GetOrCreateTracker<T>(player, keyHash, false);
@@ -713,7 +743,7 @@ namespace PurrNet.Modules
                 DeltaPacker<T>.Read(packer, oldValue, ref newValue);
                 DeltaPacker<PackedUInt>.Read(packer, baselineId, ref newId);
                 tracker.SetReliable(newId, newValue, true);
-                LastRead<T>.Record(this, sender, keyHash, baselineId, newId, true);
+                LastRead<T>.Record(this, tracker, sender, keyHash, baselineId, newId, true);
 
                 if (oldValue is IDisposable disposable)
                     disposable.Dispose();
@@ -724,7 +754,7 @@ namespace PurrNet.Modules
                 if (baselineId != 0)
                 {
                     tracker.SetReliable(baselineId, oldValue, true);
-                    LastRead<T>.Record(this, sender, keyHash, baselineId, 0, true);
+                    LastRead<T>.Record(this, tracker, sender, keyHash, baselineId, 0, true);
                 }
                 else tracker.CleanupUpTo(uint.MaxValue);
             }
@@ -763,7 +793,7 @@ namespace PurrNet.Modules
         public void Read<T>(BitPacker packer, uint precomputedHash, PlayerID sender, ref T newValue, ref PackedUInt cachedKey)
         {
             using var _ = _readMarker.Auto();
-            var player = _players?.localPlayerId ?? default;
+            var player = ReceivePeer(sender);
             var tracker = GetOrCreateTracker<T>(player, precomputedHash, false);
             LastRead<T>.Clear(this);
 
@@ -802,38 +832,37 @@ namespace PurrNet.Modules
                 };
 
                 Batch(sender, data);
-                LastRead<T>.Record(this, sender, precomputedHash, lastConfirmedId, valueId, false);
+                LastRead<T>.Record(this, tracker, sender, precomputedHash, lastConfirmedId, valueId, false);
             }
             else if (lastConfirmedId != 0)
             {
                 newValue = RuntimeHelpers.IsReferenceOrContainsReferences<T>() ? Packer.Copy(oldValue) : oldValue;
-                LastRead<T>.Record(this, sender, precomputedHash, lastConfirmedId, 0, false);
+                LastRead<T>.Record(this, tracker, sender, precomputedHash, lastConfirmedId, 0, false);
             }
             else newValue = default;
         }
 
         private static class LastRead<T>
         {
-            public static DeltaModule module;
+            public static WeakReference<DeltaModule> module;
             public static PlayerID sender;
             public static uint keyHash;
             public static uint baselineId;
             public static uint valueId;
             public static bool reliable;
             public static int frame;
-            public static uint rejectedKeyHash;
-            public static uint rejectedBaselineId;
-            public static uint rejectedValueId;
+            public static ClientDeltaTracker tracker;
 
             public static void Clear(DeltaModule owner)
             {
-                if (module == owner)
+                if (module == owner._readOwner)
                     module = null;
             }
 
-            public static void Record(DeltaModule owner, PlayerID from, uint hash, uint baseline, uint value, bool isReliable)
+            public static void Record(DeltaModule owner, ClientDeltaTracker source, PlayerID from, uint hash, uint baseline, uint value, bool isReliable)
             {
-                module = owner;
+                tracker = source;
+                module = owner._readOwner;
                 sender = from;
                 keyHash = hash;
                 baselineId = baseline;
@@ -851,20 +880,16 @@ namespace PurrNet.Modules
         /// </summary>
         public static bool RejectLastRead<T>()
         {
-            var owner = LastRead<T>.module;
-            if (owner == null || LastRead<T>.frame != Time.frameCount)
+            var reference = LastRead<T>.module;
+            if (reference == null || LastRead<T>.frame != Time.frameCount || !reference.TryGetTarget(out var owner))
                 return false;
 
             LastRead<T>.module = null;
 
-            if (LastRead<T>.rejectedKeyHash == LastRead<T>.keyHash &&
-                LastRead<T>.rejectedBaselineId == LastRead<T>.baselineId &&
-                LastRead<T>.rejectedValueId == LastRead<T>.valueId)
-                return true;
-
-            LastRead<T>.rejectedKeyHash = LastRead<T>.keyHash;
-            LastRead<T>.rejectedBaselineId = LastRead<T>.baselineId;
-            LastRead<T>.rejectedValueId = LastRead<T>.valueId;
+            var peer = owner.ReceivePeer(LastRead<T>.sender);
+            var key = new KeyHash(typeof(T), LastRead<T>.keyHash);
+            if (owner.GetTracker(peer, key, false) != LastRead<T>.tracker)
+                return false;
 
             if (LastRead<T>.reliable)
                 owner.RejectReliableRead<T>(LastRead<T>.sender, LastRead<T>.keyHash, LastRead<T>.baselineId, LastRead<T>.valueId);
@@ -876,7 +901,7 @@ namespace PurrNet.Modules
         private void RejectRead<T>(PlayerID sender, uint precomputedHash, uint baselineId, uint valueId)
         {
             uint keyType = Hasher.GetStableHashU32<T>();
-            var player = _players?.localPlayerId ?? default;
+            var player = ReceivePeer(sender);
             var tracker = GetOrCreateTracker<T>(player, precomputedHash, false);
 
             uint watermark = tracker.highestReceivedId;
@@ -897,7 +922,7 @@ namespace PurrNet.Modules
 
         private void RejectReliableRead<T>(PlayerID sender, uint precomputedHash, uint baselineId, uint valueId)
         {
-            var player = _players?.localPlayerId ?? default;
+            var player = ReceivePeer(sender);
             var tracker = GetOrCreateTracker<T>(player, precomputedHash, false);
             tracker.CleanupUpTo(uint.MaxValue);
 
@@ -1010,7 +1035,7 @@ namespace PurrNet.Modules
 
         internal void CleanupForTests<T>(uint keyHash, uint upToId)
         {
-            var player = _players?.localPlayerId ?? default;
+            var player = PlayerID.Server;
             ApplyCleanup(GetOrCreateTracker<T>(player, keyHash, false), upToId);
         }
 
@@ -1054,7 +1079,9 @@ namespace PurrNet.Modules
 
             if (_senderKeys.TryGetByWireHash(data.keyType.value, data.keyHash.value, out var senderState))
             {
-                senderState.ValidateAck(GetPlayerSlot(player), data.valueId.value);
+                if (!_playerSlots.TryGet(player, out int slot))
+                    return 0;
+                senderState.ValidateAck(slot, data.valueId.value);
                 return senderState.Cleanup(frameTime - MAX_HISTORY_TIME_ALIVE);
             }
 
@@ -1083,7 +1110,8 @@ namespace PurrNet.Modules
         {
             if (_senderKeys.TryGetByWireHash(keyType, keyHash, out var senderState))
             {
-                senderState.ResetAck(GetPlayerSlot(player), missingId);
+                if (_playerSlots.TryGet(player, out int slot))
+                    senderState.ResetAck(slot, missingId);
                 return;
             }
 
@@ -1112,7 +1140,7 @@ namespace PurrNet.Modules
 
         private void Cleanup(PlayerID sender, DeltaCleanup data, bool asserver)
         {
-            ApplyCleanupByWireHash(data.keyType.value, data.keyHash.value, data.upToId.value);
+            ApplyCleanupByWireHash(sender, data.keyType.value, data.keyHash.value, data.upToId.value);
         }
 
         private void CleanupBatch(PlayerID sender, DeltaCleanupBatch data, bool asserver)
@@ -1134,14 +1162,14 @@ namespace PurrNet.Modules
                     DeltaPacker<PackedUInt>.Read(packer, prevHash, ref prevHash);
                     DeltaPacker<PackedUInt>.Read(packer, prevUpTo, ref prevUpTo);
 
-                    ApplyCleanupByWireHash(prevType.value, prevHash.value, prevUpTo.value);
+                    ApplyCleanupByWireHash(sender, prevType.value, prevHash.value, prevUpTo.value);
                 }
             }
         }
 
-        private void ApplyCleanupByWireHash(uint keyType, uint keyHash, uint upToId)
+        private void ApplyCleanupByWireHash(PlayerID sender, uint keyType, uint keyHash, uint upToId)
         {
-            var player = _players?.localPlayerId ?? default;
+            var player = ReceivePeer(sender);
 
             if (!Hasher.TryGetType(keyType, out var type))
                 return;
@@ -1170,64 +1198,69 @@ namespace PurrNet.Modules
         private void SendAllAcks()
         {
             using var _ = _sendAcksMarker.Auto();
-            for (int i = 0; i < _acknowledgements.Count; i++)
+            if (_sendingAcks || _acknowledgements.Count == 0)
+                return;
+
+            _sendingAcks = true;
+            try
             {
-                var batch = _acknowledgements[i];
-                var entries = batch.entries;
-                int count = entries.Count;
-                if (count == 0)
+                // Detach before invoking the transport. It may synchronously
+                // disconnect this player or invalidate the entire session.
+                while (_acknowledgements.Count > 0)
                 {
-                    batch.Dispose();
+                    int last = _acknowledgements.Count - 1;
+                    using var batch = _acknowledgements[last];
+                    _acknowledgements.RemoveAt(last);
+                    _ackTarget = batch.playerId;
+                    SendAcks(batch);
+                }
+            }
+            finally
+            {
+                _ackTarget = null;
+                _sendingAcks = false;
+            }
+        }
+
+        private bool _sendingAcks;
+        private PlayerID? _ackTarget;
+
+        private void SendAcks(DeltaAcknowledgeBatch batch)
+        {
+            var entries = batch.entries;
+            int count = entries.Count;
+            if (count == 0)
+                return;
+
+            if (count > 1)
+                entries.list.Sort(_ackComparer);
+
+            using var packer = BitPackerPool.Get();
+            int mtu = _players.GetMTU(batch.playerId, Channel.Unreliable, _asServer)
+                      - BroadcastModule.MAX_HEADER_SIZE;
+
+            PackedUInt prevType = default;
+            PackedUInt prevHash = default;
+            PackedUInt prevVal = default;
+
+            for (var e = 0; e < count; e++)
+            {
+                var entry = entries[e];
+                // Deduplicate sorted entries with same (keyType, keyHash): keep only the last (max valueId)
+                if (e + 1 < count &&
+                    entries[e + 1].keyType.value == entry.keyType.value &&
+                    entries[e + 1].keyHash.value == entry.keyHash.value)
                     continue;
-                }
 
-                if (count > 1)
-                    entries.list.Sort(_ackComparer);
+                DeltaPacker<PackedUInt>.Write(packer, prevType, entry.keyType);
+                DeltaPacker<PackedUInt>.Write(packer, prevHash, entry.keyHash);
+                DeltaPacker<PackedUInt>.Write(packer, prevVal, entry.valueId);
 
-                using var packer = BitPackerPool.Get();
-                int mtu = _players.GetMTU(batch.playerId, Channel.Unreliable, _asServer)
-                          - BroadcastModule.MAX_HEADER_SIZE;
+                prevType = entry.keyType;
+                prevHash = entry.keyHash;
+                prevVal = entry.valueId;
 
-                PackedUInt prevType = default;
-                PackedUInt prevHash = default;
-                PackedUInt prevVal = default;
-
-                for (var e = 0; e < count; e++)
-                {
-                    var entry = entries[e];
-                    // Deduplicate sorted entries with same (keyType, keyHash): keep only the last (max valueId)
-                    if (e + 1 < count &&
-                        entries[e + 1].keyType.value == entry.keyType.value &&
-                        entries[e + 1].keyHash.value == entry.keyHash.value)
-                        continue;
-
-                    DeltaPacker<PackedUInt>.Write(packer, prevType, entry.keyType);
-                    DeltaPacker<PackedUInt>.Write(packer, prevHash, entry.keyHash);
-                    DeltaPacker<PackedUInt>.Write(packer, prevVal, entry.valueId);
-
-                    prevType = entry.keyType;
-                    prevHash = entry.keyHash;
-                    prevVal = entry.valueId;
-
-                    if (packer.positionInBytes + 20 >= mtu)
-                    {
-                        var batchData = new DeltaBatch
-                        {
-                            data = new BitData(packer)
-                        };
-
-                        if (_asServer)
-                            _broadcaster.Send(batch.playerId, batchData, Channel.Unreliable);
-                        else _broadcaster.SendToServer(batchData, Channel.Unreliable);
-
-                        packer.ResetPositionAndMode(false);
-                        prevType = default;
-                        prevHash = default;
-                        prevVal = default;
-                    }
-                }
-
-                if (packer.positionInBits > 0)
+                if (packer.positionInBytes + 20 >= mtu)
                 {
                     var batchData = new DeltaBatch
                     {
@@ -1237,12 +1270,28 @@ namespace PurrNet.Modules
                     if (_asServer)
                         _broadcaster.Send(batch.playerId, batchData, Channel.Unreliable);
                     else _broadcaster.SendToServer(batchData, Channel.Unreliable);
-                }
 
-                batch.Dispose();
+                    if (!_ackTarget.HasValue)
+                        return;
+
+                    packer.ResetPositionAndMode(false);
+                    prevType = default;
+                    prevHash = default;
+                    prevVal = default;
+                }
             }
 
-            _acknowledgements.Clear();
+            if (packer.positionInBits > 0)
+            {
+                var batchData = new DeltaBatch
+                {
+                    data = new BitData(packer)
+                };
+
+                if (_asServer)
+                    _broadcaster.Send(batch.playerId, batchData, Channel.Unreliable);
+                else _broadcaster.SendToServer(batchData, Channel.Unreliable);
+            }
         }
 
         private void AcknowledgeBatch(PlayerID player, DeltaBatch data, bool asserver)

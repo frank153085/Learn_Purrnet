@@ -83,6 +83,12 @@ namespace PurrNet.Modules
             public static void ProcessAck(NetworkTransformModule module, NTUnreliableSendStream stream,
                 ushort seq, uint ackBits)
             {
+                // Reject the entire mask if its head was never sent on this stream.
+                // A delayed ACK from the previous scene can otherwise confirm fresh packets.
+                ref readonly var head = ref stream.delivery.ring[seq % NTUnreliable.RING_SIZE];
+                if (!head.used || head.seq != seq)
+                    return;
+
                 stream.delivery.ObserveAck(seq, ackBits);
 
                 using var _ = _processAckMarker.Auto();
@@ -165,6 +171,11 @@ namespace PurrNet.Modules
                     return;
                 }
 
+                // Repair slots and shared packets may track delivery without owning
+                // per-peer state. Their ACK is valid even after a follower detaches.
+                if (slot.entries == null)
+                    return;
+
                 // A global fan-out peer takes the shared packets' baselines from the shared stream; only
                 // its own patch packets carry state it adopts itself.
                 if (stream.leader == module._global && module._global != null)
@@ -217,6 +228,7 @@ namespace PurrNet.Modules
                                 AdoptEntries(module, stream, anchor.entries, anchor.order, true, false, ref completed);
                                 break;
                         }
+                        anchor.ReleasePayload(module._repairs);
                     }
 
                     deferred.RemoveRange(writeIndex, deferred.Count - writeIndex);

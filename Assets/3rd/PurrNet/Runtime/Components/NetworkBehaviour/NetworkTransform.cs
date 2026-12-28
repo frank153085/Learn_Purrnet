@@ -1462,8 +1462,17 @@ namespace PurrNet
             if (_control.isLocal)
                 return true;
 
-            if (!_receive.AcceptGeneration(gen, isAbsolute))
+            if (!_receive.AcceptGeneration(gen, isAbsolute, out bool replacedStream))
                 return false;
+
+            if (replacedStream)
+            {
+                // A new owner's packet can precede the reliable handoff. Hold the
+                // displayed pose while its parent resolves, without predicting from
+                // the old owner's anchors or draining the previous interpolation queue.
+                _playback.Reset();
+                TeleportToData(GetCurrentTransformData());
+            }
 
             if (!_receive.ShouldApply(packetOrder))
                 return true;

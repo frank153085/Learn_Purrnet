@@ -105,6 +105,8 @@ namespace PurrNet
             _lastValue = value;
             _buffer.Clear();
             _timer = 0f;
+            _idleTime = 0f;
+            _waitForMinBufferSize = true;
         }
 
         public T Advance(float deltaTime)

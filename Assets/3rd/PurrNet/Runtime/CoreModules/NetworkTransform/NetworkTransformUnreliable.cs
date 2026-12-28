@@ -498,6 +498,14 @@ namespace PurrNet.Modules
         // A peer's own copy of shared entries: its bytes, kept to resend the packet once if lost.
         public byte[] bytes;
         public int length;
+
+        // A repair transfers the entries to a new anchor, but never these two rentals.
+        public readonly void ReleasePayload(NTRepairCache repairs)
+        {
+            if (excluded != null)
+                ListPool<NetworkID>.Destroy(excluded);
+            repairs?.Return(bytes);
+        }
     }
 
     // Receive-side baseline history, one state per sender tick. Entries name their baseline by

@@ -62,6 +62,8 @@ namespace PurrNet.Modules
             for (var i = 0; i < _rawModules.Count; i++)
                 _rawModules[i].Disable(asServer);
 
+            _rawModules.Clear();
+            _modules.Clear();
             _scenes.onPreSceneLoaded -= OnPreSceneLoaded;
             _scenes.onSceneUnloaded -= OnSceneUnloaded;
         }

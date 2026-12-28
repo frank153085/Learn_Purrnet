@@ -134,67 +134,27 @@ namespace PurrNet.Modules
             _deferNonImmediate = defer;
         }
 
-        internal void DrainDeferred()
+        internal void DrainDeferred() => DrainDeferredCore(null);
+
+        internal void DrainDeferred(Connection conn) => DrainDeferredCore(conn);
+
+        private void DrainDeferredCore(Connection? only)
         {
             if (_draining || _deferredMessages.Count == 0)
                 return;
 
             _draining = true;
-
             try
             {
                 for (int i = 0; i < _deferredMessages.Count; i++)
                 {
                     var message = _deferredMessages[i];
-
-                    try
-                    {
-                        ProcessDeferredPacker(message.conn, message.data);
-                    }
-                    catch (Exception e)
-                    {
-                        PurrLogger.LogException(e);
-                    }
-                    finally
-                    {
-                        message.data.Dispose();
-                    }
-                }
-
-                _deferredMessages.Clear();
-            }
-            finally
-            {
-                _draining = false;
-            }
-        }
-
-        /// <summary>
-        /// Drains only the given connection's deferred packets (preserving their order),
-        /// leaving other connections' traffic queued for the tick receive phase.
-        /// </summary>
-        internal void DrainDeferred(Connection conn)
-        {
-            if (_draining || _deferredMessages.Count == 0)
-                return;
-
-            _draining = true;
-
-            try
-            {
-                int writeIdx = 0;
-                for (int i = 0; i < _deferredMessages.Count; i++)
-                {
-                    var message = _deferredMessages[i];
-
-                    if (message.conn != conn)
-                    {
-                        if (writeIdx != i)
-                            _deferredMessages[writeIdx] = message;
-                        writeIdx++;
+                    if (message.data == null || (only.HasValue && message.conn != only.Value))
                         continue;
-                    }
 
+                    // A callback can stop or promote this module. Transfer ownership
+                    // before it runs so the active reader survives the queue reset.
+                    _deferredMessages[i] = default;
                     try
                     {
                         ProcessDeferredPacker(message.conn, message.data);
@@ -208,15 +168,18 @@ namespace PurrNet.Modules
                         message.data.Dispose();
                     }
                 }
-
-                if (writeIdx < _deferredMessages.Count)
-                    _deferredMessages.RemoveRange(writeIdx, _deferredMessages.Count - writeIdx);
             }
             finally
             {
                 _draining = false;
+                if (only.HasValue)
+                    _deferredMessages.RemoveAll(IsConsumed);
+                else
+                    _deferredMessages.Clear();
             }
         }
+
+        private static bool IsConsumed(DeferredMessage message) => message.data == null;
 
         private void ProcessDeferredPacker(Connection conn, BitPacker deferred)
         {
@@ -250,7 +213,7 @@ namespace PurrNet.Modules
         private void DisposeDeferred()
         {
             for (int i = 0; i < _deferredMessages.Count; i++)
-                _deferredMessages[i].data.Dispose();
+                _deferredMessages[i].data?.Dispose();
             _deferredMessages.Clear();
         }
 
@@ -602,13 +565,29 @@ namespace PurrNet.Modules
         public void OnConnected(Connection conn, bool asServer)
         {
             if (_asServer == asServer)
-                _fragmentation.RemoveSender(conn.connectionId);
+                ClearConnection(conn);
         }
 
         public void OnDisconnected(Connection conn, bool asServer)
         {
             if (_asServer == asServer)
-                _fragmentation.RemoveSender(conn.connectionId);
+                ClearConnection(conn);
+        }
+
+        private void ClearConnection(Connection conn)
+        {
+            _fragmentation.RemoveSender(conn.connectionId);
+            for (int i = 0; i < _deferredMessages.Count; i++)
+            {
+                var message = _deferredMessages[i];
+                if (message.data == null || message.conn != conn)
+                    continue;
+                _deferredMessages[i] = default;
+                message.data.Dispose();
+            }
+
+            if (!_draining && _deferredMessages.Count > 0)
+                _deferredMessages.RemoveAll(IsConsumed);
         }
 
         public void Subscribe<T>(BroadcastDelegate<T> callback)

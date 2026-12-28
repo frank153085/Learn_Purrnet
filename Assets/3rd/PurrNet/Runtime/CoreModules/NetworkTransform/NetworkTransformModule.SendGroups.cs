@@ -35,11 +35,11 @@ namespace PurrNet.Modules
                 _streamPlayers.Clear();
             }
 
-            public static void ReleaseResources(NTUnreliableSendStream stream)
+            public void ReleaseResources(NTUnreliableSendStream stream)
             {
                 NTUnreliable.Release(stream.delivery.ring);
                 stream.slots.ReleaseAdaptive();
-                stream.delivery.ReleaseDeferred();
+                stream.delivery.ReleaseDeferred(_module._repairs);
             }
 
             public NTUnreliableSendStream GetOrCreate(PlayerID player)

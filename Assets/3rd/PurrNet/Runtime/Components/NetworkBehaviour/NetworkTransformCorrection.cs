@@ -51,6 +51,9 @@ namespace PurrNet
 
         public void Capture(in NetworkTransformState old, in NetworkTransformState target)
         {
+            if (active && !MatchesFrame(target))
+                Clear();
+
             var posDelta = Vector3.zero;
             if (old.data.position.HasValue && target.data.position.HasValue)
             {
@@ -90,18 +93,30 @@ namespace PurrNet
             SetOffset(target, posDelta, rotDelta, scaleDelta);
         }
 
+        private bool MatchesFrame(in NetworkTransformState target) =>
+            target.frame == _frame && target.parentId.Equals(_parentId);
+
         public void Tick(ref NetworkTransformState target, float tickDelta)
         {
-            if (target.frame != _frame || !target.parentId.Equals(_parentId))
+            if (!active)
+                return;
+            if (!MatchesFrame(target))
             {
-                active = false;
+                Clear();
                 return;
             }
 
-            float posStep = 0f;
-            double3 curTarget = default;
-            bool hasCurTarget = true;
+            DecayPosition(target, tickDelta);
+            _weight *= CORRECTION_DECAY;
+            if (_weight < 0.02f && _position.sqrMagnitude < 1e-8f)
+                Clear();
+            else
+                ApplyCorrectionOffset(ref target);
+        }
 
+        private void DecayPosition(in NetworkTransformState target, float tickDelta)
+        {
+            double3 curTarget;
             if (target.data.position.HasValue)
             {
                 var tp = target.data.position.Value;
@@ -113,32 +128,26 @@ namespace PurrNet
             }
             else
             {
-                hasCurTarget = false;
+                _position = Vector3.zero;
+                _hasPreviousTarget = false;
+                return;
             }
 
-            if (hasCurTarget)
+            // Keep the first step small. For a moving target the speed cap prevents
+            // a correction from playing the motion backwards. Once two successive
+            // targets coincide, the remaining offset can decay at the normal rate.
+            float limit = tickDelta * 0.25f;
+            if (_hasPreviousTarget)
             {
-                if (_hasPreviousTarget)
-                    posStep = (float)math.length(curTarget - _previousTarget);
-                _previousTarget = curTarget;
-                _hasPreviousTarget = true;
+                float step = (float)math.length(curTarget - _previousTarget);
+                limit = step == 0f ? float.PositiveInfinity : Mathf.Max(limit, step);
             }
+            _previousTarget = curTarget;
+            _hasPreviousTarget = true;
 
-            // Cap the shrink at the target's own speed so a seam slows the render down
-            // instead of playing the motion backwards.
-            float posCap = Mathf.Max(posStep, tickDelta * 0.25f);
-            float posMag = _position.magnitude;
-            if (posMag > 0f)
-            {
-                float shrink = Mathf.Min(posMag * (1f - CORRECTION_DECAY), posCap);
-                _position *= (posMag - shrink) / posMag;
-            }
-
-            _weight *= CORRECTION_DECAY;
-            if (_weight < 0.02f && _position.sqrMagnitude < 1e-8f)
-                active = false;
-            else
-                ApplyCorrectionOffset(ref target);
+            float distance = _position.magnitude;
+            if (distance > 0f)
+                _position *= Mathf.Max(CORRECTION_DECAY, 1f - limit / distance);
         }
 
         private void ApplyCorrectionOffset(ref NetworkTransformState target)

@@ -281,6 +281,23 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void NewGenerationStopsOldPlaybackEvenWhileItsParentIsMissing()
+        {
+            GiveTo(_first);
+            Assert.IsTrue(Receive(2, 255, 100));
+            Assert.IsTrue(_subject.needsAdaptiveRender);
+            var next = At(23);
+            next.frame = NetworkTransformFrame.LocalIdentity;
+            next.parentId = new NetworkID(9);
+            Assert.IsFalse(_subject.TryApplyUnreliableState(next, 0, 1, 1, null, true));
+            Assert.IsFalse(_subject.needsAdaptiveRender);
+            Assert.AreEqual(2, _subject.latestReadPosition.x, .001);
+            Assert.IsTrue(Receive(23, 0, 1));
+            Assert.IsTrue(_subject.TryTickAdaptiveRender(101, 2, true, out var rendered));
+            Assert.AreEqual(23, rendered.data.position.Value.x.value, .001);
+        }
+
+        [Test]
         public void SwitchingBetweenRemoteOwnersResetsPlaybackAndPacketOrder()
         {
             GiveTo(_first);

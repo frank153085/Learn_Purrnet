@@ -26,7 +26,18 @@ namespace PurrNet
             }
         }
 
-        public int maxBufferSize { get; set; }
+        private int _maxBufferSize;
+
+        public int maxBufferSize
+        {
+            get => _maxBufferSize;
+            set
+            {
+                _maxBufferSize = Math.Max(1, value);
+                if (_buffer.Count > _maxBufferSize)
+                    CommitPrefix(_buffer.Count - _maxBufferSize);
+            }
+        }
         public int minBufferSize { get; set; }
 
         public InterpolatedWithDispose(
@@ -44,7 +55,7 @@ namespace PurrNet
 
             _buffer = new List<T>(Math.Max(1, maxBufferSize));
 
-            this.maxBufferSize = Math.Max(1, maxBufferSize);
+            this.maxBufferSize = maxBufferSize;
             this.minBufferSize = Math.Max(0, Math.Min(minBufferSize, this.maxBufferSize - 1));
 
             _tickDelta = tickDelta;
@@ -58,22 +69,23 @@ namespace PurrNet
 
             if (_buffer.Count >= maxBufferSize)
             {
-                var removeCount = _buffer.Count - minBufferSize;
-                if (removeCount > 0)
-                {
-                    // Commit the dropped span so the restarted lerp cannot snap backwards.
-                    // Lerp results are caller-owned, so rebasing on one is not an option here.
-                    _lastValue?.Dispose();
-                    for (int i = 0; i < removeCount - 1; i++)
-                        _buffer[i].Dispose();
-                    _lastValue = _buffer[removeCount - 1];
-
-                    _buffer.RemoveRange(0, removeCount);
-                    _timer = 0f;
-                }
+                int keep = Math.Max(0, Math.Min(minBufferSize, maxBufferSize - 1));
+                CommitPrefix(_buffer.Count - keep);
             }
 
             _buffer.Add(value);
+        }
+
+        // Lerp results are caller-owned. Keep the final removed sample as the new
+        // starting point and dispose only the samples it supersedes.
+        private void CommitPrefix(int count)
+        {
+            _lastValue?.Dispose();
+            for (int i = 0; i < count - 1; ++i)
+                _buffer[i]?.Dispose();
+            _lastValue = _buffer[count - 1];
+            _buffer.RemoveRange(0, count);
+            _timer = 0f;
         }
 
         public void Teleport(T value)
@@ -82,10 +94,11 @@ namespace PurrNet
             _lastValue = value;
 
             for (int i = 0; i < _buffer.Count; i++)
-                _buffer[i].Dispose();
+                _buffer[i]?.Dispose();
 
             _buffer.Clear();
             _timer = 0f;
+            _idleTime = 0f;
             _waitForMinBufferSize = true;
         }
 
@@ -93,7 +106,7 @@ namespace PurrNet
         {
             if (_waitForMinBufferSize)
             {
-                if (_buffer.Count < minBufferSize)
+                if (_buffer.Count < Math.Min(minBufferSize, maxBufferSize))
                 {
                     _idleTime += deltaTime;
 

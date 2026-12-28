@@ -8,7 +8,7 @@ namespace PurrNet.Modules
         public List<DeltaMessage> messages;
     }
 
-    public class DeltaIDs
+    public class DeltaIDs : System.IDisposable
     {
         const int MAX_CACHE_SIZE = 8;
 
@@ -19,31 +19,40 @@ namespace PurrNet.Modules
             if (!_cachedDeltas.TryGetValue(key, out var deltas))
             {
                 deltas = new List<int>();
-                _cachedDeltas[key] = deltas;
+                _cachedDeltas[key.Duplicate()] = deltas;
             }
 
-            if (deltas.Count >= MAX_CACHE_SIZE)
+            int index = deltas.BinarySearch(messageId);
+            if (index >= 0)
+                return;
+
+            deltas.Insert(~index, messageId);
+            if (deltas.Count > MAX_CACHE_SIZE)
                 deltas.RemoveAt(0);
+        }
 
-            // insert ordered
-            for (var i = 0; i < deltas.Count; i++)
-            {
-                if (deltas[i] > messageId)
-                {
-                    deltas.Insert(i, messageId);
-                    return;
-                }
-            }
+        public bool TryGetLatest(DeltaValue key, out int messageId)
+        {
+            bool found = _cachedDeltas.TryGetValue(key, out var ids);
+            messageId = found ? ids[^1] : default;
+            return found;
+        }
+
+        public void Dispose()
+        {
+            foreach (var key in _cachedDeltas.Keys)
+                key.Dispose();
+            _cachedDeltas.Clear();
         }
     }
 
-    public class DeltaCache
+    public class DeltaCache : System.IDisposable
     {
         const int MAX_CACHE_SIZE = 32;
 
         readonly Dictionary<DeltaValue, DeltaMessagesList> _cachedDeltas = new();
 
-        public int GetNextMessageId(DeltaValue key)
+        private DeltaMessagesList GetOrCreate(DeltaValue key)
         {
             if (!_cachedDeltas.TryGetValue(key, out var deltas))
             {
@@ -53,32 +62,35 @@ namespace PurrNet.Modules
                     nextId = 0
                 };
 
-                _cachedDeltas[key] = deltas;
+                _cachedDeltas[key.Duplicate()] = deltas;
             }
 
-            return deltas.nextId++;
+            return deltas;
         }
 
+        public int GetNextMessageId(DeltaValue key)
+        {
+            var deltas = GetOrCreate(key);
+            int next = deltas.nextId++;
+            _cachedDeltas[key] = deltas;
+            return next;
+        }
+
+        /// <summary>The caller retains the input. The cache owns an independent snapshot.</summary>
         public void Cache(DeltaMessage message)
         {
-            if (!_cachedDeltas.TryGetValue(message.key, out var deltas))
+            var messages = GetOrCreate(message.key).messages;
+            var copy = message.Duplicate();
+            if (messages.Count >= MAX_CACHE_SIZE)
             {
-                deltas = new DeltaMessagesList
-                {
-                    messages = new List<DeltaMessage>(),
-                    nextId = 0
-                };
-
-                _cachedDeltas[message.key] = deltas;
+                messages[0].Dispose();
+                messages.RemoveAt(0);
             }
 
-            // Remove the oldest delta if the cache is full
-            if (deltas.messages.Count >= MAX_CACHE_SIZE)
-                deltas.messages.RemoveAt(0);
-
-            deltas.messages.Add(message);
+            messages.Add(copy);
         }
 
+        /// <summary>Dispose the returned message after use.</summary>
         public bool TryGetDeltaMessage(DeltaValue key, int messageId, out DeltaMessage message)
         {
             if (_cachedDeltas.TryGetValue(key, out var deltas))
@@ -88,7 +100,7 @@ namespace PurrNet.Modules
                     var delta = deltas.messages[i];
                     if (delta.messageId == messageId)
                     {
-                        message = delta;
+                        message = delta.Duplicate();
                         return true;
                     }
                 }
@@ -96,6 +108,17 @@ namespace PurrNet.Modules
 
             message = default;
             return false;
+        }
+
+        public void Dispose()
+        {
+            foreach (var pair in _cachedDeltas)
+            {
+                pair.Key.Dispose();
+                foreach (var message in pair.Value.messages)
+                    message.Dispose();
+            }
+            _cachedDeltas.Clear();
         }
     }
 }

@@ -85,6 +85,20 @@ $probe = './tools/PurrNet/Udp/Run-UdpProbe.ps1'
 
 最后一条命令使用 Unity 随附的 Mono.Cecil，要求两份协议工程仍保留 `Project/Library/ScriptAssemblies`。它比较 PurrNet 和 Arena 等程序集中的注册入口与优先级、直接绑定和生成的读写方法签名，忽略记录排列，保留重复项。它不比较方法体行为、注册执行先后或发布版裁剪结果。缺失或新增记录均会报错，差异写在 `diff.csv`。
 
+### 3.05～3.07　广播、位姿修复与播放
+
+与上批比较时，将 `Run-PlayMode.ps1` 的 `-PreviousResults` 指向 `obj/purr-phase345/final-batch`，沿用 `Fixed`、相同专项、协议与注册检查。对照命令需要两份使用相同夹具的 UDP 构建，且两份都已修复阶段 2 的数组和队列次序问题。
+
+```powershell
+& ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/playback/current -WorkingTree
+& ./tools/PurrNet/Udp/Compare-Playback.ps1 -Previous obj/purr-phase345/udp-batch `
+    -Candidate obj/playback/current -Results obj/playback/paired -Port 20721
+```
+
+每个服务端版本各运行两次。A 和 B 在同一场景连接同一服务端，第二次互换客户端版本。B 在首次观察结束后重连。使用连续四个本机端口。输出 `playback.csv` 分别记录首次生成和开始等待观察更新至得到目标结果的时间。每一行仅用一个客户端的本地时钟。传入 `-ReadOnly` 可按原构建路径复核已有日志。
+
+该对照补充[标准五组 UDP 场景](Udp/README.md)，不改变原夹具、位置容差和超时。收敛算法在 PlayMode 中还按固定 20 Hz 输入单独验证。详见[本轮验收](../../doc/purrnet-phase307.md)。
+
 ## 0.02、0.04　协议与游戏构建
 
 ```powershell

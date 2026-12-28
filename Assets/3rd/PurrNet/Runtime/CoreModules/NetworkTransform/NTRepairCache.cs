@@ -12,7 +12,16 @@ namespace PurrNet.Modules
         private readonly List<List<NTUnreliableEntry>> _expired = new();
         private readonly Stack<byte[]> _buffers = new();
 
-        public void Clear() => _shared.Clear();
+        public void Clear()
+        {
+            foreach (var repair in _shared.Values)
+                Return(repair.bytes);
+            _shared.Clear();
+            _expired.Clear();
+        }
+
+        public static bool IsExpired(ushort currentTick, ushort anchorTick) =>
+            (short)(currentTick - anchorTick) >= NTUnreliable.MAX_BASELINE_AGE;
 
         public byte[] Copy(ReadOnlySpan<byte> span)
         {
@@ -34,7 +43,7 @@ namespace PurrNet.Modules
             _expired.Clear();
             foreach (var (entries, repair) in _shared)
             {
-                if ((short)(currentTick - repair.tick) >= NTUnreliable.MAX_BASELINE_AGE)
+                if (IsExpired(currentTick, repair.tick))
                     _expired.Add(entries);
             }
 

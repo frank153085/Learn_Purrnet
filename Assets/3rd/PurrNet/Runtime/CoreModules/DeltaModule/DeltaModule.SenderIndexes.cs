@@ -21,6 +21,8 @@ namespace PurrNet.Modules
                 _cachedSlot = -1
             };
 
+            public readonly bool TryGet(PlayerID player, out int slot) => _byPlayer.TryGetValue(player, out slot);
+
             public int GetOrAdd(PlayerID player)
             {
                 if (_cachedSlot >= 0 && _cachedPlayer == player)

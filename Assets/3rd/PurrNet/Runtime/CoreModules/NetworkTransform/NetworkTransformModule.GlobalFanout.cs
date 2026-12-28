@@ -30,7 +30,6 @@ namespace PurrNet.Modules
 
             private void KeepRepairs(NTUnreliableSendStream global)
             {
-                _module._repairs.Expire(_module._currentTick);
                 for (int i = 0; i < global.tickPackets.Count; i++)
                 {
                     var record = _module._sharedPackets[global.tickPackets[i]];
@@ -388,6 +387,10 @@ namespace PurrNet.Modules
                     }
 
                     var decision = peer.delivery.Decide(anchor.seq);
+                    // Silence must not retain private packets past the receive history.
+                    bool expired = NTRepairCache.IsExpired(_module._currentTick, anchor.tick);
+                    if (expired && decision == NTAnchorDecision.Optimistic)
+                        decision = NTAnchorDecision.Lost;
                     if (decision == NTAnchorDecision.Optimistic)
                         peer.delivery.MarkOptimistic(anchor.seq);
 
@@ -407,15 +410,11 @@ namespace PurrNet.Modules
                             continue;
                         }
 
-                        if (decision == NTAnchorDecision.Lost && TrySendRepair(player, peer, anchor))
+                        if (!expired && decision == NTAnchorDecision.Lost && TrySendRepair(player, peer, anchor))
                         {
-                            if (anchor.excluded != null)
-                                ListPool<NetworkID>.Destroy(anchor.excluded);
-                            _module._repairs.Return(anchor.bytes);
+                            anchor.ReleasePayload(_module._repairs);
                             continue;
                         }
-
-                        _module._repairs.Return(anchor.bytes);
 
                         if (decision == NTAnchorDecision.Lost)
                         {
@@ -443,8 +442,7 @@ namespace PurrNet.Modules
                         NTSharedEntries.Release(anchor.entries);
                     }
 
-                    if (anchor.excluded != null)
-                        ListPool<NetworkID>.Destroy(anchor.excluded);
+                    anchor.ReleasePayload(_module._repairs);
                 }
 
                 deferred.RemoveRange(writeIndex, deferred.Count - writeIndex);

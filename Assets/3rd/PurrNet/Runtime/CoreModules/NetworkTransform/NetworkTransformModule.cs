@@ -97,12 +97,12 @@ namespace PurrNet.Modules
         private void ReleaseAllStreams()
         {
             foreach (var stream in sendGroups.Values)
-                SendGroups.ReleaseResources(stream);
+                sendGroups.ReleaseResources(stream);
             _receiver.ReleaseAll();
             _repairs.Clear();
             if (_global != null)
             {
-                SendGroups.ReleaseResources(_global);
+                sendGroups.ReleaseResources(_global);
                 _global = null;
             }
             sendGroups.Clear();
@@ -900,7 +900,7 @@ namespace PurrNet.Modules
         // leader this tick; it then drops them, since the leader's adoption already covers it.
         private void ReplayLeader(PlayerID player, NTUnreliableSendStream stream)
         {
-            stream.delivery.DropDueAnchors(_currentTick, _adoption.delay);
+            stream.delivery.DropDueAnchors(_currentTick, _adoption.delay, _repairs);
             stream.tickPackets.Clear();
             stream.lastSendTick = _currentTick;
             stream.hasSent = true;
@@ -1347,7 +1347,11 @@ namespace PurrNet.Modules
             uint localTick = _manager.tickModule.localTick;
             _currentTick = (ushort)localTick;
             if (_asServer)
+            {
+                if (NTUnreliable.IsAnchorTick(_currentTick))
+                    _repairs.Expire(_currentTick);
                 _adoption.UpdateDelay(in sendGroups);
+            }
 
             _receiver.RenderAdaptiveStates(localTick);
 
@@ -1382,8 +1386,14 @@ namespace PurrNet.Modules
             }
             else if (_scenePlayers.TryGetPlayersInScene(_scene, out var globalPlayers))
             {
-                _fanout.SendGlobalFanout(globalPlayers, localPlayer);
-                _sharedPackets.ReleaseShareGroups();
+                try
+                {
+                    _fanout.SendGlobalFanout(globalPlayers, localPlayer);
+                }
+                finally
+                {
+                    _sharedPackets.ReleaseShareGroups();
+                }
             }
             else if (_scenePlayers.TryGetPlayersInScene(_scene, out var players))
             {

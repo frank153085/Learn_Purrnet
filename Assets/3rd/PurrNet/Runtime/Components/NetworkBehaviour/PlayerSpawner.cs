@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using PurrNet.Logging;
 using PurrNet.Modules;
+using PurrNet.Pooling;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -35,6 +36,9 @@ namespace PurrNet
 
         private IProvideSpawnPoints _spawnPointProvider;
         private IProvidePrefabInstantiated _prefabInstantiatedProvider;
+        private NetworkManager _server;
+        private ScenePlayersModule _scenePlayers;
+        private readonly HashSet<PlayerID> _spawning = new();
 
         /// <summary>
         /// Sets a provider that will be used to provide spawn points for players.
@@ -89,64 +93,80 @@ namespace PurrNet
             }
 
             if (hadNullEntry)
+            {
+                _currentSpawnPoint = 0;
                 PurrLogger.LogWarning($"Some spawn points were invalid and have been cleaned up.", this);
+            }
         }
 
         public override void Subscribe(NetworkManager manager, bool asServer)
         {
-            if (asServer && manager.TryGetModule(out ScenePlayersModule scenePlayersModule, true))
+            if (!asServer || !manager.TryGetModule(out ScenePlayersModule scenePlayers, true) ||
+                _scenePlayers == scenePlayers)
+                return;
+
+            Detach();
+            _server = manager;
+            _scenePlayers = scenePlayers;
+            scenePlayers.onPlayerLoadedScene += OnPlayerLoadedScene;
+
+            if (!manager.TryGetModule(out ScenesModule scenes, true) ||
+                !scenes.TryGetSceneID(gameObject.scene, out var scene) ||
+                !scenePlayers.TryGetPlayersInScene(scene, out var players) || players.Count == 0)
+                return;
+
+            // A spawn provider can remove players or disable this spawner synchronously.
+            using var snapshot = DisposableList<PlayerID>.Create(players.Count);
+            snapshot.AddRange(players);
+            foreach (var player in snapshot)
             {
-                scenePlayersModule.onPlayerLoadedScene += OnPlayerLoadedScene;
-
-                if (!manager.TryGetModule(out ScenesModule scenes, true))
-                    return;
-
-                if (!scenes.TryGetSceneID(gameObject.scene, out var sceneID))
-                    return;
-
-                if (scenePlayersModule.TryGetPlayersInScene(sceneID, out var players))
-                {
-                    foreach (var player in players)
-                        OnPlayerLoadedScene(player, sceneID, true);
-                }
+                if (_scenePlayers != scenePlayers)
+                    break;
+                OnPlayerLoadedScene(player, scene, true);
             }
         }
 
         public override void Unsubscribe(NetworkManager manager, bool asServer)
         {
-            if (asServer && manager.TryGetModule(out ScenePlayersModule scenePlayersModule, true))
-                scenePlayersModule.onPlayerLoadedScene -= OnPlayerLoadedScene;
+            if (asServer && manager == _server)
+                Detach();
         }
 
-        private void OnDestroy()
+        private void OnDestroy() => Detach();
+
+        private void Detach()
         {
-            if (NetworkManager.main &&
-                NetworkManager.main.TryGetModule(out ScenePlayersModule scenePlayersModule, true))
-                scenePlayersModule.onPlayerLoadedScene -= OnPlayerLoadedScene;
+            if (_scenePlayers != null)
+                _scenePlayers.onPlayerLoadedScene -= OnPlayerLoadedScene;
+            _scenePlayers = null;
+            _server = null;
         }
 
         private void OnPlayerLoadedScene(PlayerID player, SceneID scene, bool asServer)
         {
-            var main = NetworkManager.main;
-
-            if (!main || !main.TryGetModule(out ScenesModule scenes, true))
+            if (!asServer || !_server || !_server.TryGetModule(out ScenesModule scenes, true))
                 return;
 
             var unityScene = gameObject.scene;
 
-            if (!scenes.TryGetSceneID(unityScene, out var sceneID))
+            if (!scenes.TryGetSceneID(unityScene, out var sceneID) || sceneID != scene ||
+                !_scenePlayers.IsPlayerLoadedInScene(player, scene) || !_spawning.Add(player))
                 return;
 
-            if (sceneID != scene)
-                return;
+            try
+            {
+                SpawnForPlayer(_server, player, scene, unityScene);
+            }
+            finally
+            {
+                _spawning.Remove(player);
+            }
+        }
 
-            if (!asServer)
-                return;
-
-            bool isDestroyOnDisconnectEnabled = main.networkRules.ShouldDespawnOnOwnerDisconnect();
-            // On a promoted host the player's avatar from before the host left is still here, whatever the rules.
-            bool mayAlreadyHaveOne = !isDestroyOnDisconnectEnabled || main.isPromotedHost;
-            if (!_ignoreNetworkRules && mayAlreadyHaveOne && PlayerOwnsPlayerPrefab(main, player))
+        private void SpawnForPlayer(NetworkManager main, PlayerID player, SceneID scene, Scene unityScene)
+        {
+            // Even with despawn-on-disconnect, re-enabling a spawner can replay a live avatar.
+            if (!_ignoreNetworkRules && PlayerOwnsPlayerPrefab(main, player, unityScene))
                 return;
 
             GameObject newPlayer;
@@ -157,6 +177,8 @@ namespace PurrNet
             if (_spawnPointProvider != null)
             {
                 var point = _spawnPointProvider.NextSpawnPoint(player, scene);
+                if (_server != main || !_scenePlayers.IsPlayerLoadedInScene(player, scene))
+                    return;
                 newPlayer = SpawnPlayer(point.position, point.rotation, unityScene, out identity);
             }
             else if (spawnPoints.Count > 0)
@@ -180,7 +202,7 @@ namespace PurrNet
                 identity.GiveOwnership(player);
         }
 
-        private bool PlayerOwnsPlayerPrefab(NetworkManager main, PlayerID player)
+        private bool PlayerOwnsPlayerPrefab(NetworkManager main, PlayerID player, Scene scene)
         {
             if (!main.TryGetModule(out GlobalOwnershipModule ownership, true))
                 return false;
@@ -188,9 +210,11 @@ namespace PurrNet
             if (main.prefabProvider == null || !main.prefabProvider.TryGetPrefabData(_playerPrefab, out var prefabData))
                 return false;
 
+            bool acrossScenes = !main.networkRules.ShouldDespawnOnOwnerDisconnect() || main.isPromotedHost;
             foreach (var owned in ownership.EnumerateAllPlayerOwnedIds(player))
             {
-                if (owned && owned.scopedPrefabId == prefabData.prefabId)
+                if (owned && owned.scopedPrefabId == prefabData.prefabId &&
+                    (acrossScenes || owned.gameObject.scene == scene))
                     return true;
             }
 
@@ -210,7 +234,7 @@ namespace PurrNet
             if (!newPlayer.TryGetComponent(out identity))
                 return newPlayer;
 
-            var nm = manager ? manager : NetworkManager.main;
+            var nm = _server;
 
             if (nm && !identity.IsSpawned(nm.isServer))
                 nm.Spawn(newPlayer);

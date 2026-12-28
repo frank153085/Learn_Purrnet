@@ -109,7 +109,7 @@ namespace PurrNet
             out NetworkTransformState state)
         {
             state = default;
-            if (!needsRender || _lastRenderTick == localTick)
+            if (!needsRender || (_hasTimeline && _lastRenderTick == localTick))
                 return false;
 
             _lastRenderTick = localTick;
@@ -175,9 +175,7 @@ namespace PurrNet
             }
             else
             {
-                long age = (long)localTick - _anchorLocalTick;
-                if (age < 0)
-                    age = 0;
+                int age = Mathf.Max(0, unchecked((int)(localTick - _anchorLocalTick)));
                 targetRel = age - spacing;
             }
 
@@ -247,7 +245,8 @@ namespace PurrNet
         {
             if (_hasLastSample &&
                 (state.frame != _lastSampleFrame || !state.parentId.Equals(_lastSampleParentId)))
-                _seamOffset += _lastSampleWorldPos - world;
+                // The last displayed position already includes the previous blend.
+                _seamOffset = _lastSampleWorldPos - world;
 
             _lastSampleFrame = state.frame;
             _lastSampleParentId = state.parentId;
