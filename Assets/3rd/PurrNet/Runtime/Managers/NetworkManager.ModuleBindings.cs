@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using PurrNet.Modules;
 using PurrNet.Transports;
 
@@ -109,6 +110,48 @@ namespace PurrNet
                 scenePlayers.onPlayerLeftScene += manager.OnPlayerLeftScene;
             }
 
+            // Registrations survive server restarts. Only the current server factory receives them.
+            private List<ValidateSpawnAction> _spawnValidators;
+            private HierarchyFactory _serverHierarchy;
+
+            public event ValidateSpawnAction onClientSpawnValidate
+            {
+                add
+                {
+                    if (value == null) return;
+                    (_spawnValidators ??= new()).Add(value);
+                    if (_serverHierarchy != null) _serverHierarchy.onClientSpawnValidate += value;
+                }
+                remove
+                {
+                    if (value == null || _spawnValidators == null) return;
+                    int index = _spawnValidators.LastIndexOf(value);
+                    if (index < 0) return;
+                    _spawnValidators.RemoveAt(index);
+                    if (_serverHierarchy != null) _serverHierarchy.onClientSpawnValidate -= value;
+                }
+            }
+
+            private void BindServerHierarchy(HierarchyFactory next, bool promoted = false)
+            {
+                var previous = _serverHierarchy;
+                _serverHierarchy = next;
+                if (_spawnValidators == null) return;
+
+                if (previous != null)
+                    foreach (var validator in _spawnValidators)
+                        previous.onClientSpawnValidate -= validator;
+
+                if (next == null) return;
+                // Remove stale listeners before replay. Interleaving removal and addition
+                // would remove the copy just added when a delegate is registered twice.
+                if (promoted)
+                    foreach (var validator in _spawnValidators)
+                        next.onClientSpawnValidate -= validator;
+                foreach (var validator in _spawnValidators)
+                    next.onClientSpawnValidate += validator;
+            }
+
             public bool cleanupPending { get; private set; }
 
             // A client can be reserved by a disconnect listener. The server always
@@ -122,31 +165,30 @@ namespace PurrNet
                     ? ConnectionState.Disconnecting
                     : transportState;
 
-            public void RunPendingCleanup(NetworkManager manager, in ModulesCollection modules)
+            public void Cleanup(NetworkManager manager, in ModulesCollection modules, bool destroying)
             {
-                if (!cleanupPending)
-                    return;
-
-                if (_asServer ? manager.isPromotingToServer : manager.keepClientModules)
+                if (destroying)
                 {
-                    cleanupPending = false;
-                    return;
+                    // Even an offline migration client can own modules. Drain before
+                    // Disable detaches the PlayersBroadcaster bridge.
+                    if (!modules.hasModules) return;
+                    broadcast?.DrainDeferred();
+                }
+                else
+                {
+                    if (!cleanupPending) return;
+                    if (_asServer ? manager.isPromotingToServer : manager.keepClientModules)
+                    {
+                        cleanupPending = false;
+                        return;
+                    }
+                    if (!modules.Cleanup()) return;
                 }
 
-                if (!modules.Cleanup())
-                    return;
-
-                Unregister(manager, in modules);
-            }
-
-            public void Unregister(NetworkManager manager, in ModulesCollection modules)
-            {
                 if (_asServer)
                 {
                     manager._isServerTicking = false;
-                    if (modules.TryGetModule(out HierarchyFactory hierarchy))
-                        foreach (var validate in manager._clientSpawnValidators)
-                            hierarchy.onClientSpawnValidate -= validate;
+                    BindServerHierarchy(null);
                 }
 
                 modules.UnregisterModules();
@@ -201,13 +243,6 @@ namespace PurrNet
                 _serverAuth = next;
                 if (_serverAuth != null)
                     _serverAuth.onAuthenticationDenied += manager.OnAuthenticationDenied;
-            }
-
-            private void ClearAfterPromotion()
-            {
-                // Tick, player and scene player handlers have already moved to the server.
-                ClearSessionReferences();
-                cleanupPending = false;
             }
         }
     }

@@ -835,6 +835,10 @@ namespace PurrNet.Transports
 
         private bool _isUsingUDP;
         private IPEndPoint _relayUdpEndPoint;
+#if UNITY_INCLUDE_TESTS
+        internal Func<string, Task<IPAddress[]>> resolveRelayHost = Dns.GetHostAddressesAsync;
+        internal ClientJoinInfo? relayJoinForTests;
+#endif
 
         private readonly HostNatState _hostNat = new();
         private ClientNatState _clientNat;
@@ -1365,8 +1369,7 @@ namespace PurrNet.Transports
                             var relayServer = await PurrTransportUtils.GetRelayServerAsync(_masterServer, token);
                             if (token.IsCancellationRequested)
                                 return;
-                            _region = relayServer.region;
-                            _host = relayServer.host;
+                            SetServer(relayServer);
                         }
 
                         if (discovered)
@@ -1385,14 +1388,7 @@ namespace PurrNet.Transports
                         {
                             var joinKey = hostJoinKey;
                             var joinInfo = await PurrTransportUtils.Alloc(_masterServer, _region, _roomName, token, projectKey);
-                            if (token.IsCancellationRequested)
-                            {
-                                _relay.RememberCancelledAllocation(this, attempt, joinKey, joinInfo);
-                                return;
-                            }
-
-                            _relay.RememberAllocation(joinInfo);
-                            NoteRelayUsage(_relay.host.usage);
+                            _relay.RememberAllocation(this, attempt, joinKey, joinInfo, token.IsCancellationRequested);
                             if (token.IsCancellationRequested)
                                 return;
                         }
@@ -1400,25 +1396,12 @@ namespace PurrNet.Transports
                         _relay.SetHostRoomName(_roomName);
                     }
 
-                    _relay.RememberHostKey(hostJoinKey);
-
                     if (token.IsCancellationRequested)
                         return;
 
-                    if (Application.platform != RuntimePlatform.WebGLPlayer)
-                    {
-                        _hostChannel.StartUdp(this);
-                        var addresses = await Dns.GetHostAddressesAsync(_host);
-                        if (token.IsCancellationRequested)
-                            return;
-                        var ipv4 = RelayChannel.SelectIPv4(addresses);
-                        _hostChannel.ConnectUdp(this, ipv4, _relay.host.udpPortV2);
-                    }
-                    else
-                    {
-                        _isUsingUDP = false;
-                        _hostChannel.ConnectWeb(_host, _relay.host.port, _relay.host.ssl, _relay.host.webRtcUrl);
-                    }
+                    var info = _relay.host;
+                    await _hostChannel.Connect(this, token.Token, _host, info.udpPortV2, info.port,
+                        info.ssl, info.webRtcUrl);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1569,31 +1552,21 @@ namespace PurrNet.Transports
                         return;
                 }
 
-                var joinInfo = await PurrTransportUtils.Join(_masterServer, _roomName, token, projectKey);
+                var joinInfo =
+#if UNITY_INCLUDE_TESTS
+                    relayJoinForTests ??
+#endif
+                    await PurrTransportUtils.Join(_masterServer, _roomName, token, projectKey);
                 if (token.IsCancellationRequested)
                     return;
 
                 _relay.RememberJoin(joinInfo, _roomName);
-                NoteRelayUsage(_relay.client.usage);
+                NoteRelayUsage(joinInfo.usage);
                 if (token.IsCancellationRequested)
                     return;
 
-                if (Application.platform != RuntimePlatform.WebGLPlayer)
-                {
-                    _clientChannel.StartUdp(this);
-                    var addresses = await Dns.GetHostAddressesAsync(_relay.client.host);
-                    if (token.IsCancellationRequested)
-                        return;
-
-                    var ipv4 = RelayChannel.SelectIPv4(addresses);
-
-                    _clientChannel.ConnectUdp(this, ipv4, _relay.client.udpPortV2);
-                }
-                else
-                {
-                    _isUsingUDP = false;
-                    _clientChannel.ConnectWeb(_relay.client.host, _relay.client.port, _relay.client.ssl, _relay.client.webRtcUrl);
-                }
+                await _clientChannel.Connect(this, token.Token, joinInfo.host, joinInfo.udpPortV2, joinInfo.port,
+                    joinInfo.ssl, joinInfo.webRtcUrl);
             }
             catch (Exception) when (token.IsCancellationRequested)
             {
@@ -1768,24 +1741,9 @@ namespace PurrNet.Transports
 
                 _clientChannel.Open(this, pipe: true);
 
-                if (Application.platform != RuntimePlatform.WebGLPlayer)
-                {
-                    _clientChannel.StartUdp(this, pipe: true);
-                    var addresses = await Dns.GetHostAddressesAsync(relayHost);
-                    var ipv4 = RelayChannel.SelectIPv4(addresses);
-
-                    if (token.IsCancellationRequested)
-                        return;
-
-                    _clientChannel.ConnectUdp(this, ipv4, udpPort);
-                }
-                else
-                {
-                    _isUsingUDP = false;
-                    bool secure = Uri.TryCreate(webRtcUrl, UriKind.Absolute, out var rtcUri) &&
-                                  rtcUri.Scheme == Uri.UriSchemeHttps;
-                    _clientChannel.ConnectWeb(relayHost, wsPort, secure, webRtcUrl);
-                }
+                bool secure = Uri.TryCreate(webRtcUrl, UriKind.Absolute, out var rtcUri) &&
+                              rtcUri.Scheme == Uri.UriSchemeHttps;
+                await _clientChannel.Connect(this, token.Token, relayHost, udpPort, wsPort, secure, webRtcUrl, pipe: true);
             }
             catch (Exception) when (token.IsCancellationRequested)
             {

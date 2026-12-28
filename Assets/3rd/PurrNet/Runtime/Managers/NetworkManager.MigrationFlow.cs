@@ -208,7 +208,7 @@ namespace PurrNet
                 isPromotingToServer = false;
             }
 
-            // After the flag is cleared, since RunPendingCleanup keeps the modules while a promotion is running.
+            // Clear the flag first. Cleanup keeps the modules while a promotion is running.
             if (!promoted)
             {
                 _roster?.Clear();
@@ -326,7 +326,7 @@ namespace PurrNet
             var giveUpAt = Time.unscaledTimeAsDouble + 5d;
             while (true)
             {
-                RunPendingCleanup();
+                CleanupModules();
                 if (IsClientAndServerDisconnected() && !_clientBindings.cleanupPending && !_serverBindings.cleanupPending)
                     break;
                 if (Time.unscaledTimeAsDouble >= giveUpAt)

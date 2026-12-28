@@ -36,6 +36,94 @@ namespace PurrNet.Tests
             WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected &&
                 manager.serverState == ConnectionState.Disconnected, "both roles stopped");
 
+        private static void AssertSpawnValidators(object source, params ValidateSpawnAction[] expected)
+        {
+            CollectionAssert.AreEqual(expected, PrivateRoleField<List<ValidateSpawnAction>>(source, "_clientSpawnValidators"));
+        }
+
+        [UnityTest]
+        public IEnumerator RoleLifetimeSpawnValidatorsKeepRegistrationOrderAcrossServerRestart()
+        {
+            ValidateSpawnAction first = (_, _) => true;
+            ValidateSpawnAction second = (_, _) => true;
+            ValidateSpawnAction local = (_, _) => true;
+            manager.onClientSpawnValidate += first;
+            manager.onClientSpawnValidate += second;
+            manager.StartHost();
+            yield return WaitForHost("spawn validation");
+            var server = manager.GetModule<HierarchyFactory>(true);
+            var client = manager.GetModule<HierarchyFactory>(false);
+            Assert.IsTrue(server.TryGetHierarchy(_host.scene, out var scene));
+            scene.onClientSpawnValidate += local;
+            manager.onClientSpawnValidate += first;
+            AssertSpawnValidators(client);
+            AssertSpawnValidators(server, first, second, first);
+            AssertSpawnValidators(scene, first, second, local, first);
+            manager.onClientSpawnValidate -= first;
+            manager.onClientSpawnValidate -= local;
+            AssertSpawnValidators(scene, first, second, local);
+            manager.StopClient();
+            manager.StopServer();
+            yield return WaitForRoleShutdown();
+            AssertSpawnValidators(server);
+            AssertSpawnValidators(scene, local);
+            manager.onClientSpawnValidate += first;
+            manager.StartHost();
+            yield return WaitForHost("spawn validation after restart");
+            var restarted = manager.GetModule<HierarchyFactory>(true);
+            Assert.AreNotSame(server, restarted);
+            AssertSpawnValidators(restarted, first, second, first);
+            AssertSpawnValidators(server);
+        }
+
+        [UnityTest]
+        public IEnumerator RoleLifetimeSpawnValidatorsFollowThePromotedFactoryOnly()
+        {
+            manager.transport = _host.AddComponent<PromotionListenProbe>();
+            ValidateSpawnAction first = (_, _) => true;
+            ValidateSpawnAction second = (_, _) => true;
+            ValidateSpawnAction local = (_, _) => true;
+            manager.onClientSpawnValidate += first;
+            yield return PreserveClientAndStopHost();
+            var promoted = manager.GetModule<HierarchyFactory>(false);
+            AssertSpawnValidators(promoted);
+            promoted.onClientSpawnValidate += first;
+            promoted.onClientSpawnValidate += local;
+            manager.onClientSpawnValidate += second;
+            manager.onClientSpawnValidate += first;
+            manager.PromoteToServer();
+            yield return WaitForHost("promoted spawn validation");
+            Assert.AreSame(promoted, manager.GetModule<HierarchyFactory>(true));
+            AssertSpawnValidators(promoted, local, first, second, first);
+            AssertSpawnValidators(manager.GetModule<HierarchyFactory>(false));
+            manager.onClientSpawnValidate -= first;
+            AssertSpawnValidators(promoted, local, first, second);
+        }
+
+        private sealed class RoleReleaseProbe : INetworkModule
+        {
+            public readonly List<bool> released = new();
+            public void Enable(bool asServer) { }
+            public void Disable(bool asServer) => released.Add(asServer);
+        }
+
+        [UnityTest]
+        public IEnumerator RoleLifetimeDestroyReleasesEvenAPreservedClientBeforeTheServer()
+        {
+            manager.StartHost();
+            yield return WaitForHost("forced module release");
+            var probe = new RoleReleaseProbe();
+            PrivateRoleField<ModulesCollection>(manager, "_clientModules").AddModule(probe);
+            PrivateRoleField<ModulesCollection>(manager, "_serverModules").AddModule(probe);
+            manager.PreserveClientStateForHostMigration();
+            manager.StopClient();
+            yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected, "preserved client");
+            Assert.IsEmpty(probe.released);
+            Object.Destroy(manager);
+            yield return null;
+            CollectionAssert.AreEqual(new[] { false, true }, probe.released);
+        }
+
         [UnityTest]
         public IEnumerator RoleLifetimePairsStartsAndStopsAcrossClientRestart()
         {

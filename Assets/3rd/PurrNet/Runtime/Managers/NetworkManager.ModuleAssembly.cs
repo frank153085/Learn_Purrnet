@@ -75,8 +75,7 @@ namespace PurrNet
                 rpc = rpcModule;
 
                 if (_asServer)
-                    for (int i = 0; i < manager._clientSpawnValidators.Count; i++)
-                        hierarchyV2.onClientSpawnValidate += manager._clientSpawnValidators[i];
+                    BindServerHierarchy(hierarchyV2);
 
                 modules.AddModule(networkTransform);
                 modules.AddModule(hierarchyV2);
@@ -127,18 +126,11 @@ namespace PurrNet
                 modules.TryGetModule(out rpc);
                 modules.TryGetModule(out lod);
 
-                if (manager._clientSpawnValidators.Count > 0 &&
-                    modules.TryGetModule(out HierarchyFactory hierarchyFactory))
-                {
-                    for (int i = 0; i < manager._clientSpawnValidators.Count; i++)
-                    {
-                        var validate = manager._clientSpawnValidators[i];
-                        hierarchyFactory.onClientSpawnValidate -= validate;
-                        hierarchyFactory.onClientSpawnValidate += validate;
-                    }
-                }
+                modules.TryGetModule(out HierarchyFactory hierarchy);
+                BindServerHierarchy(hierarchy, promoted: true);
 
-                client.ClearAfterPromotion();
+                client.ClearSessionReferences();
+                client.CancelCleanup();
             }
         }
     }

@@ -65,10 +65,10 @@ namespace PurrNet.Transports
             private (RelayServer server, HostJoinInfo info, string name) _prepared;
             private int _listenAttempt;
             private string _lastListenFailure;
-            private string _hostJoinKey;
+            private (string key, HostJoinInfo info) _allocation;
             private string _relayName;
 
-            public HostJoinInfo host { get; private set; }
+            public HostJoinInfo host => _allocation.info;
             public ClientJoinInfo client { get; private set; }
             public int? generation { get; private set; }
             public bool hasPreparedMigration { get; private set; }
@@ -123,36 +123,30 @@ namespace PurrNet.Transports
                     transport._roomName = _prepared.name;
 
                 transport.SetServer(_prepared.server);
-                host = _prepared.info;
+                _allocation = (transport.hostJoinKey, _prepared.info);
                 SetHostRoomName(transport._roomName);
                 transport.NoteRelayUsage(host.usage);
                 return true;
             }
 
-            public bool CanReuse(string key) => _hostJoinKey == key;
+            public bool CanReuse(string key) => _allocation.key == key;
 
             public void SetHostRoomName(string requested) =>
                 _relayName = string.IsNullOrEmpty(host.roomName) ? requested : host.roomName;
 
-            public void RememberHostKey(string key) => _hostJoinKey = key;
-
             // A stopped but unreplaced attempt may cache the allocation for a retry.
             // A newer attempt or a changed room must never inherit its credentials.
-            public void RememberCancelledAllocation(PurrTransport transport, int attempt, string key, HostJoinInfo info)
+            public void RememberAllocation(PurrTransport transport, int attempt, string key, HostJoinInfo info,
+                bool cancelled)
             {
-                if (attempt != _listenAttempt || key != transport.hostJoinKey)
+                if (cancelled && (attempt != _listenAttempt || key != transport.hostJoinKey))
                     return;
 
-                host = info;
-                _hostJoinKey = key;
-                if (transport.clientState == ConnectionState.Disconnected)
+                _allocation = (key, info);
+                if (!cancelled || transport.clientState == ConnectionState.Disconnected)
                     generation = info.hasMigrationGeneration ? info.migrationGeneration : null;
-            }
-
-            public void RememberAllocation(HostJoinInfo info)
-            {
-                host = info;
-                generation = info.hasMigrationGeneration ? info.migrationGeneration : null;
+                if (!cancelled)
+                    transport.NoteRelayUsage(info.usage);
             }
 
             public void RememberJoin(ClientJoinInfo info, string requested)

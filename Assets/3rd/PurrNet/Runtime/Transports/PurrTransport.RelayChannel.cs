@@ -2,6 +2,8 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
 using LiteNetLib;
 using UnityEngine;
 
@@ -124,30 +126,37 @@ namespace PurrNet.Transports
                     relayPeer = null;
             }
 
-            public void StartUdp(PurrTransport owner, bool pipe = false)
-            {
-                owner._isUsingUDP = true;
-                udp.NatPunchEnabled = !pipe && owner.attemptDirectConnection;
-                udp.StartInManualMode(0);
-            }
-
             public static IPAddress SelectIPv4(IPAddress[] addresses) =>
                 addresses.FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork) ?? IPAddress.Any;
 
-            public void ConnectUdp(PurrTransport owner, IPAddress address, int port)
+            public async Task Connect(PurrTransport owner, CancellationToken token, string host, int udpPort,
+                int wsPort, bool secure, string webRtcUrl, bool pipe = false)
             {
-                // NAT introductions on both roles use the last endpoint selected by the transport.
-                owner._relayUdpEndPoint = new IPEndPoint(address, port);
-                relayPeer = udp.Connect(owner._relayUdpEndPoint, "PurrNet");
-            }
+                owner._isUsingUDP = Application.platform != RuntimePlatform.WebGLPlayer;
+                if (owner._isUsingUDP)
+                {
+                    udp.NatPunchEnabled = !pipe && owner.attemptDirectConnection;
+                    udp.StartInManualMode(0);
+#if UNITY_INCLUDE_TESTS
+                    var addresses = await owner.resolveRelayHost(host);
+#else
+                    var addresses = await Dns.GetHostAddressesAsync(host);
+#endif
+                    // The same socket may already belong to a replacement attempt.
+                    if (token.IsCancellationRequested)
+                        return;
 
-            public void ConnectWeb(string host, int port, bool secure, string webRtcUrl)
-            {
+                    // NAT introductions on both roles use the last endpoint selected by the transport.
+                    owner._relayUdpEndPoint = new IPEndPoint(SelectIPv4(addresses), udpPort);
+                    relayPeer = udp.Connect(owner._relayUdpEndPoint, "PurrNet");
+                    return;
+                }
+
                 var builder = new UriBuilder
                 {
                     Scheme = secure ? "wss" : "ws",
                     Host = host,
-                    Port = port
+                    Port = wsPort
                 };
                 if (_asServer)
                 {

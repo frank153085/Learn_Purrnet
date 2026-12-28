@@ -1,13 +1,111 @@
+using System.Collections;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using PurrNet.Transports;
 using UnityEngine;
+using UnityEngine.TestTools;
 
 namespace PurrNet.Tests
 {
     public sealed class PurrTransportRelayChannelTests
     {
+#if UNITY_INCLUDE_TESTS && (!UNITY_WEBGL || UNITY_EDITOR)
+        [UnityTest]
+        public IEnumerator CancelledDnsCannotConnectOrDisconnectTheReplacementPipe() => CheckDns(pipe: true);
+
+        [UnityTest]
+        public IEnumerator CancelledDnsCannotConnectOrDisconnectTheReplacementHost() => CheckDns(server: true);
+
+        [UnityTest]
+        public IEnumerator CancelledDnsCannotConnectOrDisconnectTheReplacementClient() => CheckDns();
+
+        private static IEnumerator CheckDns(bool server = false, bool pipe = false)
+        {
+            var go = new GameObject("Relay DNS cancellation");
+            go.SetActive(false);
+            var transport = go.AddComponent<PurrTransport>();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            typeof(PurrTransport).GetField("_hasHostingMode", flags).SetValue(transport, true);
+            JsonUtility.FromJsonOverwrite("{\"_hostingMode\":0}", transport);
+            transport.roomName = "game";
+            transport.attemptDirectConnection = true;
+            go.SetActive(true);
+            var field = typeof(PurrTransport).GetField(server ? "_hostChannel" : "_clientChannel", flags);
+            var channel = (PurrTransport.RelayChannel)field.GetValue(transport);
+            // The tests do not reference LiteNetLib directly.
+            var socket = (IEnumerable)channel.GetType().GetProperty("udp").GetValue(channel);
+            object Peer() => channel.GetType().GetProperty("relayPeer").GetValue(channel);
+            var endpoint = typeof(PurrTransport).GetField("_relayUdpEndPoint", flags);
+            var late = new TaskCompletionSource<IPAddress[]>();
+            var failed = new TaskCompletionSource<IPAddress[]>();
+            var current = new TaskCompletionSource<IPAddress[]>();
+            transport.resolveRelayHost = host => host == "late" ? late.Task : host == "failed" ? failed.Task : current.Task;
+            using var relay = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            int port = ((IPEndPoint)relay.Client.LocalEndPoint).Port;
+            void Start(string host)
+            {
+                if (pipe)
+                    transport.ConnectAsPipe(host, port, 0);
+                else if (server)
+                {
+                    transport.PrepareHostMigration(new RelayServer { host = host }, new HostJoinInfo { udpPortV2 = port });
+                    transport.Listen(0);
+                }
+                else
+                {
+                    transport.relayJoinForTests = new ClientJoinInfo { host = host, udpPortV2 = port };
+                    transport.Connect(null, 0);
+                }
+            }
+            void Stop()
+            {
+                if (pipe) transport.DisconnectPipe();
+                else if (server) transport.StopListening();
+                else transport.Disconnect();
+            }
+
+            try
+            {
+                Start("late");
+                Stop();
+                Start("failed");
+                Start("current");
+                Assert.AreEqual(!pipe, socket.GetType().GetField("NatPunchEnabled").GetValue(socket));
+
+                late.SetResult(new[] { IPAddress.Loopback });
+                yield return null;
+                Assert.IsNull(Peer());
+                CollectionAssert.IsEmpty(socket);
+                Assert.IsNull(endpoint.GetValue(transport));
+
+                current.SetResult(new[] { IPAddress.IPv6Loopback, IPAddress.Loopback });
+                yield return null;
+                Assert.AreEqual(relay.Client.LocalEndPoint, endpoint.GetValue(transport));
+                var peer = Peer();
+                Assert.IsNotNull(peer);
+
+                failed.SetException(new SocketException());
+                yield return null;
+                Assert.AreEqual(pipe, transport.isPipeMode);
+                Assert.AreEqual(ConnectionState.Connecting, channel.state);
+                Assert.AreSame(peer, Peer());
+                CollectionAssert.AreEqual(new[] { peer }, socket);
+            }
+            finally
+            {
+                Stop();
+                late.TrySetCanceled();
+                failed.TrySetCanceled();
+                current.TrySetCanceled();
+                Object.DestroyImmediate(go);
+            }
+        }
+#endif
+
         [Test]
         public void ReentrantHostStopKeepsClientChannelAndSuppressesDuplicateNotifications()
         {

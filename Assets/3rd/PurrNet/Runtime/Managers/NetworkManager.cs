@@ -1122,36 +1122,10 @@ namespace PurrNet
 
         private bool _isServerTicking;
 
-        readonly List<ValidateSpawnAction> _clientSpawnValidators = new List<ValidateSpawnAction>();
-
         public event ValidateSpawnAction onClientSpawnValidate
         {
-            add
-            {
-                if (value == null)
-                    return;
-
-                _clientSpawnValidators.Add(value);
-                if (TryGetModule<HierarchyFactory>(true, out var hierarchyFactory))
-                    hierarchyFactory.onClientSpawnValidate += value;
-            }
-            remove
-            {
-                if (value == null)
-                    return;
-
-                for (int i = _clientSpawnValidators.Count - 1; i >= 0; i--)
-                {
-                    if (_clientSpawnValidators[i] != value)
-                        continue;
-
-                    _clientSpawnValidators.RemoveAt(i);
-                    break;
-                }
-
-                if (TryGetModule<HierarchyFactory>(true, out var hierarchyFactory))
-                    hierarchyFactory.onClientSpawnValidate -= value;
-            }
+            add => _serverBindings.onClientSpawnValidate += value;
+            remove => _serverBindings.onClientSpawnValidate -= value;
         }
 
         public void RegisterModules(ModulesCollection modules, bool asServer)
@@ -1396,11 +1370,11 @@ namespace PurrNet
         static readonly ProfilerMarker _onPostBatchMarker = new ProfilerMarker($"NetworkManager.OnPostBatch");
         static readonly ProfilerMarker _onSendMessagesMarker = new ProfilerMarker($"NetworkManager.SendMessages");
 
-        private void RunPendingCleanup()
+        private void CleanupModules(bool destroying = false)
         {
             // A client shutdown callback can also request server cleanup in this tick.
-            _clientBindings.RunPendingCleanup(this, in _clientModules);
-            _serverBindings.RunPendingCleanup(this, in _serverModules);
+            _clientBindings.Cleanup(this, in _clientModules, destroying);
+            _serverBindings.Cleanup(this, in _serverModules, destroying);
         }
 
         private void OnTick()
@@ -1459,7 +1433,7 @@ namespace PurrNet
 
             _messagePump.Send(this, delta);
 
-            RunPendingCleanup();
+            CleanupModules();
 
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
             Statistics.MarkEndOfSampling();
@@ -1506,18 +1480,7 @@ namespace PurrNet
                 StopServer();
             }
 
-            // A preserved migration client can still own modules after its socket closes.
-            // Drain before Disable detaches the PlayersBroadcaster bridge.
-            if (_clientModules.hasModules)
-            {
-                _clientBindings.broadcast?.DrainDeferred();
-                _clientBindings.Unregister(this, in _clientModules);
-            }
-            if (_serverModules.hasModules)
-            {
-                _serverBindings.broadcast?.DrainDeferred();
-                _serverBindings.Unregister(this, in _serverModules);
-            }
+            CleanupModules(destroying: true);
 
 #if ADDRESSABLES_PURRNET_SUPPORT
             _addressableUsage?.Dispose();

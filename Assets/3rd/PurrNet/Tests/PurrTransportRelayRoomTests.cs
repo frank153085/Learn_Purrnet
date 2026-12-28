@@ -106,6 +106,7 @@ namespace PurrNet.Tests
                 Assert.AreEqual("promoted", transport.host);
                 Assert.AreEqual("local-room", transport.roomName);
                 Assert.AreEqual("relay-room", room.NameOr(null));
+                Assert.IsTrue(room.CanReuse($"promoted|local-room|{transport.projectKey}"));
                 Assert.IsTrue(room.TryUsePreparedHost(transport));
                 room.HostAuthenticated();
                 Assert.IsFalse(room.TryUsePreparedHost(transport));
@@ -133,15 +134,26 @@ namespace PurrNet.Tests
                 var info = new HostJoinInfo { hasMigrationGeneration = true, migrationGeneration = 42 };
                 const string key = "server|game|project";
 
-                room.RememberCancelledAllocation(transport, first, key, info);
-                room.RememberCancelledAllocation(transport, second, "server|other|project", info);
+                room.RememberAllocation(transport, first, key, info, cancelled: true);
+                room.RememberAllocation(transport, second, "server|other|project", info, cancelled: true);
                 Assert.IsFalse(room.CanReuse(key));
                 Assert.IsNull(room.generation);
 
-                room.RememberCancelledAllocation(transport, second, key, info);
+                room.RememberAllocation(transport, second, key, info, cancelled: true);
                 Assert.IsTrue(room.CanReuse(key));
                 Assert.AreEqual(42, room.generation);
+
+                var active = new HostJoinInfo
+                    { secret = "active", hasMigrationGeneration = true, migrationGeneration = 43 };
+                room.RememberAllocation(transport, room.BeginListen(), key, active, cancelled: false);
+                room.RememberAllocation(transport, second, key, info, cancelled: true);
+                Assert.AreEqual("active", room.host.secret);
+                Assert.AreEqual(43, room.generation);
+
+                transport.SimulationState(ConnectionState.Connecting);
                 room.RememberJoin(new ClientJoinInfo(), "legacy-room");
+                room.RememberAllocation(transport, room.BeginListen(), key, info, cancelled: true);
+                Assert.IsTrue(room.CanReuse(key));
                 Assert.IsNull(room.generation);
                 Assert.AreEqual("legacy-room", room.NameOr(null));
             }
