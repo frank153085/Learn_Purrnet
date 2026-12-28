@@ -26,6 +26,24 @@ namespace PurrNet.Modules
         public float timeout;
 
         internal IRpcRequestCompleter completer;
+
+        // Local only. Host requests may be owned by the client-side table even
+        // when the packet is dispatched through the server-side RPC module.
+        [DontPack] internal RpcRequestResponseModule registry;
+
+        [UsedByIL]
+        public bool IsPending() => registry != null && registry.IndexOfPending(in this) >= 0;
+
+        internal void FinishSend(RpcError error, string method)
+        {
+            if (error == RpcError.None) return;
+            FailSend(error == RpcError.Unknown
+                ? new InvalidOperationException($"RPC '{method}' could not be dispatched locally.")
+                : new RpcRejectedException(error, $"RPC '{method}' was rejected locally: {error}"));
+        }
+
+        [UsedByIL]
+        public void FailSend(Exception failure) => registry?.FailLocal(in this, failure);
     }
 
     internal interface IRpcRequestCompleter
@@ -128,6 +146,7 @@ namespace PurrNet.Modules
         private readonly NetworkManager _manager;
         private readonly PlayersManager _playersManager;
         private readonly List<RpcRequest> _requests = new List<RpcRequest>();
+        internal int pendingRequestCount => _requests.Count;
 
         private bool _sessionEnded;
         private bool _asServer;
@@ -250,15 +269,16 @@ namespace PurrNet.Modules
             }
         }
 
-        // Responses and rejections must match exactly the same sender and consume the request once.
-        private bool TryTakeRequest(uint id, PlayerID connection, PlayerID? sender, out RpcRequest request)
+        // Remove first because a continuation may synchronously dispatch another reply.
+        private bool TryTakeRequest(uint id, PlayerID responder, out RpcRequest request,
+            bool rejectedBeforeForwarding = false)
         {
-            var actualSender = sender ?? connection;
             for (int i = 0; i < _requests.Count; i++)
             {
                 var candidate = _requests[i];
-                if (candidate.id != id || (candidate.target.HasValue && candidate.target != actualSender &&
-                                          (sender.HasValue || !candidate.target.Value.isServer)))
+                if (candidate.id != id)
+                    continue;
+                if (!rejectedBeforeForwarding && candidate.target.HasValue && candidate.target.Value != responder)
                     continue;
 
                 _requests.RemoveAt(i);
@@ -293,15 +313,16 @@ namespace PurrNet.Modules
                 case true:
                     data.sender = null;
                     break;
+                case false when data.forward.HasValue && data.forward != localPlayer:
+                    return;
             }
 
-            CompleteResponse(data.id, conn, data.sender, data.data);
+            CompleteResponse(data.id, data.sender ?? conn, data.data);
         }
 
-        private void CompleteResponse(uint id, PlayerID connection, PlayerID? sender, ByteData data,
-            BitPacker localStream = null)
+        private void CompleteResponse(uint id, PlayerID responder, ByteData data, BitPacker localStream = null)
         {
-            if (!TryTakeRequest(id, connection, sender, out var request))
+            if (!TryTakeRequest(id, responder, out var request))
                 return;
 
             try
@@ -345,9 +366,16 @@ namespace PurrNet.Modules
                 case true:
                     data.sender = null;
                     break;
+                case false when data.forward.HasValue && data.forward != localPlayer:
+                    return;
             }
 
-            if (!TryTakeRequest(data.id, conn, data.sender, out var request))
+            // A direct validation denial has no relay destination or player ID.
+            // Handler failures still have to come from the requested target.
+            bool rejectedBeforeForwarding = !asServer && conn.isServer && !data.sender.HasValue &&
+                !data.forward.HasValue && data.error is RpcError.NotObserver or RpcError.RequireOwnership
+                    or RpcError.ServerRequired or RpcError.Unknown;
+            if (!TryTakeRequest(data.id, data.sender ?? conn, out var request, rejectedBeforeForwarding))
                 return;
 
             try
@@ -521,6 +549,7 @@ namespace PurrNet.Modules
                 target = target,
                 timeSent = Time.unscaledTime,
                 timeout = timeout,
+                registry = this,
                 completer = completer
             };
             if (_sessionEnded)
@@ -528,6 +557,29 @@ namespace PurrNet.Modules
             else
                 _requests.Add(request);
             return request;
+        }
+
+        // A freshly allocated request is normally last. The completer also
+        // distinguishes a stale handle after an id is reused in a new session.
+        internal int IndexOfPending(in RpcRequest request)
+        {
+            for (int i = _requests.Count - 1; i >= 0; --i)
+            {
+                var candidate = _requests[i];
+                if (candidate.id == request.id && ReferenceEquals(candidate.completer, request.completer))
+                    return i;
+            }
+            return -1;
+        }
+
+        internal void FailLocal(in RpcRequest request, Exception failure)
+        {
+            int index = IndexOfPending(in request);
+            if (index < 0) return;
+
+            // A continuation can synchronously disconnect or issue another request.
+            _requests.RemoveAt(index);
+            request.completer.Fail(failure);
         }
 
         public void FixedUpdate()

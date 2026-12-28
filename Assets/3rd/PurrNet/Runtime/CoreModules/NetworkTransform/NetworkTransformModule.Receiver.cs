@@ -389,53 +389,20 @@ namespace PurrNet.Modules
             // after this many flushes without news; the sender has stopped writing it by then.
             private const int UNKNOWN_IDLE_FLUSHES = 900;
 
-            private const int UNKNOWN_KEPT_ENTRIES = 12;
-            private const int UNKNOWN_KEPT_BITS = 16384;
-
-            private static readonly System.Comparison<NTReceiveSample> _unknownOrder = (a, b) =>
-                a.tick == b.tick ? a.order.CompareTo(b.order) : (short)(a.tick - b.tick);
-
             private static void RememberUnknown(Dictionary<NetworkID, NTUnknownWait> waiting, BitPacker packet,
                 int bodyEnd, NetworkID nid, NTReceiveSample sample)
             {
+                sample.length = bodyEnd - packet.positionInBits;
+                if (sample.length > NTUnknownWait.MAX_BITS)
+                    return;
+
                 if (!waiting.TryGetValue(nid, out var wait))
                 {
                     wait = new NTUnknownWait();
                     waiting.Add(nid, wait);
                 }
 
-                wait.fresh = true;
-                wait.idle = 0;
-
-                var body = wait.body ??= BitPackerPool.Get();
-
-                // An absolute supersedes everything before it; older entries are only kept while
-                // there is no newer absolute to start the replay from.
-                if (sample.absolute)
-                {
-                    wait.entries.Clear();
-                    body.ResetPositionAndMode(false);
-                }
-                else if (body.positionInBits > UNKNOWN_KEPT_BITS)
-                {
-                    wait.entries.Clear();
-                    body.ResetPositionAndMode(false);
-                }
-                else if (wait.entries.Count >= UNKNOWN_KEPT_ENTRIES)
-                {
-                    wait.entries.RemoveAt(0);
-                }
-
-                int start = body.positionInBits;
-                for (int left = bodyEnd - packet.positionInBits; left > 0;)
-                {
-                    int n = left > 64 ? 64 : left;
-                    body.WriteBits(packet.ReadBits((byte)n), (byte)n);
-                    left -= n;
-                }
-
-                sample.start = start;
-                wait.entries.Add(sample);
+                wait.Remember(packet, sample);
             }
 
             // Transforms that were not spawned yet when entries for them arrived. Once one exists, the
@@ -509,12 +476,14 @@ namespace PurrNet.Modules
                         continue;
                     }
 
-                    entries.Sort(_unknownOrder);
+                    // A failed repair can leave this buffer waiting across several
+                    // flushes. Reading must not move the cursor used by the next append.
+                    using var reader = BitPackerPool.Get(wait.body.ToByteData());
                     bool newestRecorded = false;
                     bool controls = !_module._asServer || nt.IsControlling(sender, false);
                     for (int e = 0; controls && e < entries.Count; e++)
                     {
-                        newestRecorded = TryApplyLateEntry(stream, nt, wait.body, entries[e]);
+                        newestRecorded = TryApplyLateEntry(stream, nt, reader, entries[e]);
                         if (stream.retired) return;
                     }
 
@@ -536,14 +505,13 @@ namespace PurrNet.Modules
                 if (entries.Count == 0)
                     return;
 
-                entries.Sort(_unknownOrder);
-
+                using var reader = BitPackerPool.Get(wait.body.ToByteData());
                 bool newestRecorded = false;
                 if (!_module._asServer || nt.IsControlling(sender, false))
                 {
                     for (int e = 0; e < entries.Count; e++)
                     {
-                        newestRecorded = TryApplyLateEntry(stream, nt, wait.body, entries[e]);
+                        newestRecorded = TryApplyLateEntry(stream, nt, reader, entries[e]);
                         if (stream.retired) return;
                     }
                 }
@@ -562,7 +530,8 @@ namespace PurrNet.Modules
 
                     var history = nt.unreliableRecvHistory ??= new NTRecvHistory();
                     var sample = entry;
-                    if (!TryReadPose(nt, body, ref sample, out var state, out var velocity) || stream.retired ||
+                    if (!TryReadPose(nt, body, ref sample, out var state, out var velocity) ||
+                        body.positionInBits > entry.start + entry.length || stream.retired ||
                         !TryApplyPose(nt, sample, state, false) || stream.retired)
                         return false;
 

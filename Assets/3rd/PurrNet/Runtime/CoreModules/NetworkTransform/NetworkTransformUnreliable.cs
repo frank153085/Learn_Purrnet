@@ -392,16 +392,98 @@ namespace PurrNet.Modules
         public bool absolute;
         public int dist;
         public int start;
+        public int length;
+
+        // The receive window expands the packet sequence into a signed order,
+        // including packets that arrived before the first packet we saw.
+        public readonly int CompareTo(in NTReceiveSample other) =>
+            tick == other.tick ? order.CompareTo(other.order) : (short)(tick - other.tick);
     }
 
     internal sealed class NTUnknownWait
     {
-        // The latest entries, bodies appended in arrival order, replayed once the transform spawns.
+        internal const int MAX_ENTRIES = 12;
+        internal const int MAX_BITS = 16384;
+
+        // Metadata stays in replay order. Payloads append in arrival order until
+        // the physical buffer needs compaction. Only the first entry can be absolute.
         public readonly List<NTReceiveSample> entries = new();
         public BitPacker body;
         // Arrived since the last flush (spawns are created after it), and flushes without news.
         public bool fresh;
         public int idle;
+
+        public void Remember(BitPacker packet, NTReceiveSample sample)
+        {
+            int index = entries.Count;
+            while (index > 0 && sample.CompareTo(entries[index - 1]) < 0)
+                --index;
+
+            if (index == 0 && entries.Count > 0 && entries[0].absolute)
+                return;
+
+            // A late anchor replaces only its predecessors, never later deltas.
+            if (sample.absolute && index > 0)
+            {
+                entries.RemoveRange(0, index);
+                index = 0;
+            }
+
+            body ??= BitPackerPool.Get();
+            if (entries.Count == 0)
+                body.ResetPositionAndMode(false);
+            else if (entries.Count >= MAX_ENTRIES || body.positionInBits + sample.length > MAX_BITS)
+            {
+                if (!MakeRoom(sample, ref index))
+                    return;
+            }
+
+            sample.start = body.positionInBits;
+            body.WriteBitsFrom(packet, packet.positionInBits, sample.length);
+            entries.Insert(index, sample);
+            fresh = true;
+            idle = 0;
+        }
+
+        private bool MakeRoom(in NTReceiveSample sample, ref int index)
+        {
+            // Keep the anchor and the most recent deltas, regardless of arrival order.
+            int bits = sample.length;
+            foreach (var entry in entries)
+                bits += entry.length;
+
+            int firstDelta = entries[0].absolute ? 1 : 0;
+            int remove = 0;
+            while (entries.Count - remove >= MAX_ENTRIES || bits > MAX_BITS)
+            {
+                if (!sample.absolute && firstDelta + remove >= index)
+                    return false;
+                bits -= entries[firstDelta + remove].length;
+                ++remove;
+            }
+
+            entries.RemoveRange(firstDelta, remove);
+            if (!sample.absolute)
+                index -= remove;
+            if (body.positionInBits + sample.length > MAX_BITS)
+                Compact();
+            return true;
+        }
+
+        private void Compact()
+        {
+            var previous = body;
+            body = BitPackerPool.Get();
+            for (int i = 0; i < entries.Count; ++i)
+            {
+                var entry = entries[i];
+                int start = body.positionInBits;
+                body.WriteBitsFrom(previous, entry.start, entry.length);
+                entry.start = start;
+                entries[i] = entry;
+            }
+            previous.Dispose();
+        }
     }
 
     internal struct NTDeferredAnchor

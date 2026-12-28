@@ -201,7 +201,24 @@ namespace PurrNet.Modules
         }
 
         [UsedByIL]
-        public static void SendStaticRPC(StaticRPCPacket packet, RPCSignature signature)
+        public static void SendStaticRPC(StaticRPCPacket packet, RPCSignature signature) =>
+            TrySendStaticRPC(packet, signature);
+
+        [UsedByIL]
+        public static bool IsStaticServer()
+        {
+            var manager = NetworkManager.main;
+            return manager && manager.isServer;
+        }
+
+        [UsedByIL]
+        public static void SendStaticRequestRPC(StaticRPCPacket packet, RPCSignature signature, RpcRequest request)
+        {
+            if (request.IsPending())
+                request.FinishSend(TrySendStaticRPC(packet, signature), signature.rpcName);
+        }
+
+        private static RpcError TrySendStaticRPC(StaticRPCPacket packet, RPCSignature signature)
         {
             NetworkAssetResolver.serializationSceneHint = null;
 
@@ -210,13 +227,13 @@ namespace PurrNet.Modules
             if (!nm)
             {
                 PurrLogger.LogError($"Can't send static RPC '{signature.rpcName}'. NetworkManager not found.");
-                return;
+                return RpcError.Unknown;
             }
 
             if (!nm.TryGetModule<RPCModule>(nm.isServer, out var module))
             {
                 PurrLogger.LogError("Failed to get RPC module while sending static RPC.", nm);
-                return;
+                return RpcError.Unknown;
             }
 
             if (nm.isServer)
@@ -229,7 +246,7 @@ namespace PurrNet.Modules
             {
                 PurrLogger.LogError(
                     $"Trying to send static RPC '{signature.rpcName}' of type {signature.type} without server.");
-                return;
+                return RpcError.ServerRequired;
             }
 
             if (signature.bufferLast)
@@ -239,25 +256,25 @@ namespace PurrNet.Modules
             switch (route)
             {
                 case StaticRpcRoute.Skip:
-                    return;
+                    return RpcError.Unknown;
 
                 case StaticRpcRoute.HostClientToServer:
                 case StaticRpcRoute.ToServer:
                     if (route == StaticRpcRoute.HostClientToServer && !nm.TryGetModule(false, out module))
                     {
                         PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", nm);
-                        return;
+                        return RpcError.Unknown;
                     }
                     TrackStaticSend(packet, signature);
                     module.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                    return;
+                    return RpcError.None;
 
                 case StaticRpcRoute.SingleTarget:
                     // Both RPC kinds use the same direct queue without renting a one-element list.
                     TrackStaticSend(packet, signature);
                     module.BatchToTarget(signature.targetPlayer.Value, packet, signature.channel,
                         signature.mtuExceeded, signature.immediate);
-                    return;
+                    return RpcError.None;
 
                 case StaticRpcRoute.ObserverGroup:
                 case StaticRpcRoute.AllObservers:
@@ -265,7 +282,7 @@ namespace PurrNet.Modules
                     bool all = route == StaticRpcRoute.AllObservers;
                     var observers = all ? module._playersManager.players : (IReadOnlyList<PlayerID>)signature.targetPlayerList;
                     if (all && observers.Count == 0)
-                        return;
+                        return RpcError.NotObserver;
 
                     var filter = all ? StaticRpcRouting.AllObserversFilter(signature, nm.localPlayer) : default;
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
@@ -274,37 +291,38 @@ namespace PurrNet.Modules
 #endif
                     module.BatchToTargets(observers, packet, signature.channel, filter,
                         signature.mtuExceeded, signature.immediate);
-                    return;
+                    return RpcError.None;
                 }
 
                 case StaticRpcRoute.HostServerTarget:
                 case StaticRpcRoute.Targets:
                 case StaticRpcRoute.ForwardTargets:
-                    module.SendStaticTargets(nm, ref packet, ref signature, route);
-                    return;
+                    return module.SendStaticTargets(nm, ref packet, ref signature, route);
 
                 default:
                     throw new ArgumentOutOfRangeException(nameof(route));
             }
         }
 
-        private void SendStaticTargets(NetworkManager nm, ref StaticRPCPacket packet, ref RPCSignature signature,
+        private RpcError SendStaticTargets(NetworkManager nm, ref StaticRPCPacket packet, ref RPCSignature signature,
             StaticRpcRoute route)
         {
             // TargetRPCs count once per invocation, even when forwarded one recipient at a time.
-            TrackStaticSend(packet, signature);
             if (route == StaticRpcRoute.HostServerTarget && nm.TryGetModule<RPCModule>(false, out var client))
             {
+                TrackStaticSend(packet, signature);
                 packet.targetPlayerId = PlayerID.Server;
                 client.BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                return;
+                return RpcError.None;
             }
 
             using var targets = signature.GetTargets();
+            if (targets.Count == 0) return RpcError.Unknown;
+            TrackStaticSend(packet, signature);
             if (route != StaticRpcRoute.ForwardTargets)
             {
                 BatchToTargets(targets, packet, signature.channel, signature.mtuExceeded, signature.immediate);
-                return;
+                return RpcError.None;
             }
 
             for (int i = 0; i < targets.Count; i++)
@@ -312,6 +330,7 @@ namespace PurrNet.Modules
                 packet.targetPlayerId = targets[i];
                 BatchToServer(packet, signature.channel, signature.mtuExceeded, signature.immediate);
             }
+            return RpcError.None;
         }
 
         [System.Diagnostics.Conditional("UNITY_EDITOR"), System.Diagnostics.Conditional("PURR_RUNTIME_PROFILING")]

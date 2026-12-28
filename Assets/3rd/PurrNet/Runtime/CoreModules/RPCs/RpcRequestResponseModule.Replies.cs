@@ -111,7 +111,7 @@ namespace PurrNet.Modules
                 var sender = _session.sender;
                 if (module._asServer && sender.isServer)
                 {
-                    module.CompleteResponse(_id, sender, null, ByteData.empty, stream);
+                    module.CompleteResponse(_id, sender, ByteData.empty, stream);
                     return;
                 }
 

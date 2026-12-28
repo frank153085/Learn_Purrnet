@@ -305,15 +305,26 @@ namespace PurrNet
         internal virtual ObserverSnapshots awaitingSnapshot => null;
 
         [UsedByIL]
-        protected void SendRPC(ChildRPCPacket packet, RPCSignature signature)
+        protected void SendRPC(ChildRPCPacket packet, RPCSignature signature) => TrySendRPC(packet, signature);
+
+        [UsedByIL]
+        protected void SendRequestRPC(ChildRPCPacket packet, RPCSignature signature, RpcRequest request)
+        {
+            if (request.IsPending())
+                request.FinishSend(TrySendRPC(packet, signature), signature.rpcName);
+        }
+
+        private RpcError TrySendRPC(ChildRPCPacket packet, RPCSignature signature)
         {
             NetworkAssetResolver.serializationSceneHint = null;
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
             _myType ??= GetType();
 #endif
 
-            if (!parent.ValidateSendingRPC(signature, out var module))
-                return;
+            if (!parent) return RpcError.Unknown;
+            var error = parent.CheckOutgoingRPC(in signature, out var module);
+            if (error != RpcError.None)
+                return error;
 
             if (signature.bufferLast)
                 module.AppendToBufferedRPCs(packet, signature);
@@ -322,21 +333,20 @@ namespace PurrNet
             {
                 using var targets = GetObservers(signature);
                 waiting.ExcludePending(targets, networkManager.localPlayer);
-                if (targets.Count == 0) return;
+                if (targets.Count == 0) return RpcError.NotObserver;
                 signature.targetPlayerList = targets.list;
-                DispatchChild(module, packet, signature);
-                return;
+                return DispatchChild(module, packet, signature);
             }
 
-            DispatchChild(module, packet, signature);
+            return DispatchChild(module, packet, signature);
         }
 
-        private void DispatchChild(RPCModule module, ChildRPCPacket packet, RPCSignature signature)
+        private RpcError DispatchChild(RPCModule module, ChildRPCPacket packet, RPCSignature signature)
         {
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-            parent.SendRPCChild(_myType, module, packet, signature, ownerOnly);
+            return parent.DispatchChildRPC(_myType, module, packet, signature, ownerOnly);
 #else
-            parent.SendRPCChild(null, module, packet, signature, ownerOnly);
+            return parent.DispatchChildRPC(null, module, packet, signature, ownerOnly);
 #endif
         }
 

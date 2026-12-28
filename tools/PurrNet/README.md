@@ -57,6 +57,20 @@ $probe = './tools/PurrNet/Udp/Run-UdpProbe.ps1'
 & ./tools/PurrNet/Udp/Measure-Udp.ps1 -Player $new -Expect Fixed -Results obj/sync/measure
 ```
 
+### 阶段 3 的 RPC 和延迟位姿回归
+
+在阶段 2 第一批验收的基础上使用 `-Stage Fixed`，要求原始专项按迁移清单逐名通过。这个参数只控制测试预期。阶段 2 的剩余模块和两个里程碑仍需各自验收。
+
+```powershell
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination obj/rpc/tests -Stage Fixed `
+    -PreviousResults obj/purr-phase2/final-sync -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/rpc/game -Baseline obj/purr-phase0/game
+```
+
+[本地发送专项](CurrentCases/RpcLocalSendReviewTests.cs.txt) 在完整套件跑完后才复制进隔离工程。它声明了专用的实例、子模块和静态 RPC。不要把这份夹具放进正式协议采集工程。两轮专项各应包含 12 项 `RpcLocalSendReviewTests`。检查异步发送时区分 RPC 批次和时钟同步广播。
+
+独立 UDP 验证沿用上一节的构建和五组组合，使用新的输出目录。探针的乱序场景作用于已生成对象。生成前的乱序、回绕和最终插值位置另见 [NetworkTransformDeferredPoseTests.cs](../../Assets/3rd/PurrNet/Tests/NetworkTransformDeferredPoseTests.cs) 和[阶段 3 第一批验收](../../doc/purrnet-phase3-rpc.md)。
+
 ## 0.02、0.04　协议与游戏构建
 
 ```powershell

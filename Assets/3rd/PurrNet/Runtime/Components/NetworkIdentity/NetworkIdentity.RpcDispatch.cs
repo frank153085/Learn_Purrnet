@@ -11,10 +11,12 @@ namespace PurrNet
     public partial class NetworkIdentity
     {
         public void SendRPCChild(Type statisticsParent, RPCModule rpcModule, ChildRPCPacket packet, RPCSignature signature,
-            bool ownerOnly = false)
-        {
+            bool ownerOnly = false) =>
+            DispatchChildRPC(statisticsParent, rpcModule, packet, signature, ownerOnly);
+
+        internal RpcError DispatchChildRPC(Type statisticsParent, RPCModule rpcModule, ChildRPCPacket packet,
+            RPCSignature signature, bool ownerOnly) =>
             DispatchRPC(statisticsParent, rpcModule, ref packet, ref signature, ownerOnly, default(ChildBatch));
-        }
 
         public void SendRPCNormal(Type statisticsParent, RPCModule rpcModule, RPCPacket packet, RPCSignature signature)
         {
@@ -22,11 +24,11 @@ namespace PurrNet
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void DispatchRPC<T, TBatch>(Type statisticsParent, RPCModule module, ref T packet,
+        private RpcError DispatchRPC<T, TBatch>(Type statisticsParent, RPCModule module, ref T packet,
             ref RPCSignature signature, bool ownerOnly, TBatch batch)
             where T : struct, IRpc where TBatch : struct, IRpcBatch<T>
         {
-            _sendRPCMarker.Begin();
+            using var marker = _sendRPCMarker.Auto();
             if (isServer)
                 networkManager.BeforeServerRpc();
 
@@ -34,30 +36,27 @@ namespace PurrNet
             {
                 case RPCType.ServerRPC:
                     if (networkManager.isServerOnly || (signature.runLocally && isServer))
-                        break;
+                        return RpcError.Unknown;
 
                     if (isServer && !networkManager.TryGetRpcModule(false, out module))
                     {
                         PurrLogger.LogError("Failed to get client-side RPC module while sending ServerRPC from host.", this,
                             filePath: RpcLogSource);
-                        break;
+                        return RpcError.Unknown;
                     }
 
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
                     Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
 #endif
                     batch.ToServer(module, in packet, in signature);
-                    break;
+                    return RpcError.None;
                 case RPCType.ObserversRPC:
                     DispatchObserversRPC(statisticsParent, module, ref packet, ref signature, ownerOnly, batch);
-                    break;
+                    return RpcError.None;
                 case RPCType.TargetRPC:
-                    DispatchTargetRPC(statisticsParent, module, ref packet, ref signature, ownerOnly, batch);
-                    break;
+                    return DispatchTargetRPC(statisticsParent, module, ref packet, ref signature, ownerOnly, batch);
                 default: throw new ArgumentOutOfRangeException();
             }
-
-            _sendRPCMarker.End();
         }
 
         private void DispatchObserversRPC<T, TBatch>(Type statisticsParent, RPCModule module, ref T packet,
@@ -125,7 +124,7 @@ namespace PurrNet
             batch.ToObservers(module, observers, in filter, in packet, in signature);
         }
 
-        private void DispatchTargetRPC<T, TBatch>(Type statisticsParent, RPCModule module, ref T packet,
+        private RpcError DispatchTargetRPC<T, TBatch>(Type statisticsParent, RPCModule module, ref T packet,
             ref RPCSignature signature, bool ownerOnly, TBatch batch)
             where T : struct, IRpc where TBatch : struct, IRpcBatch<T>
         {
@@ -141,7 +140,7 @@ namespace PurrNet
 #endif
                     batch.ToServer(module, in packet, in signature);
                 }
-                return;
+                return targets.Count == 0 ? RpcError.Unknown : RpcError.None;
             }
 
             PlayerID ownerValue = default;
@@ -149,7 +148,7 @@ namespace PurrNet
             {
                 var cachedOwner = owner;
                 if (!cachedOwner.HasValue)
-                    return;
+                    return RpcError.NotObserver;
                 ownerValue = cachedOwner.Value;
             }
 
@@ -161,14 +160,14 @@ namespace PurrNet
                 Statistics.SentRPC(statisticsParent, signature.type, signature.rpcName, packet.rpcData, this);
 #endif
                 batch.ToServer(hostClientModule, in packet, in signature);
-                return;
+                return RpcError.None;
             }
 
             using var players = signature.GetTargets();
             if (ownerOnly)
                 NetworkIdentityRpcRouting.RetainOwner(players, ownerValue);
             if (players.Count == 0)
-                return;
+                return ownerOnly ? RpcError.NotObserver : RpcError.Unknown;
 
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
             if (Statistics.shouldTrack)
@@ -178,6 +177,7 @@ namespace PurrNet
             }
 #endif
             batch.ToTargets(module, players, in packet, in signature);
+            return RpcError.None;
         }
 
         // Keep the concrete RPCModule overloads, including the pooled list path, without boxing packets.

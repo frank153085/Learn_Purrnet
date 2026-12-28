@@ -2415,6 +2415,7 @@ namespace PurrNet.Codegen
 
             var endOfRunLocallyCheck = Instruction.Create(OpCodes.Nop);
             var executeRunLocally = Instruction.Create(OpCodes.Nop);
+            var skipSyncPathLabel = Instruction.Create(OpCodes.Nop);
 
             PushRPCSignature(module, code, methodRpc, false, isNetworkClass);
             code.Append(Instruction.Create(OpCodes.Stloc, rpcSignature));
@@ -2709,12 +2710,20 @@ namespace PurrNet.Codegen
                     code.Append(Instruction.Create(OpCodes.Call, waitForTask));
 
                 code.Append(Instruction.Create(OpCodes.Stloc, taskWithReturnType)); // taskWithReturnType
+
+                // Resolution can already have returned a faulted task. Avoid building
+                // a packet for a missing identity or a session that has ended.
+                code.Append(Instruction.Create(OpCodes.Ldloca, rpcRequest));
+                code.Append(Instruction.Create(OpCodes.Call, rpcRequestType.GetMethod("IsPending").Import(module)));
+                code.Append(Instruction.Create(OpCodes.Brfalse,
+                    useDeltaPacking && hasMultipleTargets ? skipSyncPathLabel : endOfRunLocallyCheck));
             }
 
             code.Append(Instruction.Create(OpCodes.Ldc_I4, 0));
             code.Append(Instruction.Create(OpCodes.Call, allocStreamMethod));
             code.Append(Instruction.Create(OpCodes.Stloc, streamVariable));
 
+            int sendStart = code.Body.Instructions.Count;
             CreateAndSetPacket(module, id, methodRpc, isNetworkClass, rpcType, method, code, streamVariable, getId, getSceneId, rpcDataVariable);
 
             // create delta packer
@@ -2772,14 +2781,20 @@ namespace PurrNet.Codegen
             }
 
             var useAsyncPreparePath = hasAsyncPackableParams && !useDeltaPacking && returnMode != ReturnMode.IEnumerator;
-            var skipSyncPathLabel = Instruction.Create(OpCodes.Nop);
+            var requestToSend = returnMode == ReturnMode.Void ? null : rpcRequest;
+            var senderType = methodRpc.Signature.isStatic ? rpcType : isNetworkClass ? moduleType : identityType;
+            var sendName = methodRpc.Signature.isStatic
+                ? (requestToSend == null ? "SendStaticRPC" : "SendStaticRequestRPC")
+                : (requestToSend == null ? "SendRPC" : "SendRequestRPC");
+            var sendRpc = senderType.GetMethod(sendName).Import(module);
 
             if (useAsyncPreparePath)
             {
-                GenerateAsyncPrepareAndSendPath(module, methodRpc, id, isNetworkClass, newMethod, code, paramCount,
-                    streamVariable, rpcDataVariable, rpcSignature, packetType, rpcType, identityType, allocStreamMethod,
+                GenerateAsyncPrepareAndSendPath(module, methodRpc, id, newMethod, code, paramCount,
+                    streamVariable, rpcDataVariable, rpcSignature, packetType, rpcType, sendRpc, requestToSend,
                     freeStreamMethod, streamType);
-                code.Append(Instruction.Create(OpCodes.Br, skipSyncPathLabel));
+                // Preparation takes ownership of the stream on a successful handoff.
+                code.Append(Instruction.Create(requestToSend == null ? OpCodes.Br : OpCodes.Leave, skipSyncPathLabel));
             }
 
             {
@@ -2849,21 +2864,13 @@ namespace PurrNet.Codegen
             code.Append(Instruction.Create(OpCodes.Ldloc, rpcDataVariable)); // rpcPacket
             code.Append(Instruction.Create(OpCodes.Ldloc, rpcSignature)); // rpcDetails
 
-            if (methodRpc.Signature.isStatic)
-            {
-                var sendRpc = rpcType.GetMethod("SendStaticRPC").Import(module);
-                code.Append(Instruction.Create(OpCodes.Call, sendRpc));
-            }
-            else if (isNetworkClass)
-            {
-                var sendRpc = module.GetTypeDefinition<NetworkModule>().GetMethod("SendRPC").Import(module);
-                code.Append(Instruction.Create(OpCodes.Call, sendRpc));
-            }
-            else
-            {
-                var sendRpc = identityType.GetMethod("SendRPC").Import(module);
-                code.Append(Instruction.Create(OpCodes.Call, sendRpc));
-            }
+            if (requestToSend != null)
+                code.Append(Instruction.Create(OpCodes.Ldloc, requestToSend));
+            code.Append(Instruction.Create(OpCodes.Call, sendRpc));
+
+            if (requestToSend != null)
+                EmitSendFailureHandler(module, code, sendStart,
+                    () => code.Append(Instruction.Create(OpCodes.Ldloca, requestToSend)));
 
             code.Append(Instruction.Create(OpCodes.Ldloc, streamVariable));
             code.Append(Instruction.Create(OpCodes.Call, freeStreamMethod));
@@ -3059,15 +3066,8 @@ namespace PurrNet.Codegen
         {
             if (methodRpc.Signature.isStatic)
             {
-                // NetworkManager.main.isServerOnly
-                var managerType = module.GetTypeDefinition<NetworkManager>();
-                var mainManagerProp = managerType.GetProperty("main");
-                var mainManagerGetter = mainManagerProp.GetMethod.Import(module);
-                var getIsServerOnly = module.GetTypeDefinition<NetworkManager>().GetProperty("isServer")
-                    .GetMethod.Import(module);
-
-                code.Append(Instruction.Create(OpCodes.Call, mainManagerGetter));
-                code.Append(Instruction.Create(OpCodes.Call, getIsServerOnly));
+                var isServer = module.GetTypeDefinition<RPCModule>().GetMethod("IsStaticServer").Import(module);
+                code.Append(Instruction.Create(OpCodes.Call, isServer));
             }
             else if (isNetworkClass)
             {
@@ -3315,11 +3315,39 @@ namespace PurrNet.Codegen
                 "Ensure the assembly references netstandard or mscorlib.");
         }
 
+        // Exceptions from argument packing or pre-processing must also complete the
+        // request. Both paths resume at FreeStream, including after compression
+        // has replaced the original packer. Void sends retain their original IL.
+        private static void EmitSendFailureHandler(ModuleDefinition module, ILProcessor code, int start,
+            Action loadRequestAddress)
+        {
+            var exception = new VariableDefinition(module.ImportReference(typeof(Exception)));
+            code.Body.Variables.Add(exception);
+            var resume = Instruction.Create(OpCodes.Nop);
+            code.Append(Instruction.Create(OpCodes.Leave, resume));
+            var handler = Instruction.Create(OpCodes.Stloc, exception);
+            code.Append(handler);
+            loadRequestAddress();
+            code.Append(Instruction.Create(OpCodes.Ldloc, exception));
+            var fail = module.GetTypeDefinition<RpcRequest>().GetMethod("FailSend").Import(module);
+            code.Append(Instruction.Create(OpCodes.Call, fail));
+            code.Append(Instruction.Create(OpCodes.Leave, resume));
+            code.Append(resume);
+            code.Body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+            {
+                CatchType = exception.VariableType,
+                TryStart = code.Body.Instructions[start],
+                TryEnd = handler,
+                HandlerStart = handler,
+                HandlerEnd = resume
+            });
+        }
+
         private static void GenerateAsyncPrepareAndSendPath(ModuleDefinition module, RPCMethod methodRpc, int id,
-            bool isNetworkClass, MethodDefinition newMethod, ILProcessor code, int paramCount,
+            MethodDefinition newMethod, ILProcessor code, int paramCount,
             VariableDefinition streamVariable, VariableDefinition rpcDataVariable, VariableDefinition rpcSignature,
-            TypeReference packetType, TypeDefinition rpcType, TypeDefinition identityType,
-            MethodReference allocStreamMethod, MethodReference freeStreamMethod, TypeReference streamType)
+            TypeReference packetType, TypeDefinition rpcType, MethodReference sendRpc,
+            VariableDefinition request, MethodReference freeStreamMethod, TypeReference streamType)
         {
             ResolveTaskTypes(module, out var taskType, out var taskArrayType, out var taskOfTOpen,
                 out var actionOfTOpen, out var completedTaskGetter, out var actionCtor);
@@ -3347,6 +3375,12 @@ namespace PurrNet.Codegen
             stateType.Fields.Add(streamField);
             stateType.Fields.Add(rpcDataField);
             stateType.Fields.Add(rpcSigField);
+            FieldDefinition requestField = null;
+            if (request != null)
+            {
+                requestField = new FieldDefinition("request", FieldAttributes.Public, request.VariableType);
+                stateType.Fields.Add(requestField);
+            }
 
             FieldDefinition thisField = null;
             if (!methodRpc.Signature.isStatic)
@@ -3396,20 +3430,19 @@ namespace PurrNet.Codegen
             doSendIl.Append(Instruction.Create(OpCodes.Ldfld, rpcDataField));
             doSendIl.Append(Instruction.Create(OpCodes.Ldarg_0));
             doSendIl.Append(Instruction.Create(OpCodes.Ldfld, rpcSigField));
-            if (methodRpc.Signature.isStatic)
+            if (requestField != null)
             {
-                var sendRpc = rpcType.GetMethod("SendStaticRPC").Import(module);
-                doSendIl.Append(Instruction.Create(OpCodes.Call, sendRpc));
+                doSendIl.Append(Instruction.Create(OpCodes.Ldarg_0));
+                doSendIl.Append(Instruction.Create(OpCodes.Ldfld, requestField));
             }
-            else if (isNetworkClass)
+            doSendIl.Append(Instruction.Create(OpCodes.Call, sendRpc));
+            if (requestField != null)
             {
-                var sendRpc = module.GetTypeDefinition<NetworkModule>().GetMethod("SendRPC").Import(module);
-                doSendIl.Append(Instruction.Create(OpCodes.Call, sendRpc));
-            }
-            else
-            {
-                var sendRpc = identityType.GetMethod("SendRPC").Import(module);
-                doSendIl.Append(Instruction.Create(OpCodes.Call, sendRpc));
+                EmitSendFailureHandler(module, doSendIl, 0, () =>
+                {
+                    doSendIl.Append(Instruction.Create(OpCodes.Ldarg_0));
+                    doSendIl.Append(Instruction.Create(OpCodes.Ldflda, requestField));
+                });
             }
             doSendIl.Append(Instruction.Create(OpCodes.Ldarg_0));
             doSendIl.Append(Instruction.Create(OpCodes.Ldfld, streamField));
@@ -3529,6 +3562,12 @@ namespace PurrNet.Codegen
             code.Append(Instruction.Create(OpCodes.Ldloc, stateVar));
             code.Append(Instruction.Create(OpCodes.Ldloc, rpcSignature));
             code.Append(Instruction.Create(OpCodes.Stfld, rpcSigField.Import(module)));
+            if (requestField != null)
+            {
+                code.Append(Instruction.Create(OpCodes.Ldloc, stateVar));
+                code.Append(Instruction.Create(OpCodes.Ldloc, request));
+                code.Append(Instruction.Create(OpCodes.Stfld, requestField.Import(module)));
+            }
             if (thisField != null)
             {
                 code.Append(Instruction.Create(OpCodes.Ldloc, stateVar));
@@ -3587,9 +3626,9 @@ namespace PurrNet.Codegen
                     code.Append(Instruction.Create(OpCodes.Stelem_Ref));
                 }
 
+                var callbackName = request == null ? "ExecuteAfterPrepareAsync" : "ExecuteRequestAfterPrepareAsync";
                 var executeAfterPrepareMulti = module.GetTypeDefinition(typeof(AsyncPackableHelper))
-                    .Methods.First(m => m.Name == "ExecuteAfterPrepareAsync" && m.Parameters.Count == 2 &&
-                        m.Parameters[0].ParameterType.IsArray)
+                    .Methods.First(m => m.Name == callbackName && m.Parameters[0].ParameterType.IsArray)
                     .Import(module);
                 var actionTaskArray = new GenericInstanceType(actionOfTOpen) { GenericArguments = { taskArrayType } };
                 var actionTaskArrayCtorDef = actionOfTOpen.Resolve().Methods.First(m =>
@@ -3602,6 +3641,11 @@ namespace PurrNet.Codegen
                 code.Append(Instruction.Create(OpCodes.Ldloc, stateVar));
                 code.Append(Instruction.Create(OpCodes.Ldftn, storeResultsAndSend.Import(module)));
                 code.Append(Instruction.Create(OpCodes.Newobj, module.ImportReference(actionTaskArrayCtor)));
+                if (request != null)
+                {
+                    code.Append(Instruction.Create(OpCodes.Ldloc, request));
+                    code.Append(Instruction.Create(OpCodes.Ldloc, streamVariable));
+                }
                 code.Append(Instruction.Create(OpCodes.Call, executeAfterPrepareMulti));
             }
             // ExecuteAfterPrepareAsync returns Task — discard it; the outer method appends a

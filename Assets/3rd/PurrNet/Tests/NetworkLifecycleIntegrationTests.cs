@@ -16,7 +16,7 @@ using Object = UnityEngine.Object;
 
 namespace PurrNet.Tests
 {
-    public sealed class NetworkLifecycleIntegrationTests
+    public sealed partial class NetworkLifecycleIntegrationTests
     {
         private const int Prefab = 79;
 

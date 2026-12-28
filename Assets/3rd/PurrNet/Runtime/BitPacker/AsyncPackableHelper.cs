@@ -140,6 +140,41 @@ namespace PurrNet.Packing
                 UnityLatestUpdate.ExecuteAsap(() => InvokeOnMain(prepareTasks, storeResultsAndSend));
         }
 
+        // The request owns the rented stream until the generated send callback takes over.
+        // A fault, cancellation or disconnect during preparation can skip that callback.
+        [UsedByIL]
+        public static async Task ExecuteRequestAfterPrepareAsync(Task[] tasks, Action<Task[]> send,
+            RpcRequest request, BitPacker stream)
+        {
+            Exception failure = null;
+            try
+            {
+                await Task.WhenAll(tasks);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            if (SynchronizationContext.Current != null)
+                CompletePreparation(tasks, send, request, stream, failure);
+            else
+                UnityLatestUpdate.ExecuteAsap(() => CompletePreparation(tasks, send, request, stream, failure));
+        }
+
+        private static void CompletePreparation(Task[] tasks, Action<Task[]> send,
+            RpcRequest request, BitPacker stream, Exception failure)
+        {
+            if (failure != null || !request.IsPending())
+            {
+                stream.Dispose();
+                if (failure != null) request.FailSend(failure);
+                return;
+            }
+
+            send(tasks);
+        }
+
         /// <summary>
         /// Single-task overload. Runs sendAction after prepareTask completes. Used when no IAsyncPackable params.
         /// </summary>

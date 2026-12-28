@@ -31,7 +31,7 @@ namespace PurrNet
         private bool TryResolveRequestModule(RPCType rpcType, ref PlayerID? target,
             out RpcRequestResponseModule module, out InvalidOperationException error)
         {
-            if (!networkManager)
+            if (!this || !networkManager)
             {
                 module = null;
                 error = new InvalidOperationException("NetworkIdentity is not spawned.");
@@ -145,35 +145,41 @@ namespace PurrNet
         static readonly ProfilerMarker _validatingRRPCMarker = new ProfilerMarker($"NetworkIdentity.Broadcasting.ValidateIncomingRPC");
 
         [UsedByIL]
-        protected void SendRPC(RPCPacket packet, RPCSignature signature)
+        protected void SendRPC(RPCPacket packet, RPCSignature signature) => TrySendRPC(packet, signature);
+
+        [UsedByIL]
+        protected void SendRequestRPC(RPCPacket packet, RPCSignature signature, RpcRequest request)
+        {
+            if (request.IsPending())
+                request.FinishSend(TrySendRPC(packet, signature), signature.rpcName);
+        }
+
+        private RpcError TrySendRPC(RPCPacket packet, RPCSignature signature)
         {
             NetworkAssetResolver.serializationSceneHint = null;
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
             _myType ??= GetType();
 #endif
-            if (!ValidateSendingRPC(signature, out var module))
-                return;
+            var error = CheckOutgoingRPC(in signature, out var module);
+            if (error != RpcError.None)
+                return error;
 
             if (signature.bufferLast)
                 module.AppendToBufferedRPCs(packet, signature);
 
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-            SendRPCNormal(_myType, module, packet, signature);
+            return DispatchRPC(_myType, module, ref packet, ref signature, false, default(IdentityBatch));
 #else
-            SendRPCNormal(null, module, packet, signature);
+            return DispatchRPC(null, module, ref packet, ref signature, false, default(IdentityBatch));
 #endif
         }
 
-        public bool ValidateSendingRPC(RPCSignature signature, out RPCModule module)
-        {
-            _validatingRPCMarker.Begin();
-            bool valid = TryPrepareOutgoingRPC(in signature, out module);
-            _validatingRPCMarker.End();
-            return valid;
-        }
+        public bool ValidateSendingRPC(RPCSignature signature, out RPCModule module) =>
+            CheckOutgoingRPC(in signature, out module) == RpcError.None;
 
-        private bool TryPrepareOutgoingRPC(in RPCSignature signature, out RPCModule module)
+        internal RpcError CheckOutgoingRPC(in RPCSignature signature, out RPCModule module)
         {
+            using var marker = _validatingRPCMarker.Auto();
             if (!isSpawned)
             {
                 if (NetworkIdentityRpcRouting.ShouldLogSendFailure(in signature))
@@ -183,7 +189,7 @@ namespace PurrNet
                         this);
                 }
                 module = null;
-                return false;
+                return RpcError.Unknown;
             }
 
             if (!networkManager)
@@ -195,7 +201,7 @@ namespace PurrNet
                         "This object is left over from a previous session; something (e.g. an event subscription) still references it.");
                 }
                 module = null;
-                return false;
+                return RpcError.Unknown;
             }
 
             if (!networkManager.TryGetRpcModule(networkManager.isServer, out module))
@@ -206,7 +212,7 @@ namespace PurrNet
                         $"Trying to send RPC `{signature.rpcName}` from `{GetType().Name}` but RPCModule is missing for `{(networkManager.isServer ? "server" : "client")}`.",
                         this);
                 }
-                return false;
+                return RpcError.Unknown;
             }
 
             var rules = networkManager.networkRules;
@@ -218,7 +224,7 @@ namespace PurrNet
                     PurrLogger.LogError(
                         $"Trying to send RPC '{signature.rpcName}' from '{GetType().Name}' without ownership.",
                         this);
-                return false;
+                return RpcError.RequireOwnership;
             }
 
             bool shouldIgnore = rules && rules.ShouldIgnoreRequireServer();
@@ -229,10 +235,10 @@ namespace PurrNet
                     PurrLogger.LogError(
                         $"Trying to send RPC '{signature.rpcName}' from '{GetType().Name}' without server.",
                         this);
-                return false;
+                return RpcError.ServerRequired;
             }
 
-            return true;
+            return RpcError.None;
         }
 
         public void Send<T>(PlayerID player, T packet, Channel method = Channel.ReliableOrdered,

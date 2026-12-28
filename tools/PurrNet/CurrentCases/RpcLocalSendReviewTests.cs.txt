@@ -1,0 +1,403 @@
+using System;
+using System.Collections;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using NUnit.Framework;
+using PurrNet.Modules;
+using PurrNet.Packing;
+using PurrNet.Transports;
+using UnityEngine;
+using UnityEngine.TestTools;
+using Object = UnityEngine.Object;
+
+namespace PurrNet.Tests
+{
+    public struct LocalSendPayload : IPackedAuto, IAsyncPackable
+    {
+        public enum Preparation { Success, Throw, Fault, Cancel }
+
+        public int value;
+        public Preparation preparation;
+
+        public ValueTask<IAsyncPackable> PrepareForPackAsync()
+        {
+            if (preparation == Preparation.Throw)
+                throw new InvalidOperationException("synchronous prepare failure");
+            return PrepareLater();
+        }
+
+        private async ValueTask<IAsyncPackable> PrepareLater()
+        {
+            await Task.Yield();
+            if (preparation == Preparation.Fault)
+                throw new InvalidOperationException("delayed prepare failure");
+            if (preparation == Preparation.Cancel)
+                throw new OperationCanceledException("cancelled prepare");
+            return this;
+        }
+
+        public ValueTask<IAsyncPackable> PrepareAfterUnpackAsync() => new(this);
+    }
+
+    // Weave these methods only in the review project. Adding RPCs to the main
+    // test assembly also changes the manifest used by protocol comparisons.
+    public sealed class LocalSendIdentity : NetworkIdentity
+    {
+        public readonly LocalSendChild child = new();
+        public int notifications;
+
+        [ServerRpc]
+        public Task<int> Read() => Task.FromResult(51);
+
+        [ServerRpc(Channel.Unreliable, immediate: true)]
+        public Task ReadNow() => Task.CompletedTask;
+
+        [ServerRpc]
+        public Task<int> PreparedRead(LocalSendPayload payload) => Task.FromResult(payload.value);
+
+        [ServerRpc]
+        public IEnumerator ReadCoroutine() { yield break; }
+
+        [ServerRpc]
+        public void Notify() => ++notifications;
+
+        [ServerRpc(Channel.Unreliable, immediate: true)]
+        public void NotifyNow() => ++notifications;
+
+        [TargetRpc]
+        public static Task<int> ReadTarget(PlayerID player) => Task.FromResult(73);
+
+        [TargetRpc(Channel.Unreliable, immediate: true)]
+        public static Task ReadTargetNow(PlayerID player) => Task.CompletedTask;
+    }
+
+    public sealed class LocalSendChild : NetworkModule
+    {
+        [ServerRpc]
+        public Task Read() => Task.CompletedTask;
+
+        [ServerRpc(Channel.Unreliable, immediate: true)]
+        public Task<int> ReadNow() => Task.FromResult(62);
+
+        [ServerRpc(requireOwnership: false)]
+        public Task<int> PublicRead() => Task.FromResult(82);
+
+        [ServerRpc(Channel.Unreliable, requireOwnership: false, immediate: true)]
+        public Task PublicReadNow() => Task.CompletedTask;
+    }
+
+    public sealed class RpcLocalSendReviewTests
+    {
+        // The host shortcut would execute ServerRpc locally before permission checks.
+        private sealed class ClientOnly : LocalTransport, ITransport
+        {
+            public new event OnConnectionState onConnectionState;
+            public new ConnectionState clientState { get; private set; } = ConnectionState.Disconnected;
+            public int regularBatches;
+            public int immediateBatches;
+
+            protected override void StartClientInternal()
+            {
+                onConnectionState?.Invoke(clientState = ConnectionState.Connecting, false);
+                onConnectionState?.Invoke(clientState = ConnectionState.Connected, false);
+            }
+
+            void IConnectable.Disconnect() =>
+                onConnectionState?.Invoke(clientState = ConnectionState.Disconnected, false);
+
+            void ITransport.SendToServer(ByteData data, Channel method)
+            {
+                // A prepare continuation can cross a network tick. Only count actual RPC
+                // batches, leaving the connection's own control messages out of the count.
+                using var packet = BitPackerPool.Get(data);
+                packet.ResetPositionAndMode(true);
+                uint type = Packer<uint>.Read(packet);
+                if (type == Utils.Hasher.GetStableHashU32<RPCBatchPacket>()) ++regularBatches;
+                else if (type == Utils.Hasher.GetStableHashU32<ImmediateRPCBatchPacket>()) ++immediateBatches;
+                else if (Utils.Hasher.TryGetType(type, out var other))
+                    TestContext.WriteLine("Non-RPC broadcast: " + other.FullName);
+            }
+        }
+
+        private readonly NetworkManagerHostSmokeTests _host = new();
+        private NetworkManager _manager;
+        private LocalSendIdentity _identity;
+        private ClientOnly _transport;
+        private RpcRequestResponseModule _requests;
+        private RPCModule _outgoing;
+
+        [UnitySetUp]
+        public IEnumerator SetUp()
+        {
+            yield return _host.CreateManager();
+            _manager = NetworkManager.main;
+            var go = new GameObject("Local RPC send probe");
+            go.SetActive(false);
+            _identity = go.AddComponent<LocalSendIdentity>();
+            _identity.skipSceneAutoSpawning = true;
+        }
+
+        [UnityTearDown]
+        public IEnumerator TearDown()
+        {
+            if (_identity)
+            {
+                _identity.ResetIdentity();
+                Object.Destroy(_identity.gameObject);
+            }
+            yield return _host.DestroyManager();
+        }
+
+        private static IEnumerator Until(Func<bool> ready, string phase)
+        {
+            double deadline = Time.realtimeSinceStartupAsDouble + 8;
+            while (!ready())
+            {
+                Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, phase);
+                yield return null;
+            }
+        }
+
+        private IEnumerator BindClient()
+        {
+            _transport = _manager.gameObject.AddComponent<ClientOnly>();
+            _manager.transport = _transport;
+            _manager.StartClient();
+            yield return Until(() => _manager.isClientOnly, "client role");
+            _identity.SetIdentity(_manager, null, default, false, false);
+            _identity.SetID(new NetworkID(902));
+            Assert.AreSame(_identity, _identity.child.parent);
+            Assert.IsFalse(_identity.isOwner);
+            Assert.IsFalse(_manager.networkRules.ShouldIgnoreRequireOwner());
+            Assert.IsFalse(_manager.networkRules.ShouldIgnoreRequireServer());
+            _requests = _manager.GetModule<RpcRequestResponseModule>(false);
+            _outgoing = _manager.GetModule<RPCModule>(false);
+        }
+
+        private void AssertNoDispatch()
+        {
+            Assert.Zero(_requests.pendingRequestCount);
+            Assert.IsFalse(_outgoing.hasPendingBatchedRPCs);
+            Assert.IsFalse(_outgoing.FlushImmediateRPCs());
+            _outgoing.FlushBatchedRPCs();
+            Assert.Zero(_transport.regularBatches);
+            Assert.Zero(_transport.immediateBatches);
+        }
+
+        private static RpcRejectedException Rejected(Task call, RpcError reason)
+        {
+            // A synchronous local failure must be observable before any tick or timeout.
+            Assert.AreEqual(TaskStatus.Faulted, call.Status);
+            var error = call.Exception.GetBaseException();
+            Assert.IsInstanceOf<RpcRejectedException>(error, error.ToString());
+            var rejection = (RpcRejectedException)error;
+            Assert.AreEqual(reason, rejection.error);
+            return rejection;
+        }
+
+        [UnityTest]
+        public IEnumerator OwnerOnlyIdentityAndChildDoNotDispatchOrRetainFailedRequests()
+        {
+            yield return BindClient();
+            LogAssert.Expect(LogType.Error, new Regex("without ownership"));
+            Rejected(_identity.Read(), RpcError.RequireOwnership);
+            Rejected(_identity.ReadNow(), RpcError.RequireOwnership);
+            LogAssert.Expect(LogType.Error, new Regex("without ownership"));
+            Rejected(_identity.child.Read(), RpcError.RequireOwnership);
+            Rejected(_identity.child.ReadNow(), RpcError.RequireOwnership);
+            AssertNoDispatch();
+        }
+
+        [UnityTest]
+        public IEnumerator AsyncPreparationStillRejectsWithoutAnOwnershipTimeout()
+        {
+            yield return BindClient();
+            LogAssert.Expect(LogType.Error, new Regex("without ownership"));
+            var call = _identity.PreparedRead(new LocalSendPayload { value = 74 });
+            Assert.IsFalse(call.IsCompleted);
+            Assert.AreEqual(1, _requests.pendingRequestCount);
+            Assert.IsFalse(_outgoing.hasPendingBatchedRPCs);
+            yield return Until(() => call.IsCompleted, "asynchronous payload preparation");
+            Rejected(call, RpcError.RequireOwnership);
+            AssertNoDispatch();
+        }
+
+        [UnityTest]
+        public IEnumerator PreparationThrowsBeforeReturning()
+            => CheckPreparationFailure(LocalSendPayload.Preparation.Throw);
+
+        [UnityTest]
+        public IEnumerator PreparationFailsAfterYielding()
+            => CheckPreparationFailure(LocalSendPayload.Preparation.Fault);
+
+        [UnityTest]
+        public IEnumerator PreparationIsCancelledAfterYielding()
+            => CheckPreparationFailure(LocalSendPayload.Preparation.Cancel);
+
+        private IEnumerator CheckPreparationFailure(LocalSendPayload.Preparation mode)
+        {
+            yield return BindClient();
+            var call = _identity.PreparedRead(new LocalSendPayload { preparation = mode });
+            if (mode != LocalSendPayload.Preparation.Throw)
+            {
+                Assert.IsFalse(call.IsCompleted);
+                Assert.AreEqual(1, _requests.pendingRequestCount);
+                yield return Until(() => call.IsCompleted, "failed payload preparation");
+            }
+            Assert.AreEqual(TaskStatus.Faulted, call.Status);
+            var error = call.Exception.GetBaseException();
+            if (mode == LocalSendPayload.Preparation.Cancel)
+                Assert.IsInstanceOf<OperationCanceledException>(error);
+            else
+            {
+                Assert.IsInstanceOf<InvalidOperationException>(error);
+                Assert.AreEqual(mode == LocalSendPayload.Preparation.Throw
+                    ? "synchronous prepare failure" : "delayed prepare failure", error.Message);
+            }
+            AssertNoDispatch();
+        }
+
+        [UnityTest]
+        public IEnumerator CoroutinePropagatesLocalRejectionOnFirstMove()
+        {
+            yield return BindClient();
+            LogAssert.Expect(LogType.Error, new Regex("without ownership"));
+            var coroutine = _identity.ReadCoroutine();
+            var error = Assert.Throws<AggregateException>(() => coroutine.MoveNext()).GetBaseException();
+            Assert.IsInstanceOf<RpcRejectedException>(error);
+            Assert.AreEqual(RpcError.RequireOwnership, ((RpcRejectedException)error).error);
+            AssertNoDispatch();
+        }
+
+        [UnityTest]
+        public IEnumerator StaticTargetsRequireTheServerOnBothLanes()
+        {
+            yield return BindClient();
+            var target = new PlayerID(78, false);
+            LogAssert.Expect(LogType.Error, new Regex("without server"));
+            Rejected(LocalSendIdentity.ReadTarget(target), RpcError.ServerRequired);
+            LogAssert.Expect(LogType.Error, new Regex("without server"));
+            Rejected(LocalSendIdentity.ReadTargetNow(target), RpcError.ServerRequired);
+            AssertNoDispatch();
+        }
+
+        [UnityTest]
+        public IEnumerator LocalFailureLeavesOtherRequestsPendingUntilDisconnect()
+        {
+            yield return BindClient();
+            var unrelated = _identity.child.PublicRead();
+            Assert.IsFalse(unrelated.IsCompleted);
+            Assert.AreEqual(1, _requests.pendingRequestCount);
+            Assert.IsTrue(_outgoing.hasPendingBatchedRPCs);
+            _outgoing.FlushBatchedRPCs();
+            Assert.AreEqual(1, _transport.regularBatches);
+            var immediate = _identity.child.PublicReadNow();
+            Assert.IsTrue(_outgoing.FlushImmediateRPCs());
+            Assert.AreEqual(1, _transport.immediateBatches);
+            var call = _identity.ReadNow();
+            var failure = Rejected(call, RpcError.RequireOwnership);
+            Assert.AreEqual(2, _requests.pendingRequestCount);
+            Assert.IsFalse(unrelated.IsCompleted);
+            Assert.IsFalse(immediate.IsCompleted);
+            _requests.EndSession();
+            _requests.FixedUpdate();
+            Assert.Zero(_requests.pendingRequestCount);
+            Assert.IsTrue(unrelated.IsFaulted);
+            Assert.IsTrue(immediate.IsFaulted);
+            Assert.IsInstanceOf<RpcTargetDisconnectedException>(unrelated.Exception.GetBaseException());
+            Assert.IsInstanceOf<RpcTargetDisconnectedException>(immediate.Exception.GetBaseException());
+            Assert.AreSame(failure, call.Exception.GetBaseException());
+        }
+
+        [UnityTest]
+        public IEnumerator LocalFailureDetachesBeforeContinuationAndStaleHandleCannotFailTheNextCall()
+        {
+            _manager.StartHost();
+            yield return Until(() => _manager.isHost && _manager.isLocalPlayerReady, "request table");
+            var table = _manager.GetModule<RpcRequestResponseModule>(true);
+            var self = new RPCInfo { manager = _manager, sender = PlayerID.Server, asServer = true };
+            var failed = table.GetNextId<int>(PlayerID.Server, 10, out var first);
+            RpcRequest next = default;
+            Task<int> live = null;
+            int countBeforeNext = -1;
+            var continuation = failed.ContinueWith(_ =>
+            {
+                countBeforeNext = table.pendingRequestCount;
+                live = table.GetNextId<int>(PlayerID.Server, 10, out next);
+            }, TaskContinuationOptions.ExecuteSynchronously);
+
+            first.FinishSend(RpcError.RequireOwnership, "Read");
+            Assert.AreEqual(TaskStatus.RanToCompletion, continuation.Status);
+            Assert.Zero(countBeforeNext);
+            var failure = Rejected(failed, RpcError.RequireOwnership);
+            first.FinishSend(RpcError.ServerRequired, "Read");
+            RpcRequestResponseModule.CompleteRequestWithResponse(Task.FromResult(1), self, first.id, _manager);
+
+            // Simulate an ID collision without forcing the global counter to wrap.
+            var stale = first;
+            stale.id = next.id;
+            Assert.IsFalse(stale.IsPending());
+            stale.FinishSend(RpcError.Unknown, "Read");
+            Assert.AreSame(failure, failed.Exception.GetBaseException());
+            Assert.AreEqual(1, table.pendingRequestCount);
+            Assert.IsFalse(live.IsCompleted);
+            RpcRequestResponseModule.CompleteRequestWithResponse(Task.FromResult(2), self, next.id, _manager);
+            Assert.AreEqual(TaskStatus.RanToCompletion, live.Status);
+            Assert.AreEqual(2, live.Result);
+            Assert.Zero(table.pendingRequestCount);
+        }
+
+        [UnityTest]
+        public IEnumerator VoidCallsRemainFireAndForgetOnBothLanes()
+        {
+            yield return BindClient();
+            LogAssert.Expect(LogType.Error, new Regex("without ownership"));
+            _identity.Notify();
+            _identity.NotifyNow();
+            Assert.Zero(_identity.notifications);
+            AssertNoDispatch();
+        }
+
+        [Test]
+        public void UnboundCallsReturnFailedTasksWithoutBuildingPackets()
+        {
+            static void MissingBinding(Task call)
+            {
+                Assert.IsTrue(call.IsFaulted, call.Status.ToString());
+                Assert.IsInstanceOf<InvalidOperationException>(call.Exception.GetBaseException());
+            }
+
+            MissingBinding(_identity.Read());
+            MissingBinding(_identity.child.ReadNow());
+            MissingBinding(LocalSendIdentity.ReadTarget(new PlayerID(78, false)));
+        }
+
+        [UnityTest]
+        public IEnumerator HostShortcutsAndStaticTargetRepliesStillSucceed()
+        {
+            _manager.StartHost();
+            yield return Until(() => _manager.isHost && _manager.isLocalPlayerReady, "host login");
+            _identity.SetIdentity(_manager, null, default, true, true);
+            _identity.SetID(new NetworkID(903));
+            var requests = _manager.GetModule<RpcRequestResponseModule>(true);
+            var read = _identity.Read();
+            var child = _identity.child.ReadNow();
+            Assert.AreEqual(TaskStatus.RanToCompletion, read.Status);
+            Assert.AreEqual(TaskStatus.RanToCompletion, child.Status);
+            Assert.AreEqual(51, read.Result);
+            Assert.AreEqual(62, child.Result);
+            _identity.Notify();
+            _identity.NotifyNow();
+            Assert.AreEqual(2, _identity.notifications);
+            Assert.Zero(requests.pendingRequestCount);
+
+            var regular = LocalSendIdentity.ReadTarget(_manager.localPlayer);
+            var immediate = LocalSendIdentity.ReadTargetNow(_manager.localPlayer);
+            yield return Until(() => regular.IsCompleted && immediate.IsCompleted, "static target replies");
+            Assert.AreEqual(TaskStatus.RanToCompletion, regular.Status);
+            Assert.AreEqual(TaskStatus.RanToCompletion, immediate.Status);
+            Assert.AreEqual(73, regular.Result);
+            Assert.Zero(requests.pendingRequestCount);
+        }
+    }
+}
