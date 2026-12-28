@@ -495,6 +495,19 @@ namespace PurrNet.Modules
         public static object CallStaticGeneric(RuntimeTypeHandle type, string methodName, GenericRPCHeader rpcHeader)
             => GenericRpcDispatch.Invoke(type, null, methodName, rpcHeader);
 
+        private static bool ShouldReplay<T>(RPC_DATA_BASE<T> data, PlayerID player, [CallerMemberName] string source = null)
+        {
+            switch (data.sig.type)
+            {
+                case RPCType.ObserversRPC: return true;
+                case RPCType.TargetRPC: return data.sig.targetPlayer == player;
+                case RPCType.ServerRPC: return false;
+                default:
+                    PurrLogger.LogError($"Unexpected RPC type {data.sig.type} in {source} (rpcId={data.rpcid}, name={data.sig.rpcName}).");
+                    return false;
+            }
+        }
+
         private void SendAnyChildRPCs(PlayerID player, NetworkIdentity identity)
         {
             if (!identity.id.HasValue ||
@@ -514,26 +527,8 @@ namespace PurrNet.Modules
                     continue;
                 }
 
-                switch (data.sig.type)
-                {
-                    case RPCType.ObserversRPC:
-                    {
-                        _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
-                        break;
-                    }
-
-                    case RPCType.TargetRPC:
-                    {
-                        if (data.sig.targetPlayer == player)
-                            _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
-                        break;
-                    }
-                    case RPCType.ServerRPC:
-                        break;
-                    default:
-                        PurrLogger.LogError($"Unexpected RPC type {data.sig.type} in SendAnyChildRPCs (rpcId={data.rpcid}, name={data.sig.rpcName}).");
-                        break;
-                }
+                if (ShouldReplay(data, player))
+                    _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
             }
         }
 
@@ -550,26 +545,8 @@ namespace PurrNet.Modules
                 if (data.sig.excludeOwner && _ownership.TryGetOwner(identity, out var owner) && owner == player)
                     continue;
 
-                switch (data.sig.type)
-                {
-                    case RPCType.ObserversRPC:
-                    {
-                        _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
-                        break;
-                    }
-
-                    case RPCType.TargetRPC:
-                    {
-                        if (data.sig.targetPlayer == player)
-                            _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
-                        break;
-                    }
-                    case RPCType.ServerRPC:
-                        break;
-                    default:
-                        PurrLogger.LogError($"Unexpected RPC type {data.sig.type} in SendAnyInstanceRPCs (rpcId={data.rpcid}, name={data.sig.rpcName}).");
-                        break;
-                }
+                if (ShouldReplay(data, player))
+                    _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
             }
         }
 
@@ -579,26 +556,8 @@ namespace PurrNet.Modules
             {
                 var data = _replay.GetStatic(i);
 
-                switch (data.sig.type)
-                {
-                    case RPCType.ObserversRPC:
-                    {
-                        _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
-                        break;
-                    }
-
-                    case RPCType.TargetRPC:
-                    {
-                        if (data.sig.targetPlayer == player)
-                            _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
-                        break;
-                    }
-                    case RPCType.ServerRPC:
-                        break;
-                    default:
-                        PurrLogger.LogError($"Unexpected RPC type {data.sig.type} in SendAnyStaticRPCs (rpcId={data.rpcid}, name={data.sig.rpcName}).");
-                        break;
-                }
+                if (ShouldReplay(data, player))
+                    _dispatch.regular.Queue(player, new UnionRPCHeader(data.header), new BitData(data.stream), Channel.ReliableOrdered);
             }
         }
 
@@ -1039,87 +998,34 @@ namespace PurrNet.Modules
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToServer(RPCPacket normalRpc, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
+        public void BatchToServer<T>(T packet, Channel signatureChannel,
+            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false) where T : struct, IRpc
+            => BatchToTarget(PlayerID.Server, packet, signatureChannel, mtuBehaviour, immediate);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void BatchToTarget<T>(PlayerID player, T packet, Channel signatureChannel,
+            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false) where T : struct, IRpc
         {
-            _dispatch.Select(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(normalRpc.header), normalRpc.data, signatureChannel, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate)
+                .Queue(player, packet.batchHeader, packet.rpcData, signatureChannel, mtuBehaviour);
+        }
+
+        // Keep pooled recipients on their concrete path to avoid boxing the list.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void BatchToTargets<T>(DisposableList<PlayerID> players, T packet, Channel signatureChannel,
+            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false) where T : struct, IRpc
+        {
+            _dispatch.Select(signatureChannel, immediate)
+                .Queue(players, packet.batchHeader, packet.rpcData, signatureChannel, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToServer(ChildRPCPacket childRpc, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
+        public void BatchToTargets<T>(IReadOnlyList<PlayerID> players, T packet, Channel signatureChannel,
+            ObserverFilter filter = default, MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager,
+            bool immediate = false) where T : struct, IRpc
         {
-            _dispatch.Select(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(childRpc.header), childRpc.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToServer(StaticRPCPacket staticRpc, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(PlayerID.Server, new UnionRPCHeader(staticRpc.header), staticRpc.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTargets(DisposableList<PlayerID> players, RPCPacket packet, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTarget(PlayerID player, RPCPacket packet, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTarget(PlayerID player, ChildRPCPacket packet, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTargets(DisposableList<PlayerID> players, ChildRPCPacket packet, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTargets(DisposableList<PlayerID> players, StaticRPCPacket packet, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTarget(PlayerID player, StaticRPCPacket packet, Channel signatureChannel,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(player, new UnionRPCHeader(packet.header), packet.data, signatureChannel, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTargets(IReadOnlyList<PlayerID> players, StaticRPCPacket packet, Channel signatureChannel, ObserverFilter filter = default,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTargets(IReadOnlyList<PlayerID> players, RPCPacket packet, Channel signatureChannel, ObserverFilter filter = default,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void BatchToTargets(IReadOnlyList<PlayerID> players, ChildRPCPacket packet, Channel signatureChannel, ObserverFilter filter = default,
-            MTUBehaviour mtuBehaviour = MTUBehaviour.NetworkManager, bool immediate = false)
-        {
-            _dispatch.Select(signatureChannel, immediate).Queue(players, new UnionRPCHeader(packet.header), packet.data, signatureChannel, filter, mtuBehaviour);
+            _dispatch.Select(signatureChannel, immediate)
+                .Queue(players, packet.batchHeader, packet.rpcData, signatureChannel, filter, mtuBehaviour);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

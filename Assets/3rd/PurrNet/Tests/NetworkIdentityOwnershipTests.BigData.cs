@@ -115,6 +115,24 @@ namespace PurrNet.Tests
                 Assert.AreEqual(1, pending[index].sentPartsCount);
                 transfer.OnTick(0.25f);
                 Assert.AreEqual(2, pending[index].sentPartsCount);
+
+                var requests = DisposableList<Size>.Create();
+                requests.Add(1);
+                requests.Add(0);
+                transfer.HandlePending(requests, bot);
+                var retries = pending[index].requestedParts;
+                transfer.OnTick(0.25f);
+                Assert.AreEqual(3, pending[index].sentPartsCount);
+                Assert.AreEqual(2, retries.Count, "New parts consume the budget before retries.");
+
+                state = pending[index];
+                state.sentPartsCount = SyncBigData.CountParts(transfer.compressedData.Count);
+                pending[index] = state;
+                transfer.OnTick(0.25f);
+                Assert.AreEqual(1, retries.Count);
+                Assert.AreEqual(0, retries[0]);
+                transfer.OnTick(0.25f);
+                Assert.IsTrue(retries.isDisposed);
             }
             finally { players.KickPlayer(bot); }
         }

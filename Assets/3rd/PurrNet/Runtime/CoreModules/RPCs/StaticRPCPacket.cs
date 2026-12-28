@@ -42,6 +42,8 @@ namespace PurrNet
         public StaticRPCHeader header;
         [DontDeltaCompress, UsedByIL] public BitData data;
 
+        public UnionRPCHeader batchHeader => new(header);
+
         public BitData rpcData
         {
             get { return data; }

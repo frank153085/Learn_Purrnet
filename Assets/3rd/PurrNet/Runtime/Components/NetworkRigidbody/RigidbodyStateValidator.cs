@@ -62,9 +62,7 @@ namespace PurrNet
             Vector3 angularVelocity = data.angularVelocity;
             bool valid = validFrame
                          && IsFinite(syncPosition)
-                         && IsFinite(rotation)
-                         && IsFinite(linearVelocity)
-                         && IsFinite(angularVelocity)
+                         && HasFiniteRotationAndVelocities(rotation, linearVelocity, angularVelocity)
                          && IsFinite(data.time);
             bool plausible = !valid || !incoming
                              || (linearVelocity.sqrMagnitude <= maxPlausibleLinearSpeed * maxPlausibleLinearSpeed

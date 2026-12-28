@@ -120,10 +120,7 @@ namespace PurrNet.StateMachine
 
         private void Update()
         {
-            if (_currentState.stateId < 0 || _currentState.stateId >= _syncedStates.Count)
-                return;
-
-            var node = _syncedStates[_currentState.stateId];
+            var node = currentStateNode;
             if (!node) return;
             if(isServer)
                 node.StateUpdate(true);
@@ -414,19 +411,14 @@ namespace PurrNet.StateMachine
         private void RpcStateChange_Server<T>(StateMachineState state, StateNode stateNode, bool hasData, T data)
         {
             if (!_ownerAuth) return;
-            ApplyRpcStateChange(state, stateNode, hasData, data);
+            ApplyReceivedState(state, stateNode, hasData, data, snapshot: false);
             RpcStateChange<T>(state, stateNode, hasData, data);
         }
 
         [ObserversRpc(bufferLast: true)]
         private void RpcStateChange<T>(StateMachineState state, StateNode stateNode, bool hasData, T data)
         {
-            ApplyRpcStateChange(state, stateNode, hasData, data);
-        }
-
-        private void ApplyRpcStateChange<T>(StateMachineState state, StateNode stateNode, bool hasData, T data)
-        {
-            ApplyReceivedState(state, stateNode, hasData, data, false);
+            ApplyReceivedState(state, stateNode, hasData, data, snapshot: false);
         }
 
         private void ApplyReceivedState<T>(StateMachineState state, StateNode stateNode, bool hasData, T data,
@@ -457,59 +449,40 @@ namespace PurrNet.StateMachine
 
             // A late observer snapshot only updates the view. It must not replay
             // transition callbacks when the node becomes available later.
-            if (snapshot)
-            {
-                HandleStateChangeQueue();
-                onReceivedNewData?.Invoke();
-                return;
-            }
-
-            var newState = _currentStateNode;
-            var prevState = previousStateNode;
-
-            try
-            {
-                _stateChangeQueue.Enqueue(() =>
-                {
-                    onStateChanged?.Invoke(prevState, newState);
-                });
-                
-                if (hasData && newState is StateNode<T> node)
-                {
-                    if(isServer)
-                        node.Enter(data, true);
-                    if(isClient)
-                        node.Enter(data, false);
-                    node.Enter(data);
-                }
-                else
-                {
-                    if(isServer)
-                        newState.Enter(true);
-                    if(isClient)
-                        newState.Enter(false);
-                    newState.Enter();
-                }
-            }
-            catch(Exception e)
-            {
-                PurrLogger.LogException(e);
-            }
-
+            if (!snapshot)
+                EnterState(previousStateNode, _currentStateNode, hasData, data);
             HandleStateChangeQueue();
             onReceivedNewData?.Invoke();
         }
 
+        private void EnterState<T>(StateNode previous, StateNode next, bool hasData, T data)
+        {
+            try
+            {
+                _stateChangeQueue.Enqueue(() => onStateChanged?.Invoke(previous, next));
+                if (hasData && next is StateNode<T> typed)
+                {
+                    if (isServer) typed.Enter(data, true);
+                    if (isClient) typed.Enter(data, false);
+                    typed.Enter(data);
+                }
+                else
+                {
+                    if (isServer) next.Enter(true);
+                    if (isClient) next.Enter(false);
+                    next.Enter();
+                }
+            }
+            catch (Exception e)
+            {
+                PurrLogger.LogException(e);
+            }
+        }
+
         private void HandleStateChangeQueue()
         {
-            if (_stateChangeQueue.Count == 0)
-                return;
-
             while (_stateChangeQueue.Count > 0)
-            {
-                var del = _stateChangeQueue.Dequeue();
-                del.Invoke();
-            }
+                _stateChangeQueue.Dequeue().Invoke();
         }
 
         [TargetRpc]
@@ -573,9 +546,7 @@ namespace PurrNet.StateMachine
 
             var newStateId = idx < 0 ? -1 : idx;
 
-            var oldState = _currentState.stateId < 0 || _currentState.stateId >= _syncedStates.Count
-                ? null
-                : _syncedStates[_currentState.stateId];
+            var oldState = currentStateNode;
 
             try
             {
@@ -613,55 +584,8 @@ namespace PurrNet.StateMachine
             if (!force && TryEvaluateTransition(state, data) != StateTransitionStatus.Success)
                 return false;
             
-            _stateCommandQueue.Enqueue(new GenericStateCommand<T>(state, data, SetStateInternal));
+            _stateCommandQueue.Enqueue(new StateCommand<T>(this, state, true, data));
             return true;
-        }
-
-        private void SetStateInternal<T>(StateNode<T> state, T data)
-        {
-            // A command may outlive its destination until LateUpdate.
-            if (!state || !_syncedStates.Contains(state))
-                return;
-            if (!IsController(_ownerAuth))
-            {
-                PurrLogger.LogError(
-                    $"Only the controller can set state. Non-owner tried to set state to {state.name}:{state.GetType().Name} | OwnerAuth: {_ownerAuth}"
-                );
-                return;
-            }
-
-            UpdateStateId(state);
-            _currentState.data = data;
-            
-            var newState = _syncedStates[_currentState.stateId];
-            var prevState = previousStateNode;
-
-            if (isServer)
-                RpcStateChange(_currentState, state, true, data);
-            else
-                RpcStateChange_Server(_currentState, state, true, data);
-
-            try
-            {
-                if (state)
-                {
-                    _stateChangeQueue.Enqueue(() =>
-                    {
-                        onStateChanged?.Invoke(prevState, newState);
-                    });
-                    if(isServer)
-                        state.Enter(data, true);
-                    if(isClient)
-                        state.Enter(data, false);
-                    state.Enter(data);
-                }
-            }
-            catch (Exception e)
-            {
-                PurrLogger.LogException(e);
-            }
-
-            HandleStateChangeQueue();
         }
 
         /// <summary>
@@ -676,12 +600,32 @@ namespace PurrNet.StateMachine
             if (!force && TryEvaluateTransition(state) != StateTransitionStatus.Success)
                 return false;
             
-            _stateCommandQueue.Enqueue(new StateCommand(state, SetStateInternal));
+            _stateCommandQueue.Enqueue(new StateCommand<ushort>(this, state, false, 0));
             return true;
         }
 
-        private void SetStateInternal(StateNode state)
+        // Queue<IStateCommand> used to box the command and allocate a bound delegate per transition.
+        private sealed class StateCommand<T> : IStateCommand
         {
+            private readonly StateMachine _machine;
+            private readonly StateNode _state;
+            private readonly bool _hasData;
+            private readonly T _data;
+
+            public StateCommand(StateMachine machine, StateNode state, bool hasData, T data)
+            {
+                _machine = machine;
+                _state = state;
+                _hasData = hasData;
+                _data = data;
+            }
+
+            public void Execute() => _machine.SetStateInternal(_state, _hasData, _data);
+        }
+
+        private void SetStateInternal<T>(StateNode state, bool hasData, T data)
+        {
+            // A command may outlive its destination until LateUpdate.
             if (!state || !_syncedStates.Contains(state))
                 return;
             if (!IsController(_ownerAuth))
@@ -693,36 +637,15 @@ namespace PurrNet.StateMachine
             }
 
             UpdateStateId(state);
-            _currentState.data = null;
-
-            var newState = _syncedStates[_currentState.stateId];
-            var prevState = previousStateNode;
-            
+            _currentState.data = hasData ? (object)data : null;
+            var previous = previousStateNode;
             if (isServer)
-                RpcStateChange<ushort>(_currentState, state, false, 0);
+                RpcStateChange(_currentState, state, hasData, data);
             else
-                RpcStateChange_Server<ushort>(_currentState, state, false, 0);
+                RpcStateChange_Server(_currentState, state, hasData, data);
 
-            try
-            {
-                if (state)
-                {
-                    _stateChangeQueue.Enqueue(() =>
-                    {
-                        onStateChanged?.Invoke(prevState, newState);
-                    });
-                    if(isServer)
-                        state.Enter(true);
-                    if(isClient)
-                        state.Enter(false);
-                    state.Enter();
-                }
-            }
-            catch (Exception e)
-            {
-                PurrLogger.LogException(e);
-            }
-
+            if (state)
+                EnterState(previous, state, hasData, data);
             HandleStateChangeQueue();
         }
 
@@ -733,17 +656,7 @@ namespace PurrNet.StateMachine
         /// <param name="force">Whether to skip the CanEnter and CanExit checks</param>
         /// <typeparam name="T">The type of your data</typeparam>
         public bool Next<T>(T data, bool force = false)
-        {
-            if (_syncedStates.Count == 0) return false;
-            var startId = _currentState.stateId;
-            var nextNodeId = GetNextId(startId);
-
-            if (_syncedStates[nextNodeId] is StateNode<T> node)
-                return SetState(node, data, force);
-            
-            PurrLogger.LogException($"Node {_syncedStates[nextNodeId].name}:{_syncedStates[nextNodeId].GetType().Name} does not have a generic type argument of type {typeof(T).Name}");
-            return false;
-        }
+            => SetAdjacentState(data, force, forward: true);
 
         /// <summary>
         /// Will continue to the next state in the states list until it finds a state that can be entered
@@ -752,60 +665,82 @@ namespace PurrNet.StateMachine
         /// <typeparam name="T">The type of your data</typeparam>
         /// <returns>Whether it successfully found any state that is valid to enter</returns>
         public bool NextValid<T>(T data)
-        {
-            if (currentStateNode != null && !currentStateNode.CanExit())
-                return false;
-            
-            var startId = _currentState.stateId;
-            var nextNodeId = GetNextId(startId);
-
-            for (int remaining = _syncedStates.Count; remaining > 0; remaining--)
-            {
-                var node = _syncedStates[nextNodeId];
-                if (node is StateNode<T> genericNode && SetState(genericNode, data))
-                    return true;
-
-                nextNodeId = GetNextId(nextNodeId);
-                if (nextNodeId == startId) break;
-            }
-
-            return false;
-        }
+            => MoveToValidState(forward: true, hasData: true, data);
 
         /// <summary>
         /// Takes the state machine to the next state in the states list
         /// </summary>
         /// <param name="force">Whether to skip the CanEnter and CanExit checks</param>
         public bool Next(bool force = false)
-        {
-            if (_syncedStates.Count == 0) return false;
-            var startId = _currentState.stateId;
-            var nextNodeId = GetNextId(startId);
-
-            return SetState(_syncedStates[nextNodeId], force);
-        }
+            => _syncedStates.Count != 0 && SetState(_syncedStates[GetNextId(_currentState.stateId)], force);
         
         /// <summary>
         /// Will continue to the next state in the states list until it finds a state that can be entered
         /// </summary>
         /// <returns>Whether it successfully found any state that is valid to enter</returns>
         public bool NextValid()
+            => MoveToValidState<ushort>(forward: true, hasData: false, 0);
+
+        /// <summary>
+        /// Takes the state machine to the previous state in the states list
+        /// </summary>
+        public bool Previous(bool force = false)
+            => _syncedStates.Count != 0 && SetState(_syncedStates[GetPreviousId(_currentState.stateId)], force);
+        
+        /// <summary>
+        /// Will continue to the previous state in the states list until it finds a state that can be entered
+        /// </summary>
+        public bool PreviousValid()
+            => MoveToValidState<ushort>(forward: false, hasData: false, 0);
+
+        /// <summary>
+        /// Takes the state machine to the previous state in the states list
+        /// </summary>
+        /// <param name="data">Data to send to the previous state</param>
+        /// <param name="force">Whether to skip the CanEnter and CanExit checks</param>
+        /// <typeparam name="T">The type of your data</typeparam>
+        public bool Previous<T>(T data, bool force = false)
+            => SetAdjacentState(data, force, forward: false);
+        
+        /// <summary>
+        /// Will continue to the previous state in the states list until it finds a state that can be entered
+        /// </summary>
+        /// <param name="data">Data to send to the previous state</param>
+        /// <typeparam name="T">The type of your data</typeparam>
+        public bool PreviousValid<T>(T data)
+            => MoveToValidState(forward: false, hasData: true, data);
+
+        private bool SetAdjacentState<T>(T data, bool force, bool forward)
         {
-            if (currentStateNode != null && !currentStateNode.CanExit())
-                return false;
-            
-            var startId = _currentState.stateId;
-            var nextNodeId = GetNextId(startId);
+            if (_syncedStates.Count == 0) return false;
+            int current = _currentState.stateId;
+            var node = _syncedStates[forward ? GetNextId(current) : GetPreviousId(current)];
+            if (node is StateNode<T> typed)
+                return SetState(typed, data, force);
 
-            for (int remaining = _syncedStates.Count; remaining > 0; remaining--)
+            PurrLogger.LogException(
+                $"Node {node.name}:{node.GetType().Name} does not have a generic type argument of type {typeof(T).Name}");
+            return false;
+        }
+
+        private bool MoveToValidState<T>(bool forward, bool hasData, T data)
+        {
+            var current = currentStateNode;
+            if (current && !current.CanExit()) return false;
+
+            int start = _currentState.stateId;
+            int index = forward ? GetNextId(start) : GetPreviousId(start);
+            for (int remaining = _syncedStates.Count; remaining > 0; --remaining)
             {
-                if (SetState(_syncedStates[nextNodeId]))
-                    return true;
+                var candidate = _syncedStates[index];
+                bool queued = hasData
+                    ? candidate is StateNode<T> typed && SetState(typed, data)
+                    : SetState(candidate);
+                if (queued) return true;
 
-                nextNodeId = GetNextId(nextNodeId);
-                if (nextNodeId == startId) break;
+                index = forward ? GetNextId(index) : GetPreviousId(index);
+                if (index == start) break;
             }
-
             return false;
         }
 
@@ -817,92 +752,6 @@ namespace PurrNet.StateMachine
             return nextNodeId;
         }
 
-        /// <summary>
-        /// Takes the state machine to the previous state in the states list
-        /// </summary>
-        public bool Previous(bool force = false)
-        {
-            if (_syncedStates.Count == 0) return false;
-            var prevNodeId = _currentState.stateId - 1;
-            if (prevNodeId < 0)
-                prevNodeId = _syncedStates.Count - 1;
-
-            return SetState(_syncedStates[prevNodeId], force);
-        }
-        
-        /// <summary>
-        /// Will continue to the previous state in the states list until it finds a state that can be entered
-        /// </summary>
-        public bool PreviousValid()
-        {
-            if (currentStateNode != null && !currentStateNode.CanExit())
-                return false;
-
-            var startId = _currentState.stateId;
-            var prevNodeId = GetPreviousId(startId);
-
-            for (int remaining = _syncedStates.Count; remaining > 0; remaining--)
-            {
-                if (SetState(_syncedStates[prevNodeId]))
-                    return true;
-
-                prevNodeId = GetPreviousId(prevNodeId);
-                if (prevNodeId == startId) break;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Takes the state machine to the previous state in the states list
-        /// </summary>
-        /// <param name="data">Data to send to the previous state</param>
-        /// <param name="force">Whether to skip the CanEnter and CanExit checks</param>
-        /// <typeparam name="T">The type of your data</typeparam>
-        public bool Previous<T>(T data, bool force = false)
-        {
-            if (_syncedStates.Count == 0) return false;
-            var prevNodeId = _currentState.stateId - 1;
-            if (prevNodeId < 0)
-                prevNodeId = _syncedStates.Count - 1;
-
-            var prevNode = _syncedStates[prevNodeId];
-
-            if (prevNode is StateNode<T> stateNode)
-            {
-                return SetState(stateNode, data, force);
-            }
-            PurrLogger.LogException(
-                $"Node {prevNode.name}:{prevNode.GetType().Name} does not have a generic type argument of type {typeof(T).Name}");
-            return false;
-        }
-        
-        /// <summary>
-        /// Will continue to the previous state in the states list until it finds a state that can be entered
-        /// </summary>
-        /// <param name="data">Data to send to the previous state</param>
-        /// <typeparam name="T">The type of your data</typeparam>
-        public bool PreviousValid<T>(T data)
-        {
-            if (currentStateNode != null && !currentStateNode.CanExit())
-                return false;
-
-            var startId = _currentState.stateId;
-            var prevNodeId = GetPreviousId(startId);
-
-            for (int remaining = _syncedStates.Count; remaining > 0; remaining--)
-            {
-                var node = _syncedStates[prevNodeId];
-                if (node is StateNode<T> genericNode && SetState(genericNode, data))
-                    return true;
-
-                prevNodeId = GetPreviousId(prevNodeId);
-                if (prevNodeId == startId) break;
-            }
-
-            return false;
-        }
-        
         private int GetPreviousId(int currentId)
         {
             var prevNodeId = currentId - 1;
@@ -930,10 +779,9 @@ namespace PurrNet.StateMachine
 
         internal StateTransitionStatus TryEvaluateTransition<T>(StateNode<T> to, T data)
         {
-            if (to == null) return StateTransitionStatus.InvalidState;
-            if (currentStateNode != null && !currentStateNode.CanExit()) return StateTransitionStatus.CannotExit;
-            if (!to.CanEnter() || !to.CanEnter(data)) return StateTransitionStatus.CannotEnter;
-            return StateTransitionStatus.Success;
+            var status = TryEvaluateTransition(to);
+            if (status != StateTransitionStatus.Success) return status;
+            return to.CanEnter(data) ? StateTransitionStatus.Success : StateTransitionStatus.CannotEnter;
         }
     }
 
@@ -958,41 +806,5 @@ namespace PurrNet.StateMachine
     public interface IStateCommand
     {
         void Execute();
-    }
-    
-    internal struct GenericStateCommand<T> : IStateCommand
-    {
-        private StateNode<T> state;
-        private T data;
-        private Action<StateNode<T>, T> setStateMethod;
-
-        public GenericStateCommand(StateNode<T> state, T data, Action<StateNode<T>, T> setStateMethod)
-        {
-            this.state = state;
-            this.data = data;
-            this.setStateMethod = setStateMethod;
-        }
-
-        public void Execute()
-        {
-            setStateMethod(state, data);
-        }
-    }
-
-    internal struct StateCommand : IStateCommand
-    {
-        private StateNode state;
-        private Action<StateNode> setStateMethod;
-
-        public StateCommand(StateNode state, Action<StateNode> setStateMethod)
-        {
-            this.state = state;
-            this.setStateMethod = setStateMethod;
-        }
-
-        public void Execute()
-        {
-            setStateMethod(state);
-        }
     }
 }

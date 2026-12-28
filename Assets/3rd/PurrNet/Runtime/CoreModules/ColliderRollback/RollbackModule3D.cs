@@ -16,7 +16,7 @@ namespace PurrNet.Modules
         static Collider[] _colliderHits => QueryBuffers3D.colliders;
 
         /// <summary>
-        /// Performs a sphere overlap check at the given position with the given radius.
+        /// Casts a sphere against the scene and the recorded poses of tracked colliders.
         /// </summary>
         public int SphereCast(double preciseTick, Ray ray, float radius,
             RaycastHit[] raycastHits, float maxDistance = float.PositiveInfinity,
@@ -54,21 +54,7 @@ namespace PurrNet.Modules
 
             int hitCount = SphereCast(preciseTick, ray, radius, _raycastHits, maxDistance, layerMask, queryTriggers);
 
-            // return the closest hit
-            if (hitCount > 0)
-            {
-                hit = _raycastHits[0];
-                for (var i = 1; i < hitCount; i++)
-                {
-                    if (_raycastHits[i].distance < hit.distance)
-                        hit = _raycastHits[i];
-                }
-
-                return true;
-            }
-
-            hit = default;
-            return false;
+            return SelectClosestHit(_raycastHits, hitCount, out hit);
         }
 
         public int BoxCast(double preciseTick, Ray ray, Vector3 halfExtents, Quaternion orientation,
@@ -105,21 +91,7 @@ namespace PurrNet.Modules
 
             int hitCount = BoxCast(preciseTick, ray, halfExtents, orientation, _raycastHits, maxDistance, layerMask, queryTriggers);
 
-            // return the closest hit
-            if (hitCount > 0)
-            {
-                hit = _raycastHits[0];
-                for (var i = 1; i < hitCount; i++)
-                {
-                    if (_raycastHits[i].distance < hit.distance)
-                        hit = _raycastHits[i];
-                }
-
-                return true;
-            }
-
-            hit = default;
-            return false;
+            return SelectClosestHit(_raycastHits, hitCount, out hit);
         }
 
         public int CapsuleCast(double preciseTick, Vector3 point1, Vector3 point2, Vector3 direction, float radius,
@@ -156,21 +128,7 @@ namespace PurrNet.Modules
 
             int hitCount = CapsuleCast(preciseTick, point1, point2, direction, radius, _raycastHits, maxDistance, layerMask, queryTriggers);
 
-            // return the closest hit
-            if (hitCount > 0)
-            {
-                hit = _raycastHits[0];
-                for (var i = 1; i < hitCount; i++)
-                {
-                    if (_raycastHits[i].distance < hit.distance)
-                        hit = _raycastHits[i];
-                }
-
-                return true;
-            }
-
-            hit = default;
-            return false;
+            return SelectClosestHit(_raycastHits, hitCount, out hit);
         }
 
         /// <summary>
@@ -208,11 +166,7 @@ namespace PurrNet.Modules
 
             int hitCount = SphereOverlap(preciseTick, origin, radius, _colliderHits, layerMask, queryTriggers);
 
-            // return the first hit
-            if (hitCount > 0)
-                return true;
-
-            return false;
+            return hitCount > 0;
         }
 
         public int BoxOverlap(double preciseTick, Vector3 origin, Vector3 halfExtents, Quaternion orientation,
@@ -246,11 +200,7 @@ namespace PurrNet.Modules
             int hitCount = BoxOverlap(preciseTick, origin, halfExtents, orientation, _colliderHits, layerMask,
                 queryTriggers);
 
-            // return the first hit
-            if (hitCount > 0)
-                return true;
-
-            return false;
+            return hitCount > 0;
         }
 
         public int CapsuleOverlap(double preciseTick, Vector3 point1, Vector3 point2, float radius,
@@ -283,11 +233,7 @@ namespace PurrNet.Modules
 
             int hitCount = CapsuleOverlap(preciseTick, point1, point2, radius, _colliderHits, layerMask, queryTriggers);
 
-            // return the first hit
-            if (hitCount > 0)
-                return true;
-
-            return false;
+            return hitCount > 0;
         }
 
         /// <summary>
@@ -332,63 +278,50 @@ namespace PurrNet.Modules
 
             int hitCount = Raycast(preciseTick, ray, _raycastHits, maxDistance, layerMask, queryTriggers);
 
-            // return the closest hit
-            if (hitCount > 0)
-            {
-                hit = _raycastHits[0];
-                for (var i = 1; i < hitCount; i++)
-                {
-                    if (_raycastHits[i].distance < hit.distance)
-                        hit = _raycastHits[i];
-                }
-
-                return true;
-            }
-
-            hit = default;
-            return false;
+            return SelectClosestHit(_raycastHits, hitCount, out hit);
         }
 
-        bool TryGetState(double preciseTick, Collider col, SimpleHistory<Collider3DState> history,
-            QueryTriggerInteraction queryTriggers, int layerMask, out Collider3DState state)
+        private static bool SelectClosestHit(RaycastHit[] hits, int hitCount, out RaycastHit hit)
+        {
+            if (hitCount <= 0)
+            {
+                hit = default;
+                return false;
+            }
+
+            hit = hits[0];
+            for (int i = 1; i < hitCount; i++)
+            {
+                if (hits[i].distance < hit.distance)
+                    hit = hits[i];
+            }
+
+            return true;
+        }
+
+        private static bool IncludeTriggers(QueryTriggerInteraction query) =>
+            query == QueryTriggerInteraction.UseGlobal ? Physics.queriesHitTriggers : query != QueryTriggerInteraction.Ignore;
+
+        // A broadphase hit identifies one slot across the collider and history lists.
+        private bool TryGetState(int index, double preciseTick, bool includeTriggers, int layerMask,
+            out Collider col, out Collider3DState state)
         {
             state = default;
-
-            if (col.isTrigger && queryTriggers == QueryTriggerInteraction.Ignore)
+            col = _index3D.colliders[index];
+            if (!col || (!includeTriggers && col.isTrigger) || ((1 << col.gameObject.layer) & layerMask) == 0)
                 return false;
 
-            bool isPartOfLayerMask = ((1 << col.gameObject.layer) & layerMask) != 0;
-
-            if (!isPartOfLayerMask)
-                return false;
-
-            if (!Sample(history, preciseTick, out state))
-                return false;
-
-            return state.enabled;
+            return Sample(_index3D.histories[index], preciseTick, out state) && state.enabled;
         }
 
         private int DoManualSphereOverlaps(Vector3 origin, float radius, Collider[] hits, int layerMask, int colliderCount, int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayOverlap(preciseTick, origin, radius))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayOverlap(preciseTick, origin, radius) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -406,27 +339,14 @@ namespace PurrNet.Modules
         private int DoManualBoxOverlaps(Vector3 origin, Vector3 halfExtents, Quaternion orientation, Collider[] hits,
             int layerMask, int colliderCount, int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
             float inflation = halfExtents.magnitude;
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayOverlap(preciseTick, origin, inflation))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayOverlap(preciseTick, origin, inflation) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -445,28 +365,15 @@ namespace PurrNet.Modules
         private int DoManualCapsuleOverlaps(Vector3 point1, Vector3 point2, float radius, Collider[] hits,
             int layerMask, int colliderCount, int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
             var mid = (point1 + point2) * 0.5f;
             float inflation = radius + (point2 - point1).magnitude * 0.5f;
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayOverlap(preciseTick, mid, inflation))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayOverlap(preciseTick, mid, inflation) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -484,25 +391,12 @@ namespace PurrNet.Modules
 
         private int DoManualSphereCasts(Ray ray, float radius, RaycastHit[] hits, float maxDistance, int layerMask, int colliderCount, int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, radius))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, radius) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -520,27 +414,14 @@ namespace PurrNet.Modules
 
         private int DoManualBoxCasts(Ray ray, Vector3 halfExtents, Quaternion orientation, RaycastHit[] hits, float maxDistance, int layerMask, int colliderCount, int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
             float inflation = halfExtents.magnitude;
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, inflation))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, inflation) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -559,28 +440,15 @@ namespace PurrNet.Modules
 
         private int DoManualCapsuleCasts(Vector3 point1, Vector3 point2, float radius, Vector3 direction, RaycastHit[] hits, float maxDistance, int layerMask, int colliderCount, int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
             var checkRay = new Ray((point1 + point2) * 0.5f, direction);
             float inflation = radius + (point2 - point1).magnitude * 0.5f;
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayHitRay(preciseTick, checkRay, maxDistance, inflation))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, checkRay, maxDistance, inflation) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;
@@ -599,25 +467,12 @@ namespace PurrNet.Modules
         private int DoManualRaycasts(Ray ray, RaycastHit[] hits, float maxDistance, int layerMask, int colliderCount,
             int hitCount, double preciseTick, QueryTriggerInteraction queryTriggers)
         {
-            if (queryTriggers == QueryTriggerInteraction.UseGlobal)
-                queryTriggers = Physics.queriesHitTriggers
-                    ? QueryTriggerInteraction.Collide
-                    : QueryTriggerInteraction.Ignore;
+            bool includeTriggers = IncludeTriggers(queryTriggers);
 
-            for (var i = 0; i < colliderCount; i++)
+            for (var i = 0; i < colliderCount && hitCount < hits.Length; i++)
             {
-                if (hitCount >= hits.Length)
-                    break;
-
-                var col = _index3D.colliders[i];
-
-                if (!col)
-                    continue;
-
-                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, 0f))
-                    continue;
-
-                if (!TryGetState(preciseTick, col, _index3D.histories[i], queryTriggers, layerMask, out var state))
+                if (!_index3D.bounds[i].MayHitRay(preciseTick, ray, maxDistance, 0f) ||
+                    !TryGetState(i, preciseTick, includeTriggers, layerMask, out var col, out var state))
                     continue;
 
                 var trs = col.transform;

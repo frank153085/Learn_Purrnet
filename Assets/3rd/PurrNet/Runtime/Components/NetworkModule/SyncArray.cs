@@ -174,36 +174,13 @@ namespace PurrNet
             }
         }
 
-        private TickManager _subscribedTicker;
-        private int _tickHandle;
-
-        private void SubscribeToTickManager()
-        {
-            if (_subscribedTicker != null || !parent)
-                return;
-
-            var ticker = networkManager ? networkManager.tickModule : null;
-            if (ticker == null)
-                return;
-
-            _subscribedTicker = ticker;
-            _tickHandle = ticker.AddModuleTick(this);
-        }
-
-        private void UnsubscribeFromTickManager()
-        {
-            if (_subscribedTicker == null)
-                return;
-
-            _subscribedTicker.RemoveModuleTick(_tickHandle, this);
-            _subscribedTicker = null;
-        }
+        [NonSerialized, DontPack] private SyncCollectionTicks _ticks;
 
         public override void OnSpawn()
         {
             _lastSendTime = Time.time;
             if (_pendingChanges.Count > 0)
-                SubscribeToTickManager();
+                _ticks.Subscribe(this);
         }
 
         public override void OnDespawned()
@@ -268,7 +245,7 @@ namespace PurrNet
                 if (immediate && _sendIntervalInSeconds <= 0f)
                     FlushPendingChanges();
                 else
-                    SubscribeToTickManager();
+                    _ticks.Subscribe(this);
             }
 
             InvokeChange(change);
@@ -538,7 +515,7 @@ namespace PurrNet
         private void CancelPendingChanges()
         {
             _pendingChanges.Clear();
-            UnsubscribeFromTickManager();
+            _ticks.Unsubscribe(this);
         }
 
         private void FlushPendingChanges()
@@ -572,9 +549,9 @@ namespace PurrNet
             {
                 _flushing = false;
                 if (_pendingChanges.Count == 0)
-                    UnsubscribeFromTickManager();
+                    _ticks.Unsubscribe(this);
                 else
-                    SubscribeToTickManager();
+                    _ticks.Subscribe(this);
             }
         }
 

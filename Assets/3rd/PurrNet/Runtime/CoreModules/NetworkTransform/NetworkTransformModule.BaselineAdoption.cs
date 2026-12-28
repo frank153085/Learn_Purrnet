@@ -23,10 +23,10 @@ namespace PurrNet.Modules
 
             // Every peer adopts a sent anchor at the same delay. Waiting for the median ack lag means
             // most acks (and so most losses) are known by then; the rest adopt optimistically.
-            public void UpdateDelay(in SendGroups sendGroups)
+            public void UpdateDelay(Dictionary<PlayerID, NTUnreliableSendStream>.ValueCollection streams)
             {
                 int count = 0;
-                foreach (var stream in sendGroups.Values)
+                foreach (var stream in streams)
                 {
                     float lag = stream.delivery.anchorAckLag;
                     if (lag <= 0)
@@ -44,40 +44,6 @@ namespace PurrNet.Modules
 
                 float median = _ackLags[(count - 1) / 2];
                 delay = System.Math.Clamp((int)System.Math.Ceiling(median) + 1, 2, NTUnreliable.ANCHOR_REFRESH_AGE);
-            }
-
-            public bool SameDueAnchors(ushort tick, NTUnreliableSendStream follower, NTUnreliableSendStream leader)
-            {
-                var followerAnchors = follower.delivery.deferredAnchors;
-                var leaderAnchors = leader.delivery.deferredAnchors;
-                int f = 0;
-                int l = 0;
-                while (true)
-                {
-                    while (f < followerAnchors.Count && !IsDue(tick, followerAnchors[f].tick))
-                        f++;
-                    while (l < leaderAnchors.Count && !IsDue(tick, leaderAnchors[l].tick))
-                        l++;
-
-                    bool fe = f >= followerAnchors.Count;
-                    bool le = l >= leaderAnchors.Count;
-                    if (fe || le)
-                        return fe && le;
-
-                    var fa = followerAnchors[f];
-                    var la = leaderAnchors[l];
-                    if (!ReferenceEquals(fa.entries, la.entries))
-                        return false;
-
-                    var fd = follower.delivery.Decide(fa.seq);
-                    var ld = leader.delivery.Decide(la.seq);
-                    if (fd != ld && (fd == NTAnchorDecision.Lost || ld == NTAnchorDecision.Lost ||
-                                     AnyCompletes(leader, la.entries)))
-                        return false;
-
-                    f++;
-                    l++;
-                }
             }
 
             public static void ProcessAck(NetworkTransformModule module, NTUnreliableSendStream stream,
@@ -163,7 +129,7 @@ namespace PurrNet.Modules
 
                     // Adopted before its ack arrived: the ack now confirms delivery, so transforms
                     // whose final state it carried can complete.
-                    if (slot.optimistic && (stream.leader != module._global || slot.patch))
+                    if (slot.optimistic && slot.patch)
                         CompleteAdopted(module, stream, slot.entries, ref completed);
 
                     NTSharedEntries.Release(slot.entries);
@@ -171,25 +137,9 @@ namespace PurrNet.Modules
                     return;
                 }
 
-                // Repair slots and shared packets may track delivery without owning
-                // per-peer state. Their ACK is valid even after a follower detaches.
+                // Shared and repair packets track delivery without retaining a private baseline.
                 if (slot.entries == null)
                     return;
-
-                // A global fan-out peer takes the shared packets' baselines from the shared stream; only
-                // its own patch packets carry state it adopts itself.
-                if (stream.leader == module._global && module._global != null)
-                {
-                    if (!slot.patch)
-                    {
-                        NTSharedEntries.Release(slot.entries);
-                        slot.entries = null;
-                        return;
-                    }
-                }
-                // First-baseline adoption is per-peer state: split the peer from its leader or followers.
-                else if (slot.entries is not NTSharedEntries { hasAbsolute: false })
-                    module.sendGroups.Detach(stream);
 
                 AdoptEntries(module, stream, slot.entries, slot.order, slot.anchor, true, ref completed);
                 slot.entries = null;
@@ -259,9 +209,6 @@ namespace PurrNet.Modules
                 if (list == null)
                     return;
 
-                var state = stream.leader == module._global && module._global != null ? stream : stream.leader ?? stream;
-                int start = completed?.Count ?? 0;
-
                 for (int i = 0; i < list.Count; i++)
                 {
                     var entry = list[i];
@@ -270,40 +217,18 @@ namespace PurrNet.Modules
                         continue;
 
                     int index = nt.registration.GetIndex(stream.asServer);
-                    if (index < 0 || index >= state.slots.baselines.Length)
+                    if (index < 0 || index >= stream.slots.baselines.Length)
                         continue;
 
-                    ref var baseline = ref state.slots.baselines[index];
+                    ref var baseline = ref stream.slots.baselines[index];
                     if (!baseline.has || baseline.tick != entry.tick || baseline.revision != entry.revision ||
-                        !state.slots.pendingByIndex[index] || !CanComplete(state, entry, nt, index))
+                        !stream.slots.pendingByIndex[index] || !CanComplete(stream, entry, nt, index))
                         continue;
 
                     completed ??= ListPool<int>.Instantiate();
                     completed.Add(index);
                 }
 
-                // Removing pending transforms is per-peer state.
-                if (completed != null && completed.Count > start && stream.leader != module._global)
-                    module.sendGroups.Detach(stream);
-            }
-
-            // Whether adopting these entries with completion would change the pending set.
-            private static bool AnyCompletes(NTUnreliableSendStream state, List<NTUnreliableEntry> list)
-            {
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var entry = list[i];
-                    var nt = entry.transform;
-                    if (nt is null || nt.registration.GetIndex(state.asServer) < 0 || !nt.registration.id.Equals(entry.nid))
-                        continue;
-
-                    int index = nt.registration.GetIndex(state.asServer);
-                    if (index < state.slots.pendingByIndex.Length && state.slots.pendingByIndex[index] &&
-                        CanComplete(state, entry, nt, index))
-                        return true;
-                }
-
-                return false;
             }
 
             public static void AdoptEntries(NetworkTransformModule module, NTUnreliableSendStream stream,
@@ -335,15 +260,14 @@ namespace PurrNet.Modules
                     // revision, so skip the registration/generation work entirely.
                     int index = nt.registration.GetIndex(stream.asServer);
                     ref var currentBaseline = ref stream.slots.baselines[index];
-                    // Ticks order adoptions in any peer's packet numbering (follower state is copied
-                    // between peers); the packet order only breaks ties within a tick.
+                    // Ticks order adoptions. Packet order breaks ties within a tick.
                     if (currentBaseline.has && ((short)(entry.tick - currentBaseline.tick) < 0 ||
                                                 (entry.tick == currentBaseline.tick && order <= currentBaseline.order)))
                         continue;
 
                     // Only anchor packets move an established baseline, even when an off-anchor packet
                     // already carries the current revision: every peer then holds the same baseline tick
-                    // and the per-peer share keys converge.
+                    // and can use the same encoded packets.
                     if (currentBaseline.has && !anchor)
                         continue;
 

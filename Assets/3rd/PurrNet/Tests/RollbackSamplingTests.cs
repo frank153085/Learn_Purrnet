@@ -58,6 +58,53 @@ namespace PurrNet.Tests
         }
 
 #if UNITY_PHYSICS_3D
+        [TestCase(QueryTriggerInteraction.Collide)]
+        [TestCase(QueryTriggerInteraction.Ignore)]
+        [TestCase(QueryTriggerInteraction.UseGlobal)]
+        public void Historical3DQueriesFilterTriggersAndSelectTheClosestWorldHit(QueryTriggerInteraction triggers)
+        {
+            var tracked = _box.AddComponent<BoxCollider>();
+            tracked.isTrigger = true;
+            _rollback.Register(tracked, 2f);
+            _box.transform.position = Center;
+            Physics.SyncTransforms();
+            Assert.IsTrue(_rollback.Capture(10, tracked));
+            _box.transform.position = Center + Vector3.up * 20;
+
+            var other = new GameObject("Live solid") { layer = Layer };
+            try
+            {
+                var live = other.AddComponent<BoxCollider>();
+                other.transform.position = Center + Vector3.right * 2;
+                Physics.SyncTransforms();
+                bool include = triggers == QueryTriggerInteraction.Collide ||
+                               triggers == QueryTriggerInteraction.UseGlobal && Physics.queriesHitTriggers;
+                var closest = include ? tracked : live;
+                var ray = new Ray(Center - Vector3.right * 4, Vector3.right);
+                var half = Vector3.one * .2f;
+                var offset = Vector3.up * .2f;
+                Assert.IsTrue(_rollback.Raycast(10, ray, out var hit, 10, Mask, triggers));
+                Assert.AreSame(closest, hit.collider);
+                Assert.IsTrue(_rollback.SphereCast(10, ray, .2f, out hit, 10, Mask, triggers));
+                Assert.AreSame(closest, hit.collider);
+                Assert.IsTrue(_rollback.BoxCast(10, ray, half, Quaternion.identity, out hit, 10, Mask, triggers));
+                Assert.AreSame(closest, hit.collider);
+                Assert.IsTrue(_rollback.CapsuleCast(10, ray.origin - offset, ray.origin + offset, ray.direction,
+                    .2f, out hit, 10, Mask, triggers));
+                Assert.AreSame(closest, hit.collider);
+                Assert.AreEqual(1, _rollback.Raycast(10, ray, new RaycastHit[1], 10, Mask, triggers));
+                Assert.IsFalse(_rollback.Raycast(10, ray, out hit, 10, 0, triggers));
+                Assert.IsNull(hit.collider);
+                Assert.AreEqual(include, _rollback.CheckSphere(10, Center, .2f, Mask, triggers));
+                Assert.AreEqual(include, _rollback.CheckBox(10, Center, half, Quaternion.identity, Mask, triggers));
+                Assert.AreEqual(include, _rollback.CheckCapsule(10, Center - offset, Center + offset, .2f, Mask, triggers));
+            }
+            finally
+            {
+                Object.DestroyImmediate(other);
+            }
+        }
+
         [Test]
         public void Historical3DRayUsesRecordedSizeAndWorldDistances()
         {

@@ -6,6 +6,7 @@ using System.Reflection;
 using NUnit.Framework;
 using PurrNet.Modules;
 using PurrNet.Packing;
+using PurrNet.Utils;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Stats = PurrNet.Profiler.Statistics;
@@ -204,6 +205,36 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator SyncCollectionsRegisterOneTickUntilTheirPendingChangesAreCancelled()
+        {
+            var array = new SyncArray<int>(1) { sendIntervalInSeconds = 1 };
+            yield return WithArray(array, (identity, _) =>
+            {
+                var list = new SyncList<int>();
+                var dictionary = new SyncDictionary<int, int>();
+                identity.RegisterModuleInternal("list", "list", list, true);
+                identity.RegisterModuleInternal("dictionary", "dictionary", dictionary, true);
+                var listeners = PrivateRoleField<PurrAction<ITickListener>>(manager.tickModule, "_tickListeners");
+                int initial = listeners.count;
+                for (int i = 1; i <= 2; ++i)
+                {
+                    array[0] = i;
+                    list.Add(i);
+                    dictionary.Add(i, i);
+                }
+                Assert.AreEqual(initial + 3, listeners.count);
+                array.OnDespawned();
+                list.OnPoolReset();
+                dictionary.OnDespawned();
+                Assert.AreEqual(initial, listeners.count);
+                list.Add(3);
+                Assert.AreEqual(initial + 1, listeners.count);
+                list.OnDespawned();
+                Assert.AreEqual(initial, listeners.count);
+            });
+        }
+
+        [UnityTest]
         public IEnumerator ArrayBatchOfJoinsFlushesOnlyToExistingObserversAndRestartsTheInterval()
         {
             var a = new SyncArray<int>(1) { sendIntervalInSeconds = .2f };
@@ -231,7 +262,10 @@ namespace PurrNet.Tests
                 a.OnTick();
                 CollectionAssert.AreEqual(new[] { "set 0 8", "set 0 8", "set 0 8" }, ArrayMessages(identity));
 
+                var listeners = PrivateRoleField<PurrAction<ITickListener>>(manager.tickModule, "_tickListeners");
+                var initial = listeners.count;
                 a[0] = 99;
+                Assert.AreEqual(initial + 1, listeners.count);
                 // Pooled despawn retains the modules until ResetIdentity, unlike
                 // the ordinary manual path. Unregister the manual fixture last.
                 identity.TriggerDespawnEvent(false, preserveModules: true);
@@ -241,8 +275,7 @@ namespace PurrNet.Tests
                 a.OnTick();
                 Assert.IsEmpty(ArrayMessages(identity));
                 Assert.AreEqual(0, a[0]);
-                Assert.IsNull(typeof(SyncArray<int>).GetField("_subscribedTicker",
-                    BindingFlags.Instance | BindingFlags.NonPublic).GetValue(a));
+                Assert.AreEqual(initial, listeners.count);
             });
         }
     }

@@ -266,7 +266,7 @@ namespace PurrNet.Tests
             _module.ProcessAck(left, 1, 0);
             _module.ProcessAck(left, 1, 0);
             Assert.AreEqual(3, entries.refs);
-            _module.sendGroups.Release(first);
+            _module.ReleaseSendStream(first);
             Assert.AreEqual(2, entries.refs);
             Assert.IsEmpty(left.delivery.deferredAnchors);
             Assert.AreEqual(1, right.delivery.deferredAnchors.Count);

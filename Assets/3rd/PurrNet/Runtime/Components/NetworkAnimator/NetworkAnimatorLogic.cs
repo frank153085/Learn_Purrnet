@@ -97,25 +97,7 @@ namespace PurrNet
         /// Sends the current state of the animator to the observers.
         /// This is useful when you need to ensure that the observers are in sync with the controller.
         /// </summary>
-        public void Reconcile(bool isIk = false)
-        {
-            if (!_animator || !IsController(_ownerAuth))
-                return;
-
-            if (!isIk && _animator && !_animator.isActiveAndEnabled)
-                _needsStateReconcile = true;
-
-            using var data = _parameters.Reconcile(_animator, isIk);
-
-            if (isServer)
-            {
-                ApplyActionsOnObservers(data);
-            }
-            else
-            {
-                ForwardThroughServer(data);
-            }
-        }
+        public void Reconcile(bool isIk = false) => SendSnapshot(null, isIk);
 
         /// <summary>
         /// Sends the current state of the animator to the target player.
@@ -124,23 +106,26 @@ namespace PurrNet
         /// </summary>
         /// <param name="target">The target player to reconcile the state with.</param>
         /// <param name="isIk">Whether to reconcile the IK state or the regular state.</param>
-        public void Reconcile(PlayerID target, bool isIk = false)
+        public void Reconcile(PlayerID target, bool isIk = false) => SendSnapshot(target, isIk);
+
+        private void SendSnapshot(PlayerID? target, bool isIk)
         {
             if (!_animator || !IsController(_ownerAuth))
                 return;
 
-            if (!isIk && _animator && !_animator.isActiveAndEnabled)
+            if (!isIk && !_animator.isActiveAndEnabled)
                 _needsStateReconcile = true;
 
             using var data = _parameters.Reconcile(_animator, isIk);
-
-            if (isServer)
+            if (target.HasValue)
             {
-                ReconcileState(target, data);
+                if (isServer) ReconcileState(target.Value, data);
+                else ForwardThroughServerToTarget(target.Value, data);
             }
             else
             {
-                ForwardThroughServerToTarget(target, data);
+                if (isServer) ApplyActionsOnObservers(data);
+                else ForwardThroughServer(data);
             }
         }
 

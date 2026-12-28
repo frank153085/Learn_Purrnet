@@ -67,9 +67,9 @@ namespace PurrNet.Tests
         private NetworkTransform _subject;
         private bool _background;
 
-        private PlayerID Connect(Connection connection)
+        private PlayerID Connect(Connection connection, string cookie = "transform-lifecycle-peer")
         {
-            _transport.Login(connection);
+            _transport.Login(connection, cookie);
             var players = _manager.GetModule<PlayersManager>(true);
             Assert.IsTrue(players.TryGetPlayer(connection, out var player));
             var scenes = _manager.GetModule<ScenePlayersModule>(true);
@@ -372,6 +372,46 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator NetworkTransformHandoffKeepsLivePlaybackUntilTheOwnerForcesSync()
+        {
+            yield return StartServer(30);
+            var owner = Connect(new Connection(93));
+            var go = new GameObject("Owner handoff");
+            go.SetActive(false);
+            _subject = go.AddComponent<NetworkTransform>();
+            _subject.enabled = false;
+            _subject.PreparePrefabInfo(Prefab, 0, true, false);
+            Spawn(new NetworkID(7915));
+            _subject.GiveOwnership(owner, propagateToChildren: false);
+            ReceivePose(14f, 40, 100);
+
+            var epoch = _subject.sendGenEpoch;
+            var received = _subject.latestReadPosition;
+            Assert.AreEqual(14f, received.x, 0.001f);
+            var rendered = go.transform.position;
+            var pose = new NetworkTransformState
+            {
+                frame = NetworkTransformFrame.World,
+                data = new NetworkTransformData((CompressedVector3)(Vector3.right * 8f), null, Quaternion.identity, Vector3.one)
+            };
+            _subject.ApplyOwnerState(PlayerID.Server, pose, 41, force: true);
+            _subject.ApplyOwnerState(owner, pose, 40, force: true);
+            Assert.AreEqual(received, _subject.latestReadPosition);
+            Assert.AreEqual(epoch, _subject.sendGenEpoch);
+
+            _subject.ApplyOwnerState(owner, pose, 41, force: false);
+            Assert.AreEqual(8f, _subject.latestReadPosition.x, 0.001f);
+            Assert.AreEqual(rendered, go.transform.position);
+            Assert.IsTrue(_subject.needsAdaptiveRender);
+            Assert.AreEqual(epoch, _subject.sendGenEpoch);
+
+            _subject.ApplyOwnerState(owner, pose, 42, force: true);
+            Assert.AreEqual(epoch + 1, _subject.sendGenEpoch);
+            Assert.AreEqual(8f, go.transform.position.x, 0.001f);
+            Assert.IsFalse(_subject.needsAdaptiveRender);
+        }
+
+        [UnityTest]
         public IEnumerator ServerHandsOffReconnectsAndRespawnsTheSameTransformBeforeShutdown()
         {
             yield return StartServer();
@@ -426,9 +466,9 @@ namespace PurrNet.Tests
                 Assert.Less(Time.realtimeSinceStartupAsDouble, deadline, "Reused transform never entered the shared stream.");
                 yield return null;
             }
-            Assert.IsTrue(_subject.registration.server.sendGroups.TryGetValue(player, out var peer));
-            Assert.IsNotNull(peer.leader);
-            Assert.IsNotNull(peer.leader.GetAdaptive(_subject));
+            var peer = _subject.registration.server.GetSendStream(player);
+            Assert.IsNotNull(peer.shared);
+            Assert.IsNotNull(peer.shared.GetAdaptive(_subject));
             Assert.IsTrue(_subject.isController);
             Assert.IsFalse(_subject.HasRemoteController);
             Assert.IsFalse(_subject.IsControlling(player, false));

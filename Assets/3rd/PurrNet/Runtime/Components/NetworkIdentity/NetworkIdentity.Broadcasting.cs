@@ -166,9 +166,9 @@ namespace PurrNet
                 module.AppendToBufferedRPCs(packet, signature);
 
 #if UNITY_EDITOR || PURR_RUNTIME_PROFILING
-            return DispatchRPC(_myType, module, ref packet, ref signature, false, default(IdentityBatch));
+            return DispatchRPC(_myType, module, ref packet, ref signature, false);
 #else
-            return DispatchRPC(null, module, ref packet, ref signature, false, default(IdentityBatch));
+            return DispatchRPC(null, module, ref packet, ref signature, false);
 #endif
         }
 

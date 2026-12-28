@@ -145,42 +145,13 @@ namespace PurrNet
                     players.Add(observer);
             }
 
+            // Preserve the immediate lane on the relay hop as well.
             if (signature.immediate)
-                BatchForwardToTargets(module, players, data, signature);
+                module.BatchToTargets(players, data, signature.channel, signature.mtuExceeded, immediate: true);
             else
                 Send(players, data, signature.channel, signature.mtuExceeded.AsOverride());
             AppendToBufferedRPCs(signature, data, module);
             return !isClient;
-        }
-
-        // Forwarded client RPCs must ride the immediate batch too, otherwise the
-        // second hop loses the per-frame send/receive lane.
-        private static void BatchForwardToTargets<T>(RPCModule module, DisposableList<PlayerID> players, T data,
-            RPCSignature signature) where T : struct, IRpc
-        {
-            switch (data)
-            {
-                case RPCPacket rpcPacket:
-                    module.BatchToTargets(players, rpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-                case ChildRPCPacket childRpcPacket:
-                    module.BatchToTargets(players, childRpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-            }
-        }
-
-        private static void BatchForwardToTarget<T>(RPCModule module, PlayerID player, T data,
-            RPCSignature signature) where T : struct, IRpc
-        {
-            switch (data)
-            {
-                case RPCPacket rpcPacket:
-                    module.BatchToTarget(player, rpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-                case ChildRPCPacket childRpcPacket:
-                    module.BatchToTarget(player, childRpcPacket, signature.channel, signature.mtuExceeded, true);
-                    break;
-            }
         }
 
         private static void AppendToBufferedRPCs(RPCSignature signature, IRpc data, RPCModule module)
@@ -220,7 +191,7 @@ namespace PurrNet
             }
 
             if (signature.immediate)
-                BatchForwardToTarget(module, player, data, signature);
+                module.BatchToTarget(player, data, signature.channel, signature.mtuExceeded, immediate: true);
             else
                 Send<T>(player, data, signature.channel, signature.mtuExceeded.AsOverride());
             return false;

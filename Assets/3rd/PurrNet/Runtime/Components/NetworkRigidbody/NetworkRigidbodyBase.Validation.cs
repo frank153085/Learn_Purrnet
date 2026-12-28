@@ -44,13 +44,9 @@ namespace PurrNet
             var syncAngularVelocity = ReadAngularVelocity(parent);
 
             bool finite = IsFinite(localPosition)
-                          && IsFinite(localRotation)
-                          && IsFinite(localLinearVelocity)
-                          && IsFinite(localAngularVelocity)
+                          && HasFiniteRotationAndVelocities(localRotation, localLinearVelocity, localAngularVelocity)
                           && IsFinite(syncPosition)
-                          && IsFinite(syncRotation)
-                          && IsFinite(syncLinearVelocity)
-                          && IsFinite(syncAngularVelocity);
+                          && HasFiniteRotationAndVelocities(syncRotation, syncLinearVelocity, syncAngularVelocity);
             bool packable = RigidbodyStateValidator.IsHalfPackable(syncLinearVelocity) && RigidbodyStateValidator.IsHalfPackable(syncAngularVelocity);
 
             if (finite && !packable && bodyIsKinematic)
@@ -105,17 +101,10 @@ namespace PurrNet
             rotationError = 0f;
 
             bool valid = IsFinite(_target.position)
-                         && IsFinite(_target.rotation)
-                         && IsFinite(_target.linearVelocity)
-                         && IsFinite(_target.angularVelocity)
+                         && HasFiniteRotationAndVelocities(_target.rotation, _target.linearVelocity, _target.angularVelocity)
                          && IsFinite(worldTargetPosition)
-                         && IsFinite(worldTargetRotation)
-                         && IsFinite(worldTargetLinearVelocity)
-                         && IsFinite(worldTargetAngularVelocity)
-                         && IsFinite(bodyPosition)
-                         && IsFinite(bodyRotation)
-                         && IsFinite(GetLinearVelocity())
-                         && IsFinite(bodyAngularVelocity);
+                         && HasFiniteRotationAndVelocities(worldTargetRotation, worldTargetLinearVelocity, worldTargetAngularVelocity)
+                         && IsCurrentRigidbodyStateFinite();
 
             if (valid)
             {
@@ -184,6 +173,10 @@ namespace PurrNet
         {
             return velocity.sqrMagnitude > maxSpeed * maxSpeed ? Vector3.zero : velocity;
         }
+
+        // Position is checked in its original precision (Vector3 locally, double3 in a sync frame).
+        internal static bool HasFiniteRotationAndVelocities(Quaternion rotation, Vector3 linear, Vector3 angular) =>
+            IsFinite(rotation) && IsFinite(linear) && IsFinite(angular);
 
         internal static bool IsFinite(Vector3 value)
         {

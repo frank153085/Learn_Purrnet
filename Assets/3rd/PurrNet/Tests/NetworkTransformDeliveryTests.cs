@@ -67,12 +67,9 @@ namespace PurrNet.Tests
             history.DeferAnchor(8, entries, true, null, null, 0);
             var seq = history.Advance();
             Assert.AreEqual(2, entries.refs);
-            history.DropDueAnchors(9, 2);
-            Assert.AreEqual(1, history.deferredAnchors.Count);
-            Assert.IsFalse(history.ring[seq].optimistic);
-            history.DropDueAnchors(10, 2);
+            history.ReleaseDeferred();
             Assert.IsEmpty(history.deferredAnchors);
-            Assert.IsTrue(history.ring[seq].optimistic);
+            Assert.AreSame(entries, history.ring[seq].entries);
             Assert.AreEqual(1, entries.refs);
             NTUnreliable.Release(history.ring);
             Assert.AreEqual(0, entries.refs);

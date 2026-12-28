@@ -104,9 +104,15 @@ namespace PurrNet.Tests
         public void AnInvalidCorrectionDoesNotPermanentlyDisableCorrections()
         {
             LogAssert.Expect(LogType.Error, new Regex("Rejected NetworkRigidbody correction"));
-            Assert.IsFalse(_body.TryGetCorrectionErrors( Vector3.positiveInfinity, Quaternion.identity,
+            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.positiveInfinity, Quaternion.identity,
                 default, default, out _, out _));
-            Assert.IsTrue(_body.TryGetCorrectionErrors( Vector3.right, Quaternion.identity,
+            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.right, new Quaternion(0, 0, 0, float.NaN),
+                default, default, out _, out _));
+            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.right, Quaternion.identity,
+                Vector3.negativeInfinity, default, out _, out _));
+            Assert.IsFalse(_body.TryGetCorrectionErrors(Vector3.right, Quaternion.identity,
+                default, Vector3.positiveInfinity, out _, out _));
+            Assert.IsTrue(_body.TryGetCorrectionErrors(Vector3.right, Quaternion.identity,
                 default, default, out float positionError, out float rotationError));
             Assert.AreEqual(1, positionError, 0.001);
             Assert.AreEqual(0, rotationError, 0.001);

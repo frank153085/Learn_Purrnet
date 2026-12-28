@@ -4,6 +4,7 @@ using System.Reflection;
 using NUnit.Framework;
 using PurrNet.Modules;
 using PurrNet.Packing;
+using PurrNet.Pooling;
 using PurrNet.Transports;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -169,6 +170,70 @@ namespace PurrNet.Tests
             Assert.AreEqual(3, backend.counts[B]);
             Assert.AreEqual(4, backend.counts[C]);
             Assert.AreEqual(2, backend.counts[D]);
+        }
+
+        [Test]
+        public void PacketBatchesCaptureEachTargetAndKeepPooledAndFilteredRecipientsDistinct()
+        {
+            var received = new List<UnionRPCHeader>();
+            var backend = new Backend { loopback = true };
+            using var batch = new RPCBatch(backend, (_, header, _, _) => received.Add(header));
+            var module = WithBatches(batch);
+            using var stream = BitPackerPool.Get();
+            stream.WriteBits(1, 1);
+            var data = new BitData(stream);
+            var child = new ChildRPCPacket
+            {
+                header = new NetworkModuleRPCHeader { networkId = new NetworkID(7), childId = 3, rpcId = 4, targetId = B },
+                data = data
+            };
+            var first = new UnionRPCHeader(child.header);
+            module.BatchToTarget(A, child, Channel.ReliableOrdered);
+            child.targetPlayerId = C;
+            using var targets = DisposableList<PlayerID>.Create();
+            targets.Add(A);
+            module.BatchToTargets(targets, child, Channel.ReliableOrdered);
+            var broadcast = new StaticRPCPacket { header = new StaticRPCHeader { typeHash = 12, rpcId = 5 }, data = data };
+            module.BatchToTargets(new[] { A, B }, broadcast, Channel.ReliableOrdered,
+                new ObserverFilter(B, true, default, false));
+            var normal = new RPCPacket { header = new NetworkIdentityRPCHeader { networkId = new NetworkID(8) }, data = data };
+            module.BatchToTarget(A, normal, Channel.ReliableOrdered);
+            batch.Flush();
+            CollectionAssert.AreEqual(new[] { first, new UnionRPCHeader(child.header),
+                new UnionRPCHeader(broadcast.header), new UnionRPCHeader(normal.header) }, received);
+            Assert.IsFalse(backend.counts.ContainsKey(B));
+        }
+
+        [Test]
+        public void StaticReplayIncludesObserversAndMatchingTargetsButSkipsServerCalls()
+        {
+            var backend = new Backend { loopback = true };
+            var received = new List<(PlayerID player, uint rpc)>();
+            using var batch = new RPCBatch(backend, (player, header, _, _) => received.Add((player, header.rpcId.value)));
+            var module = WithBatches(batch);
+            var buffer = (RPCReplayBuffer)typeof(RPCModule).GetField("_replay",
+                BindingFlags.Instance | BindingFlags.NonPublic).GetValue(module);
+            var replay = (Action<PlayerID>)Delegate.CreateDelegate(typeof(Action<PlayerID>), module, "SendAnyStaticRPCs");
+            using var stream = BitPackerPool.Get();
+            stream.WriteBits(1, 1);
+            void Append(byte id, RPCType type) => buffer.Append(new StaticRPCPacket
+            {
+                header = new StaticRPCHeader { typeHash = 13, rpcId = id },
+                data = new BitData(stream)
+            }, new RPCSignature { type = type, targetPlayer = A, bufferLast = true });
+
+            try
+            {
+                Append(1, RPCType.ObserversRPC);
+                Append(2, RPCType.TargetRPC);
+                Append(3, RPCType.ServerRPC);
+                replay(A);
+                batch.Flush();
+                replay(B);
+                batch.Flush();
+                CollectionAssert.AreEqual(new[] { (A, 1u), (A, 2u), (B, 1u) }, received);
+            }
+            finally { buffer.Clear(); }
         }
 
         [Test]

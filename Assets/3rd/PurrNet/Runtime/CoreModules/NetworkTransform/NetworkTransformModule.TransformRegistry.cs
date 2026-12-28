@@ -56,7 +56,7 @@ namespace PurrNet.Modules
                     {
                         index = _byIndex.Count;
                         _byIndex.Add(networkTransform);
-                        foreach (var stream in _module.sendGroups.Values)
+                        foreach (var stream in _module._sendStreams.Values)
                             stream.slots.EnsureCapacity(_byIndex.Count);
                     }
 

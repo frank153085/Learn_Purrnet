@@ -28,11 +28,11 @@ namespace PurrNet.Modules
 
             public GlobalFanout(NetworkTransformModule module) => _module = module;
 
-            private void KeepRepairs(NTUnreliableSendStream global)
+            private void KeepRepairs()
             {
-                for (int i = 0; i < global.tickPackets.Count; i++)
+                for (int i = 0; i < _module._sharedPackets.Count; i++)
                 {
-                    var record = _module._sharedPackets[global.tickPackets[i]];
+                    var record = _module._sharedPackets[i];
                     _module._repairs.Store(record.entries, _module._currentTick, record.packet.ToByteData().span);
                 }
             }
@@ -175,9 +175,9 @@ namespace PurrNet.Modules
             public void QueueChangedExceptions(List<NetworkTransform> changed)
             {
                 bool any = false;
-                foreach (var peer in _module._global.followers)
+                foreach (var peer in _module._sendStreams.Values)
                 {
-                    if (peer.slots.overrideCount > 0)
+                    if (peer.shared != null && peer.slots.overrideCount > 0)
                     {
                         any = true;
                         break;
@@ -196,10 +196,10 @@ namespace PurrNet.Modules
                         _changed[index] = true;
                 }
 
-                foreach (var peer in _module._global.followers)
+                foreach (var peer in _module._sendStreams.Values)
                 {
                     int overrideCount = peer.slots.overrideCount;
-                    if (overrideCount == 0)
+                    if (peer.shared == null || overrideCount == 0)
                         continue;
 
                     if (overrideCount <= changed.Count)
@@ -307,9 +307,9 @@ namespace PurrNet.Modules
                 {
                     var nt = _demoted[d];
                     int index = nt.registration.GetIndex(_module._asServer);
-                    foreach (var (player, peer) in _module.sendGroups)
+                    foreach (var (player, peer) in _module._sendStreams)
                     {
-                        if (peer.leader != g)
+                        if (peer.shared != g)
                             continue;
                         if (!_module.IsSendCandidate(nt, player, localPlayer))
                         {
@@ -339,13 +339,8 @@ namespace PurrNet.Modules
             {
                 var g = _module._global;
                 var peer = _module.GetSendStream(player);
-                if (peer.leader == g)
+                if (peer.shared == g)
                     return peer;
-
-                if (peer.leader != null)
-                    _module.sendGroups.MaterializeFollower(peer);
-                for (int i = peer.followers.Count - 1; i >= 0; i--)
-                    _module.sendGroups.MaterializeFollower(peer.followers[i]);
 
                 // A new peer has no baseline of its own yet: everything it observes starts as its own
                 // and joins the shared stream as its anchors are acknowledged.
@@ -355,7 +350,7 @@ namespace PurrNet.Modules
 
                 bool hadState = peer.pendingInitialized;
                 peer.pendingInitialized = true;
-                peer.Follow(g);
+                peer.shared = g;
 
                 for (int i = 0; i < _module._registry.Count; i++)
                 {
@@ -480,9 +475,9 @@ namespace PurrNet.Modules
             {
                 // Observer changes of this tick: a peer that starts observing a transform takes it over
                 // until it has the shared baseline; one that stops observing simply stops getting it.
-                foreach (var (player, peer) in _module.sendGroups)
+                foreach (var (player, peer) in _module._sendStreams)
                 {
-                    if (peer.leader != g || peer.tickInvalidations.Count == 0)
+                    if (peer.shared != g || peer.tickInvalidations.Count == 0)
                         continue;
 
                     for (int i = 0; i < peer.tickInvalidations.Count; i++)
@@ -507,6 +502,39 @@ namespace PurrNet.Modules
                 }
             }
 
+            // A diagnostic stream cannot share the global encode. Filter stale or settled
+            // entries before starting any packet, so a skipped pass never publishes a prefix.
+            private bool PrepareSharedEntries(NTUnreliableSendStream stream)
+            {
+                var pending = stream.pending;
+                for (int i = 0; i < pending.Count;)
+                {
+                    var nt = pending[i];
+                    if (!_module.IsLive(nt))
+                    {
+                        pending.RemoveAt(i);
+                        continue;
+                    }
+
+                    if (nt.adaptiveDebugDumpEnabled)
+                        return false;
+
+                    ref var baseline = ref stream.slots.baselines[nt.registration.GetIndex(stream.asServer)];
+                    if (baseline.has && baseline.genEpoch == nt.sendGenEpoch && baseline.revision == nt.capturedRevision &&
+                        (!nt.hasSyncStrategy || stream.GetAdaptive(nt) is not { } write ||
+                         (write.restConfirmed && write.redundancy == 0)))
+                    {
+                        pending.RemoveAt(i);
+                        stream.SetPending(nt, false);
+                        continue;
+                    }
+
+                    i++;
+                }
+
+                return true;
+            }
+
             public void SendGlobalFanout(IReadOnlyList<PlayerID> players, PlayerID localPlayer)
             {
                 var g = GetGlobalStream();
@@ -518,46 +546,33 @@ namespace PurrNet.Modules
 
                 DemoteMixedTransforms(localPlayer);
 
-                // The shared encode.
-                g.tickPackets.Clear();
-                g.lastSendTick = _module._currentTick;
-                g.hasSent = true;
                 _module._adoption.AdoptDeferredAnchors(_module, g);
-
-                if (g.pending.Count > 0)
+                if (g.pending.Count > 0 && PrepareSharedEntries(g))
                 {
-                    _shareKeysMarker.Begin();
-                    bool shareable = _module._sharedPackets.TryBuildShareKeys(g, _module._currentTick, out int keyCount);
-                    _shareKeysMarker.End();
-
-                    if (shareable)
-                    {
-                        for (int i = 0; i < keyCount;)
-                            i = _module.EncodeSharePacket(default, g, i, keyCount);
-                    }
+                    for (int i = 0; i < g.pending.Count;)
+                        i = _module.EncodeSharePacket(i);
                 }
 
                 if (NTUnreliable.IsAnchorTick(_module._currentTick))
-                    KeepRepairs(g);
+                    KeepRepairs();
 
                 _peerSlots.BeginPass();
                 for (var i = 0; i < players.Count; i++)
                 {
                     var player = players[i];
-                    if (player == localPlayer || !_module.sendGroups.TryGetValue(player, out var peer) || peer.leader != g)
+                    if (player == localPlayer || !_module._sendStreams.TryGetValue(player, out var peer) || peer.shared != g)
                         continue;
 
                     _peerSlots.Add(player);
                 }
 
-                int peerCount = g.followers.Count;
-                for (int p = 0; p < g.tickPackets.Count; p++)
-                    MarkObservers(_module._sharedPackets[g.tickPackets[p]], localPlayer, peerCount);
+                for (int p = 0; p < _module._sharedPackets.Count; p++)
+                    MarkObservers(_module._sharedPackets[p], localPlayer, _peerSlots.Count);
 
                 for (var i = 0; i < players.Count; i++)
                 {
                     var player = players[i];
-                    if (player == localPlayer || !_module.sendGroups.TryGetValue(player, out var peer) || peer.leader != g)
+                    if (player == localPlayer || !_module._sendStreams.TryGetValue(player, out var peer) || peer.shared != g)
                         continue;
 
                     SendGlobalPeer(player, peer, localPlayer, _peerSlots[player]);
@@ -625,21 +640,16 @@ namespace PurrNet.Modules
 
             private void SendGlobalPeer(PlayerID player, NTUnreliableSendStream peer, PlayerID localPlayer, int slot)
             {
-                var g = _module._global;
                 ProcessGlobalPeerAnchors(player, peer, localPlayer);
                 if (peer.slots.overrideCount > 0)
                     ConvergeExceptions(peer);
 
-                peer.tickPackets.Clear();
-                peer.lastSendTick = _module._currentTick;
-                peer.hasSent = true;
-
                 var observed = new ObservedPacketWriter(_module, player, peer);
                 _forced.Clear();
                 _forcedSet.Clear();
-                for (int p = 0; p < g.tickPackets.Count; p++)
+                for (int p = 0; p < _module._sharedPackets.Count; p++)
                 {
-                    var record = _module._sharedPackets[g.tickPackets[p]];
+                    var record = _module._sharedPackets[p];
                     int visibleCount = record.mixed ? record.visible[slot] + record.allCount : record.entries.Count;
                     if (visibleCount < record.entries.Count)
                     {

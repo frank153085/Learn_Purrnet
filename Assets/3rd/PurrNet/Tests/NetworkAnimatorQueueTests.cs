@@ -55,6 +55,34 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void TargetedAndBroadcastSnapshotsShareOneCatchUpWhenTheAnimatorIsEnabled()
+        {
+            SpawnAnimator();
+            var target = new PlayerID(22, false);
+            _network.TryAddObserver(target);
+            var routes = new List<string>();
+            void Capture(RPCSignature signature, ref BitPacker payload) => routes.Add(signature.rpcName);
+            RPCModule.onPreProcessRpc += Capture;
+            try
+            {
+                _network.Reconcile(target);
+                _network.Reconcile();
+                _network.OnTick(.05f);
+                CollectionAssert.AreEqual(new[] { "ReconcileState", "ApplyActionsOnObservers" }, routes);
+
+                routes.Clear();
+                _network.GetComponent<Animator>().enabled = true;
+                _network.OnTick(.05f);
+                _network.OnTick(.05f);
+                CollectionAssert.AreEqual(new[] { "ApplyActionsOnObservers" }, routes);
+            }
+            finally
+            {
+                RPCModule.onPreProcessRpc -= Capture;
+            }
+        }
+
+        [Test]
         public void BatchKeepsTheLastWritePerTypeAndKeyInOrderOfLastOccurrence()
         {
             SpawnAnimator();

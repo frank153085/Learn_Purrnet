@@ -146,30 +146,6 @@ namespace PurrNet.Modules
             return copy;
         }
 
-        // The leader already covered these anchors for this follower.
-        public void DropDueAnchors(ushort tick, int delay, NTRepairCache repairs = null)
-        {
-            var deferred = deferredAnchors;
-            int writeIndex = 0;
-            for (int i = 0; i < deferred.Count; i++)
-            {
-                var anchor = deferred[i];
-                if ((short)(tick - anchor.tick) < delay)
-                {
-                    deferred[writeIndex++] = anchor;
-                    continue;
-                }
-
-                if (Decide(anchor.seq) == NTAnchorDecision.Optimistic)
-                    MarkOptimistic(anchor.seq);
-
-                NTSharedEntries.Release(anchor.entries);
-                anchor.ReleasePayload(repairs);
-            }
-
-            deferred.RemoveRange(writeIndex, deferred.Count - writeIndex);
-        }
-
         public void ReleaseDeferred(NTRepairCache repairs = null)
         {
             for (int i = 0; i < deferredAnchors.Count; i++)

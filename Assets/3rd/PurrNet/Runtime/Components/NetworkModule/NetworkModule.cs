@@ -10,6 +10,30 @@ using PurrNet.Profiler;
 
 namespace PurrNet
 {
+    // Keep the handle paired with the original ticker, even if the role changes before release.
+    [DontPack, PackerDependencies]
+    internal struct SyncCollectionTicks
+    {
+        private TickManager _ticker;
+        private int _handle;
+
+        internal void Subscribe<T>(T collection) where T : NetworkModule, ITickListener
+        {
+            if (_ticker != null) return;
+            var manager = collection.networkManager;
+            if (!manager || manager.tickModule == null) return;
+            _ticker = manager.tickModule;
+            _handle = _ticker.AddModuleTick(collection);
+        }
+
+        internal void Unsubscribe(ITickListener collection)
+        {
+            if (_ticker == null) return;
+            _ticker.RemoveModuleTick(_handle, collection);
+            _ticker = null;
+        }
+    }
+
     // Transient routing state. It must not become a serializable module payload.
     [DontPack, PackerDependencies]
     internal sealed class ObserverSnapshots

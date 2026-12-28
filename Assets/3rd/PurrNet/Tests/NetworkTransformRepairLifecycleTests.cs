@@ -55,7 +55,7 @@ namespace PurrNet.Tests
             if (migrate)
                 module.TransferToNewServer();
             else
-                module.sendGroups.Release(id);
+                module.ReleaseSendStream(id);
 
             Assert.AreEqual(0, entries.refs);
             Assert.IsEmpty(peer.delivery.deferredAnchors);
@@ -126,6 +126,75 @@ namespace PurrNet.Tests
 
     public sealed partial class NetworkLifecycleIntegrationTests
     {
+        [UnityTest]
+        public IEnumerator NetworkTransformOnlyRepairsThePeerMissingTheSharedAnchor()
+        {
+            yield return StartServer(30);
+            var first = Connect(new Connection(91), "first");
+            var second = Connect(new Connection(92), "second");
+            var go = new GameObject("Shared anchor");
+            go.SetActive(false);
+            _subject = go.AddComponent<NetworkTransform>();
+            _subject.enabled = false;
+            _subject.adaptiveSync = false;
+            _subject.PreparePrefabInfo(Prefab, 0, true, false);
+            Spawn(new NetworkID(7914));
+            _subject.TryAddObserver(first);
+            _subject.TryAddObserver(second);
+            var module = _subject.registration.server;
+            var refresh = (Action)Delegate.CreateDelegate(typeof(Action), _subject, "RefreshLatestData");
+            var tick = typeof(TickManager).GetProperty(nameof(TickManager.localTick));
+
+            // Advance the sender deterministically so the second ACK can report exactly one loss.
+            void Send(uint at)
+            {
+                tick.SetValue(_manager.tickModule, at);
+                go.transform.position = Vector3.right * at;
+                refresh();
+                module.PostFixedUpdate();
+            }
+
+            Send(4);
+            var left = module.GetSendStream(first);
+            var right = module.GetSendStream(second);
+            foreach (var peer in new[] { left, right })
+            {
+                Assert.IsTrue(peer.delivery.deferredAnchors[0].patch);
+                module.ProcessAck(peer, peer.delivery.deferredAnchors[0].seq, 0);
+            }
+
+            Send(5);
+            Assert.AreEqual(0, left.slots.overrideCount);
+            Assert.AreEqual(0, right.slots.overrideCount);
+            Send(8);
+            var shared = right.delivery.deferredAnchors[0];
+            Assert.IsFalse(shared.patch);
+            Assert.AreSame(left.delivery.deferredAnchors[0].entries, shared.entries);
+            Assert.AreEqual(8, shared.tick);
+            Send(9);
+            module.ProcessAck(left, (ushort)(left.delivery.nextSeq - 1), 1);
+            module.ProcessAck(right, (ushort)(right.delivery.nextSeq - 1), 0);
+            Send(10);
+            Assert.IsEmpty(left.delivery.deferredAnchors);
+            Assert.AreEqual(1, right.delivery.deferredAnchors.Count);
+            var repair = right.delivery.deferredAnchors[0];
+            Assert.IsTrue(repair.repaired);
+            Assert.AreNotEqual(shared.seq, repair.seq);
+            Assert.AreEqual(shared.order, repair.order);
+            Assert.AreSame(shared.entries, repair.entries);
+            Assert.AreEqual(shared.tick, repair.tick);
+            module.ProcessAck(right, repair.seq, 0);
+
+            Assert.IsTrue(_subject.TryRemoveObserver(second));
+            module.InvalidateSendBaseline(second, _subject, false);
+            var leftNext = left.delivery.nextSeq;
+            var rightNext = right.delivery.nextSeq;
+            Send(11);
+            Assert.IsEmpty(right.delivery.deferredAnchors);
+            Assert.AreEqual(leftNext + 1, left.delivery.nextSeq);
+            Assert.AreEqual(rightNext, right.delivery.nextSeq);
+        }
+
         [UnityTest]
         public IEnumerator NetworkTransformRepairResumesDeltasAfterMissingAnchor()
         {

@@ -31,7 +31,6 @@ namespace PurrNet.Tests
         {
             var stream = _module.GetSendStream(new PlayerID(id, false));
             stream.pendingInitialized = true;
-            stream.tickShareable = true;
             NetworkTransformModule.AddPending(stream, _nt);
             return stream;
         }
@@ -109,22 +108,21 @@ namespace PurrNet.Tests
         }
 
         [Test]
-        public void AbsoluteAckSplitsOnlyTheFollowerThatReceivedIt()
+        public void PatchAckOnlyAdoptsTheReceivingPeersAbsoluteBaseline()
         {
+            _module.PromoteToServerModule();
             _module.Register(_nt);
-            var leader = Peer(1);
-            var follower = Peer(2);
-            follower.tickOrigin = leader;
-            _module.sendGroups.TryFollow(follower);
-            Assert.AreSame(leader, follower.leader);
+            var left = Peer(1);
+            var right = Peer(2);
+            var packet = Queue(right, 9, patch: true);
 
-            _module.ProcessAck(follower, Queue(follower, 8).seq, 0);
-            Assert.IsNull(follower.leader);
-            Assert.AreEqual(0, leader.followers.Count);
-            Assert.IsTrue(follower.slots.baselines[0].has);
-            Assert.IsEmpty(follower.pending);
-            Assert.IsFalse(leader.slots.baselines[0].has);
-            Assert.IsTrue(leader.slots.pendingByIndex[0]);
+            _module.ProcessAck(right, packet.seq, 0);
+            Assert.IsTrue(right.slots.baselines[0].has);
+            Assert.IsEmpty(right.pending);
+            Assert.IsFalse(left.slots.baselines[0].has);
+            Assert.IsTrue(left.slots.pendingByIndex[0]);
+            Assert.IsFalse(left.delivery.hasAckWindow);
+            Assert.AreEqual(0, packet.entries.refs);
         }
 
         [Test]
@@ -153,7 +151,13 @@ namespace PurrNet.Tests
             _module.Register(_nt);
             var peer = Peer(1);
             var packet = Queue(peer, ushort.MaxValue, anchor: true, patch: true);
-            peer.delivery.DropDueAnchors(0, 1);
+            var fanout = typeof(NetworkTransformModule).GetField("_fanout",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(_module);
+            var process = (System.Action<PlayerID, NTUnreliableSendStream, PlayerID>)System.Delegate.CreateDelegate(
+                typeof(System.Action<PlayerID, NTUnreliableSendStream, PlayerID>), fanout, "ProcessGlobalPeerAnchors");
+            process(new PlayerID(1, false), peer, PlayerID.Server);
+            Assert.IsTrue(peer.delivery.ring[packet.seq].optimistic);
+            Assert.IsEmpty(peer.delivery.deferredAnchors);
             peer.slots.baselines[0] = new NTBaselineSlot
             {
                 has = true, tick = matches ? ushort.MaxValue : (ushort)0, revision = _nt.capturedRevision

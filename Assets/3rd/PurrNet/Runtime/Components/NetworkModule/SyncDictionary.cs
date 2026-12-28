@@ -92,37 +92,13 @@ namespace PurrNet
         private List<SyncDictionaryChange<TKey, TValue>> _pendingChanges = new();
         internal override ObserverSnapshots awaitingSnapshot { get; } = new();
         private float _lastSendTime;
-        private bool _isDirty;
         private bool _wasLastDirty;
-        private TickManager _subscribedTicker;
-        private int _tickHandle;
-
-        private void SubscribeToTickManager()
-        {
-            if (_subscribedTicker != null || !parent)
-                return;
-
-            var ticker = networkManager ? networkManager.tickModule : null;
-            if (ticker == null)
-                return;
-
-            _subscribedTicker = ticker;
-            _tickHandle = ticker.AddModuleTick(this);
-        }
-
-        private void UnsubscribeFromTickManager()
-        {
-            if (_subscribedTicker == null)
-                return;
-
-            _subscribedTicker.RemoveModuleTick(_tickHandle, this);
-            _subscribedTicker = null;
-        }
+        [NonSerialized, DontPack] private SyncCollectionTicks _ticks;
 
         public override void OnSpawn()
         {
-            if (_isDirty || _wasLastDirty)
-                SubscribeToTickManager();
+            if (_pendingChanges.Count != 0 || _wasLastDirty)
+                _ticks.Subscribe(this);
         }
 
         public override void OnDespawned()
@@ -211,12 +187,11 @@ namespace PurrNet
             if (isServer || !IsController(_ownerAuth))
                 return;
 
-            if (!_isDirty && _initialSerializedDict.Matches(_dict))
+            if (_pendingChanges.Count == 0 && _initialSerializedDict.Matches(_dict))
                 return;
 
             SendInitialStateToServer(_dict);
             _pendingChanges.Clear();
-            _isDirty = false;
             _wasLastDirty = false;
         }
 
@@ -231,7 +206,7 @@ namespace PurrNet
                 if (isSpawner && ownerAuth && owner == player)
                     return;
 
-                if (_isDirty && IsController(_ownerAuth))
+                if (_pendingChanges.Count != 0 && IsController(_ownerAuth))
                 {
                     // Owner-only transfers can add an observer without a pre-add callback.
                     awaitingSnapshot.Add(player);
@@ -421,9 +396,8 @@ namespace PurrNet
         private void QueueChange(SyncDictionaryChange<TKey, TValue> change)
         {
             _pendingChanges.Add(change);
-            _isDirty = true;
             if (isSpawned)
-                SubscribeToTickManager();
+                _ticks.Subscribe(this);
         }
 
         public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
@@ -441,14 +415,13 @@ namespace PurrNet
         private void CancelPendingChanges()
         {
             _pendingChanges.Clear();
-            _isDirty = false;
             _wasLastDirty = false;
-            UnsubscribeFromTickManager();
+            _ticks.Unsubscribe(this);
         }
 
         public void OnTick()
         {
-            if ((!_isDirty && !_wasLastDirty) || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
+            if ((_pendingChanges.Count == 0 && !_wasLastDirty) || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
             {
                 CancelPendingChanges();
                 return;
@@ -462,7 +435,7 @@ namespace PurrNet
             if (timeSinceLastSend < _sendIntervalInSeconds)
                 return;
 
-            if (_isDirty)
+            if (_pendingChanges.Count != 0)
             {
                 Flush();
             }
@@ -476,7 +449,7 @@ namespace PurrNet
                         ForceSendReliable();
                 }
                 _wasLastDirty = false;
-                UnsubscribeFromTickManager();
+                _ticks.Unsubscribe(this);
             }
         }
 
@@ -514,9 +487,8 @@ namespace PurrNet
             _pendingChanges.Clear();
             _lastSendTime = Time.time;
             _wasLastDirty = _useForceSend;
-            _isDirty = false;
             if (!_wasLastDirty)
-                UnsubscribeFromTickManager();
+                _ticks.Unsubscribe(this);
         }
 
         #region RPCs

@@ -561,43 +561,25 @@ namespace PurrNet
             var state = currentState;
 
             if (isServer)
-            {
-                int obCount = observers.Count;
-
-                for (var i = 0; i < obCount; i++)
-                {
-                    if (TryGetSendTarget(observers[i], _authority.ownerAuth, out var target))
-                        SendLatestState(target, state, true, _send.generation);
-                }
-            }
+                SendStateToObservers(state, _authority.ownerAuth);
             else
-            {
                 ForceSyncServer(state, _send.generation);
+        }
+
+        private void SendStateToObservers(in NetworkTransformState state, bool skipOwner)
+        {
+            int count = observers.Count;
+            for (var i = 0; i < count; i++)
+            {
+                if (TryGetSendTarget(observers[i], skipOwner, out var target))
+                    SendLatestState(target, state, true, _send.generation);
             }
         }
 
         [ServerRpc]
         private void ForceSyncServer(NetworkTransformState state, byte gen, RPCInfo info = default)
         {
-            if (!_authority.ownerAuth || !IsControlling(info.sender, false))
-                return;
-
-            if (!_receive.AdoptGeneration(gen))
-                return;
-
-            BumpSendGen();
-            AdoptState(state);
-            _send.lastSentDelta = state.data;
-            TeleportToState(state);
-            ApplyLerpedPosition();
-
-            int obCount = observers.Count;
-
-            for (var i = 0; i < obCount; i++)
-            {
-                if (TryGetSendTarget(observers[i], true, out var target))
-                    SendLatestState(target, state, true, _send.generation);
-            }
+            ApplyOwnerState(info.sender, state, gen, force: true);
         }
 
         /// <summary>
@@ -616,13 +598,15 @@ namespace PurrNet
         [ServerRpc]
         private void SendLatestStateToServer(NetworkTransformState state, byte gen, RPCInfo info = default)
         {
-            if (!_authority.ownerAuth || !IsControlling(info.sender, false))
+            ApplyOwnerState(info.sender, state, gen, force: false);
+        }
+
+        internal void ApplyOwnerState(PlayerID sender, in NetworkTransformState state, byte gen, bool force)
+        {
+            if (!_authority.ownerAuth || !IsControlling(sender, false) || !_receive.AdoptGeneration(gen))
                 return;
 
-            if (!_receive.AdoptGeneration(gen))
-                return;
-
-            if (hasSyncStrategy && !_control.isLocal && _receive.hasLivePose)
+            if (!force && hasSyncStrategy && !_control.isLocal && _receive.hasLivePose)
             {
                 // Teleporting to the new owner's render-delayed pose would bake a rewind into
                 // the relayed stream; keep rendering from the current pose instead. The stream
@@ -636,6 +620,9 @@ namespace PurrNet
             _send.lastSentDelta = state.data;
             TeleportToState(state);
             ApplyLerpedPosition();
+
+            if (force)
+                SendStateToObservers(state, true);
         }
 
         [TargetRpc]

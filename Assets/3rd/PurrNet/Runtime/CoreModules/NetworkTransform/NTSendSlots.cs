@@ -78,23 +78,6 @@ namespace PurrNet.Modules
             SetAdaptiveAt(index, null);
         }
 
-        // Detaching a follower copies send state, never the leader's ACK scratch space.
-        public void CopySendState(in NTSendSlots source)
-        {
-            int count = source.baselines.Length;
-            EnsureCapacity(count);
-            Array.Copy(source.baselines, baselines, count);
-            Array.Copy(source.pendingByIndex, pendingByIndex, count);
-            for (int i = count; i < baselines.Length; i++)
-            {
-                baselines[i] = default;
-                pendingByIndex[i] = false;
-            }
-
-            for (int i = 0; i < adaptiveByIndex.Length; i++)
-                SetAdaptiveAt(i, i < count ? source.adaptiveByIndex[i] : null);
-        }
-
         public bool IsOverridden(int index) => (uint)index < (uint)_overridden.Length && _overridden[index];
 
         public void BeginOverride(int index, NTLastAdaptiveWrite sharedWrite)

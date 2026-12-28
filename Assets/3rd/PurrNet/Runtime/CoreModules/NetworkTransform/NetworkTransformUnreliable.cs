@@ -245,16 +245,6 @@ namespace PurrNet.Modules
             _pool.Push(write);
         }
 
-        public bool ContentEquals(NTLastAdaptiveWrite other)
-        {
-            return tick == other.tick && prevTick == other.prevTick && prevPrevTick == other.prevPrevTick &&
-                   revision == other.revision && refreshInterval == other.refreshInterval &&
-                   hasPrev == other.hasPrev && hasPrevPrev == other.hasPrevPrev &&
-                   restConfirmed == other.restConfirmed && redundancy == other.redundancy &&
-                   state.Equals(other.state) && prevState.Equals(other.prevState) &&
-                   prevPrevState.Equals(other.prevPrevState);
-        }
-
         public void CopyFrom(NTLastAdaptiveWrite other)
         {
             tick = other.tick;
@@ -333,55 +323,17 @@ namespace PurrNet.Modules
         // unaffected peers remain on their existing wire generation until the next global reset.
         public readonly Dictionary<NetworkID, NTUnreliableGeneration> generationOverrides = new();
 
-        // Follower state (see NetworkTransformModule): while leader is set, this stream's
-        // per-transform arrays are stale and the leader's are authoritative.
-        private readonly List<NTUnreliableSendStream> _followers = new();
-        public NTUnreliableSendStream leader { get; private set; }
-        public Followers followers => new(_followers);
-
-        // Keep both sides of a relationship together. The view retains List's struct enumerator.
-        [DontPack]
-        public readonly struct Followers
-        {
-            private readonly List<NTUnreliableSendStream> _items;
-
-            internal Followers(List<NTUnreliableSendStream> items) => _items = items;
-
-            public int Count => _items.Count;
-            public NTUnreliableSendStream this[int index] => _items[index];
-            public List<NTUnreliableSendStream>.Enumerator GetEnumerator() => _items.GetEnumerator();
-        }
-
-        public void Follow(NTUnreliableSendStream next)
-        {
-            leader = next;
-            next._followers.Add(this);
-        }
-
-        public void StopFollowing()
-        {
-            leader._followers.Remove(this);
-            leader = null;
-        }
-
-        public void HandOffFollowers(NTUnreliableSendStream heir)
-        {
-            for (int i = _followers.Count - 1; i >= 0; i--)
-                _followers[i].Follow(heir);
-            _followers.Clear();
-        }
-
-        public ushort followRetryTick;
-        public ushort lastSendTick;
-        public bool hasSent;
-        // This tick's packets, as indices into the module's share records.
-        public readonly List<int> tickPackets = new();
-        // Transforms invalidated since the last send pass (followers and leaders with followers).
+        // Server peers use one scene-wide stream except for their overridden slots.
+        public NTUnreliableSendStream shared;
         public readonly List<NetworkID> tickInvalidations = new();
-        public bool tickFresh;
-        public bool tickMixed;
-        public bool tickShareable;
-        public NTUnreliableSendStream tickOrigin;
+
+        public void Release(NTRepairCache repairs)
+        {
+            shared = null;
+            NTUnreliable.Release(delivery.ring);
+            slots.ReleaseAdaptive();
+            delivery.ReleaseDeferred(repairs);
+        }
     }
 
     internal struct NTReceiveSample
@@ -621,7 +573,7 @@ namespace PurrNet.Modules
         /// <summary>
         /// Packets sent on ticks that are a multiple of this become the only ones that move a
         /// peer's delta baseline forward once it has one. Every peer therefore converges on the
-        /// same baseline packet for every transform, so the per-peer share keys match and one
+        /// same baseline packet for every transform, so a single
         /// encode serves the whole audience instead of one encode per peer. Acks arrive at
         /// most one ack interval after an anchor, so this equals the ack cadence.
         /// </summary>

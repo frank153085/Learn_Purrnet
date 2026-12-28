@@ -40,6 +40,8 @@ namespace PurrNet
         public NetworkModuleRPCHeader header;
         [DontDeltaCompress, UsedByIL] public BitData data;
 
+        public UnionRPCHeader batchHeader => new(header);
+
         public BitData rpcData
         {
             get { return data; }

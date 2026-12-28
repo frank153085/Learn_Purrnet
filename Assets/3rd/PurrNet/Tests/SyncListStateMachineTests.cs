@@ -219,6 +219,30 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void TypedAndPlainCommandsEnterInQueueOrderAndClearOldData()
+        {
+            CreateMachine(_initial, _extra);
+            Spawn();
+            var entries = new List<(StateNode from, StateNode to, object data)>();
+            _machine.onStateChanged += (from, to) => entries.Add((from, to, _machine.currentState.data));
+            Assert.IsTrue(_machine.NextValid(17));
+            Assert.IsTrue(_machine.SetState(_initial));
+            Assert.IsEmpty(entries);
+            _machine.SendMessage("LateUpdate");
+            Assert.AreEqual(17, _extra.lastData);
+            Assert.AreEqual(2, entries.Count);
+            Assert.AreEqual(((StateNode)_initial, (StateNode)_extra, (object)17), entries[0]);
+            Assert.AreEqual(((StateNode)_extra, (StateNode)_initial, (object)null), entries[1]);
+            Assert.IsTrue(_machine.PreviousValid(31));
+            _machine.SendMessage("LateUpdate");
+            Assert.AreEqual(31, _extra.lastData);
+            Assert.IsTrue(_machine.NextValid());
+            _machine.SendMessage("LateUpdate");
+            Assert.IsTrue(_initial.isCurrentState);
+            Assert.IsNull(_machine.currentState.data);
+        }
+
+        [Test]
         public void RemovingQueuedDestinationLeavesAnEmptyMachineIdle()
         {
             CreateMachine();

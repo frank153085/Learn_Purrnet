@@ -10,6 +10,8 @@ namespace PurrNet
         public NetworkIdentityRPCHeader header;
         [DontDeltaCompress, UsedByIL] public BitData data;
 
+        public UnionRPCHeader batchHeader => new(header);
+
         public BitData rpcData
         {
             get { return data; }
@@ -132,27 +134,4 @@ namespace PurrNet
         public BitPacker stream;
     }
 
-    internal class RPC_DATA
-    {
-        public RPC_ID rpcid;
-        public NetworkIdentityRPCHeader header;
-        public RPCSignature sig;
-        public BitPacker stream;
-    }
-
-    internal class CHILD_RPC_DATA
-    {
-        public RPC_ID rpcid;
-        public NetworkModuleRPCHeader header;
-        public RPCSignature sig;
-        public BitPacker stream;
-    }
-
-    internal class STATIC_RPC_DATA
-    {
-        public RPC_ID rpcid;
-        public StaticRPCHeader header;
-        public RPCSignature sig;
-        public BitPacker stream;
-    }
 }

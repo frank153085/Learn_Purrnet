@@ -126,36 +126,12 @@ namespace PurrNet
 
         private List<SyncListChange<T>> _pendingChanges = new();
         private float _lastSendTime;
-        private bool _isDirty;
-        private TickManager _subscribedTicker;
-        private int _tickHandle;
-
-        private void SubscribeToTickManager()
-        {
-            if (_subscribedTicker != null || !parent)
-                return;
-
-            var ticker = networkManager ? networkManager.tickModule : null;
-            if (ticker == null)
-                return;
-
-            _subscribedTicker = ticker;
-            _tickHandle = ticker.AddModuleTick(this);
-        }
-
-        private void UnsubscribeFromTickManager()
-        {
-            if (_subscribedTicker == null)
-                return;
-
-            _subscribedTicker.RemoveModuleTick(_tickHandle, this);
-            _subscribedTicker = null;
-        }
+        [NonSerialized, DontPack] private SyncCollectionTicks _ticks;
 
         public override void OnSpawn()
         {
-            if (_isDirty)
-                SubscribeToTickManager();
+            if (_pendingChanges.Count != 0)
+                _ticks.Subscribe(this);
         }
 
         public override void OnDespawned()
@@ -211,9 +187,8 @@ namespace PurrNet
         private void QueueChange(SyncListChange<T> change)
         {
             _pendingChanges.Add(change);
-            _isDirty = true;
             if (isSpawned)
-                SubscribeToTickManager();
+                _ticks.Subscribe(this);
         }
 
         private void CacheInitialList()
@@ -247,13 +222,11 @@ namespace PurrNet
             if (isServer || !IsController(_ownerAuth))
                 return;
 
-            if (!_isDirty && MatchesInitialList())
+            if (_pendingChanges.Count == 0 && MatchesInitialList())
                 return;
 
             SendInitialStateToServer(_list);
-            _pendingChanges.Clear();
-            _isDirty = false;
-            UnsubscribeFromTickManager();
+            CancelPendingChanges();
         }
 
         public override void OnObserverRemoved(PlayerID player) => awaitingSnapshot.Remove(player);
@@ -264,7 +237,7 @@ namespace PurrNet
             {
                 if (_ownerOnly && owner != player) return;
                 if (isSpawner && ownerAuth && owner == player) return;
-                if (_isDirty && IsController(_ownerAuth))
+                if (_pendingChanges.Count != 0 && IsController(_ownerAuth))
                 {
                     awaitingSnapshot.Add(player);
                     FlushPendingChanges();
@@ -550,10 +523,8 @@ namespace PurrNet
                 }
             }
 
-            _pendingChanges.Clear();
             _lastSendTime = Time.time;
-            _isDirty = false;
-            UnsubscribeFromTickManager();
+            CancelPendingChanges();
         }
 
         public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
@@ -571,13 +542,12 @@ namespace PurrNet
         private void CancelPendingChanges()
         {
             _pendingChanges.Clear();
-            _isDirty = false;
-            UnsubscribeFromTickManager();
+            _ticks.Unsubscribe(this);
         }
 
         public void OnTick()
         {
-            if (!_isDirty || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
+            if (_pendingChanges.Count == 0 || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
             {
                 CancelPendingChanges();
                 return;
