@@ -20,7 +20,7 @@ namespace PurrNet
         private readonly List<T> _changes;
         private int _next;
         private Queue<PlayerID> _snapshots;
-        private SyncCollectionTicks _ticks;
+        private ModuleTickSubscription _ticks;
         private int _generation;
         private bool _flushing;
         private bool _resend;

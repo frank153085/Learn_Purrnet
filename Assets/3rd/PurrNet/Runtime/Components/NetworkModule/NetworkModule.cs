@@ -10,27 +10,33 @@ using PurrNet.Profiler;
 
 namespace PurrNet
 {
-    // Keep the handle paired with the original ticker, even if the role changes before release.
+    // Keep the handle paired with its exact listener list across promotion. A manager
+    // reference here would pull the whole role graph into generic module field discovery.
     [DontPack, PackerDependencies]
-    internal struct SyncCollectionTicks
+    internal struct ModuleTickSubscription
     {
-        private TickManager _ticker;
-        private int _handle;
+        private PurrNet.Utils.PurrAction<ITickListener> _listeners;
+        private readonly int _handle;
 
-        internal void Subscribe<T>(T collection) where T : NetworkModule, ITickListener
+        internal ModuleTickSubscription(PurrNet.Utils.PurrAction<ITickListener> listeners, ITickListener listener)
         {
-            if (_ticker != null) return;
-            var manager = collection.networkManager;
-            if (!manager || manager.tickModule == null) return;
-            _ticker = manager.tickModule;
-            _handle = _ticker.AddModuleTick(collection);
+            _listeners = listeners;
+            _handle = listeners.Add(listener);
         }
 
-        internal void Unsubscribe(ITickListener collection)
+        internal void Subscribe<T>(T module) where T : NetworkModule, ITickListener
         {
-            if (_ticker == null) return;
-            _ticker.RemoveModuleTick(_handle, collection);
-            _ticker = null;
+            if (_listeners != null) return;
+            var manager = module.networkManager;
+            if (manager && manager.tickModule != null)
+                this = manager.tickModule.AddModuleTick(module);
+        }
+
+        internal void Unsubscribe(ITickListener module)
+        {
+            if (_listeners == null) return;
+            _listeners.RemoveAt(_handle, module);
+            _listeners = null;
         }
     }
 

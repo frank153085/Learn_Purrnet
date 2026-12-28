@@ -14,6 +14,15 @@ namespace PurrNet.Tests
 {
     public sealed partial class NetworkManagerHostSmokeTests
     {
+        [Test]
+        public void GenericCollectionDeliveryDoesNotPublishTheManagersInternalTypes()
+        {
+            // The weaver walks fields of generic module payloads. An accidental TickManager
+            // field exposes unrelated scene and asset internals even if wire samples pass.
+            Assert.IsFalse(typeof(NetworkAssetIndex).IsPublic);
+            Assert.IsFalse(typeof(IdentityObservers).IsPublic);
+        }
+
         // Move only the array's send clock. All assertions in one test execute
         // in the same frame, independent of machine speed and tick scheduling.
         private static void ArraySentAgo(SyncArray<int> items, float seconds) =>

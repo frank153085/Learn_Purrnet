@@ -263,9 +263,7 @@ namespace PurrNet.Modules
 
         internal void RemoveIdentityTick(int handle, NetworkIdentity identity) => _identityTicks.RemoveAt(handle, identity);
 
-        internal int AddModuleTick(ITickListener listener) => _tickListeners.Add(listener);
-
-        internal void RemoveModuleTick(int handle, ITickListener listener) => _tickListeners.RemoveAt(handle, listener);
+        internal ModuleTickSubscription AddModuleTick(ITickListener listener) => new(_tickListeners, listener);
 
         public void AddTickListener(ITickListener listener)
         {

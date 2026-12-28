@@ -84,7 +84,7 @@ namespace PurrNet
 
         public override void OnPoolReset()
         {
-            UnsubscribeFromTickManager();
+            _ticks.Unsubscribe(this);
             onChanged = null;
             onChangedWithOld = null;
             isControllingSyncVar = false;
@@ -127,26 +127,7 @@ namespace PurrNet
             }
         }
 
-        private TickManager _subscribedTicker;
-        private int _tickHandle;
-
-        private void SubscribeToTickManager()
-        {
-            if (_subscribedTicker != null)
-                return;
-
-            _subscribedTicker = networkManager.tickModule;
-            _tickHandle = _subscribedTicker.AddModuleTick(this);
-        }
-
-        private void UnsubscribeFromTickManager()
-        {
-            if (_subscribedTicker == null)
-                return;
-
-            _subscribedTicker.RemoveModuleTick(_tickHandle, this);
-            _subscribedTicker = null;
-        }
+        private ModuleTickSubscription _ticks;
 
         public override void OnInitializeModules()
         {
@@ -215,7 +196,7 @@ namespace PurrNet
                 _wasLastDirty = false;
                 _sentLastTick = false;
                 _isDirty = false;
-                UnsubscribeFromTickManager();
+                _ticks.Unsubscribe(this);
             }
         }
 
@@ -225,7 +206,7 @@ namespace PurrNet
                 return;
 
             _isDirty = true;
-            SubscribeToTickManager();
+            _ticks.Subscribe(this);
         }
 
         private float _lastSendTime;
@@ -251,14 +232,14 @@ namespace PurrNet
             _wasLastDirty = false;
             _sentLastTick = false;
             _isDirty = false;
-            UnsubscribeFromTickManager();
+            _ticks.Unsubscribe(this);
         }
 
         public void OnTick()
         {
             if (!isControllingSyncVar || !parent)
             {
-                UnsubscribeFromTickManager();
+                _ticks.Unsubscribe(this);
                 return;
             }
 
@@ -273,7 +254,7 @@ namespace PurrNet
                 _isDirty = false;
                 _wasLastDirty = false;
                 _sentLastTick = false;
-                UnsubscribeFromTickManager();
+                _ticks.Unsubscribe(this);
                 return;
             }
 
@@ -312,7 +293,7 @@ namespace PurrNet
                     _wasLastDirty = false;
                 }
 
-                UnsubscribeFromTickManager();
+                _ticks.Unsubscribe(this);
             }
         }
 
