@@ -261,20 +261,24 @@ namespace PurrNet
         [UsedByIL]
         public static bool WriteDelta(BitPacker packer, UnionRPCHeader oldvalue, UnionRPCHeader newvalue)
         {
-            if (oldvalue.Equals(newvalue))
+            byte kind = GetKind(newvalue);
+            if (kind == 3)
             {
-                packer.WriteBit(false);
-                return false;
+                if (oldvalue.Equals(newvalue))
+                {
+                    packer.WriteBit(false);
+                    return false;
+                }
+                WriteFallback(newvalue, packer);
+                return true;
             }
 
-            byte kind = GetKind(in newvalue);
-            if (kind == 3)
-                WriteFallback(newvalue, packer);
-            else if (kind == 2)
-                WriteStatic(packer, oldvalue, newvalue, kind != GetKind(in oldvalue));
-            else
-                WriteIdentity(packer, oldvalue, newvalue, kind, kind != GetKind(in oldvalue));
-            return true;
+            // Compact masks cover every field, including the bot flag and a nullable
+            // target. A zero mask only means unchanged when the layout is identical.
+            bool kindChanged = kind != GetKind(oldvalue);
+            return kind == 2
+                ? WriteStatic(packer, oldvalue, newvalue, kindChanged)
+                : WriteIdentity(packer, oldvalue, newvalue, kind, kindChanged);
         }
 
         // Every compact header includes this three-bit group. The kind-specific
@@ -302,8 +306,8 @@ namespace PurrNet
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void WriteIdentity(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next,
-            byte kind, bool changed)
+        private static bool WriteIdentity(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next,
+            byte kind, bool kindChanged)
         {
             var from = previous.identityRpc.GetValueOrDefault();
             var to = next.identityRpc.GetValueOrDefault();
@@ -314,8 +318,13 @@ namespace PurrNet
             uint child = next.moduleRpc.GetValueOrDefault().childId.value;
             uint oldChild = previous.moduleRpc.GetValueOrDefault().childId.value;
             if (kind == 1 && child != oldChild) mask |= 64UL;
+            if (mask == 0 && !kindChanged)
+            {
+                packer.WriteBit(false);
+                return false;
+            }
 
-            if (changed)
+            if (kindChanged)
                 packer.WriteBits(3UL | ((ulong)kind << 2) | (mask << 4), (byte)(10 + kind));
             else
                 packer.WriteBits(1UL | (mask << 2), (byte)(8 + kind));
@@ -331,16 +340,23 @@ namespace PurrNet
             WriteCall(packer, previous, next, mask >> 3);
             if ((mask & 64UL) != 0)
                 DeltaPackInteger.WriteDiff32NoFlag(PackingIntegers.ZigzagEncode((int)(child - oldChild)), packer);
+            return true;
         }
 
-        private static void WriteStatic(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next,
-            bool changed)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool WriteStatic(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next,
+            bool kindChanged)
         {
             uint from = previous.staticRpc.GetValueOrDefault().typeHash;
             uint to = next.staticRpc.GetValueOrDefault().typeHash;
             ulong mask = CallMask(previous, next) << 1;
             if (from != to) mask |= 1UL;
-            if (changed)
+            if (mask == 0 && !kindChanged)
+            {
+                packer.WriteBit(false);
+                return false;
+            }
+            if (kindChanged)
                 packer.WriteBits(3UL | (2UL << 2) | (mask << 4), 8);
             else
                 packer.WriteBits(1UL | (mask << 2), 6);
@@ -348,6 +364,7 @@ namespace PurrNet
             if ((mask & 1UL) != 0)
                 DeltaPackInteger.WriteDiff32NoFlag(PackingIntegers.ZigzagEncode((int)(to - from)), packer);
             WriteCall(packer, previous, next, mask >> 1);
+            return true;
         }
 
         // Keep the stream last on two- and three-parameter helpers. Stream-first
