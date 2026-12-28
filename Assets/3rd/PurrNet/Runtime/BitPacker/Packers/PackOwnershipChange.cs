@@ -65,7 +65,7 @@ namespace PurrNet.Packing
                     NetworkID previous = identities[i + runLength - 1];
                     NetworkID next = identities[i + runLength];
 
-                    if (!previous.scope.Equals(next.scope) || previous.scope.isBot != next.scope.isBot || next.id.value != previous.id.value + 1)
+                    if (!IsNext(previous, next))
                     {
                         break;
                     }
@@ -80,6 +80,10 @@ namespace PurrNet.Packing
                 i += runLength;
             }
         }
+
+        private static bool IsNext(NetworkID previous, NetworkID next) =>
+            previous.scope.Equals(next.scope) && previous.scope.isBot == next.scope.isBot &&
+            previous.id.value != ulong.MaxValue && next.id.value == previous.id.value + 1;
 
         private static bool ShouldUseRLE(DisposableList<NetworkID> identities)
         {
@@ -104,7 +108,7 @@ namespace PurrNet.Packing
                 {
                     NetworkID next = identities[i];
 
-                    if (!previous.scope.Equals(next.scope) || previous.scope.isBot != next.scope.isBot || next.id.value != previous.id.value + 1)
+                    if (!IsNext(previous, next))
                     {
                         break;
                     }
@@ -114,7 +118,7 @@ namespace PurrNet.Packing
                 }
             }
 
-            // RLE stores scope + stating ID + length per run
+            // RLE stores scope + starting ID + length per run
             // uncompressed size is just count
             return runs * 3 < count;
         }

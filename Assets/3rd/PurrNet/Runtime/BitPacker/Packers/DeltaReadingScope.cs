@@ -8,9 +8,11 @@ namespace PurrNet.Packing
         {
             if (!packer.ReadBit())
             {
+                // The destination can be another copy of the baseline's pool lease.
+                var copy = Packer.Copy(old);
                 if (IsDisposable<T>.value && newVal is IDisposable disposable)
                     disposable.Dispose();
-                newVal = Packer.Copy(old);
+                newVal = copy;
                 return false;
             }
             return true;
@@ -20,9 +22,10 @@ namespace PurrNet.Packing
         {
             if (!packer.ReadBit())
             {
+                var copy = Packer.Copy(old);
                 if (typeof(T).IsValueType || newVal != null)
                     newVal.Dispose();
-                newVal = Packer.Copy(old);
+                newVal = copy;
                 return false;
             }
             return true;

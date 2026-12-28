@@ -39,12 +39,13 @@ namespace PurrNet.Packing
 
         public static implicit operator CompressedFloat(int value) => new CompressedFloat(value);
 
-        public static implicit operator CompressedFloat(PackedInt value) => new CompressedFloat(value.value * PRECISION);
-        public static implicit operator PackedInt(CompressedFloat angle) => new PackedInt(Mathf.RoundToInt(angle.value / PRECISION));
+        // PackedInt already stores the quantized units. A float round-trip loses low bits above 2^24.
+        public static implicit operator CompressedFloat(PackedInt value) => new CompressedFloat(value.value);
+        public static implicit operator PackedInt(CompressedFloat angle) => angle.ToPackedInt();
 
         public PackedInt ToPackedInt()
         {
-            return Mathf.RoundToInt(value / PRECISION);
+            return rounded;
         }
 
         public bool Equals(CompressedFloat other)
@@ -59,7 +60,7 @@ namespace PurrNet.Packing
 
         public override int GetHashCode()
         {
-            return value.GetHashCode();
+            return rounded.GetHashCode();
         }
     }
 }

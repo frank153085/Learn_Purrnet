@@ -17,12 +17,11 @@ namespace PurrNet.Packing
 
             if (newCount > 0)
             {
-                DisposableList<T> oldItemsList = default;
+                using var oldItemsList = oldCount.value < 0 ? default : DisposableList<T>.Create(oldCount.value);
                 using var newItemsList = DisposableList<T>.Create(newCount.value);
 
                 if (oldCount.value >= 0)
                 {
-                    oldItemsList = DisposableList<T>.Create(oldCount.value);
                     foreach (var item in oldValue)
                         oldItemsList.Add(item);
                 }
@@ -32,7 +31,6 @@ namespace PurrNet.Packing
 
                 hasChanged = DeltaPacker<DisposableList<T>>.Write(packer, oldItemsList, newItemsList) || hasChanged;
 
-                oldItemsList.Dispose();
             }
 
             packer.WriteAt(start, hasChanged);
@@ -45,6 +43,7 @@ namespace PurrNet.Packing
 
         public static void ReadDisposableHashSetDelta<T>(BitPacker packer, DisposableHashSet<T> oldValue, ref DisposableHashSet<T> value)
         {
+            if (!value.isDisposed && value.set == oldValue.set) value = default;
             bool hasChanged = default;
             packer.Read(ref hasChanged);
 
@@ -101,6 +100,8 @@ namespace PurrNet.Packing
                 itemsList = DisposableList<T>.Create(newCount.value);
 
                 DeltaPacker<DisposableList<T>>.Read(packer, oldItemsList, ref itemsList);
+                if (itemsList.isDisposed || itemsList.Count != newCount.value)
+                    throw new System.Runtime.Serialization.SerializationException("Set delta counts do not match.");
 
                 for (int i = 0; i < itemsList.Count; i++)
                     value.Add(itemsList[i]);

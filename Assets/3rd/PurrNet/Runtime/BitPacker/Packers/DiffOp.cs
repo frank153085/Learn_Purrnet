@@ -170,6 +170,8 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void DeltaRead<T>(this BitPacker packer, DiffOp<T> old, ref DiffOp<T> newVal)
         {
+            if (!newVal.values.isDisposed && newVal.values.rawList == old.values.rawList)
+                newVal = default;
             if (!DeltaReadingScope.ContinueDisposable(packer, old, ref newVal))
                 return;
 

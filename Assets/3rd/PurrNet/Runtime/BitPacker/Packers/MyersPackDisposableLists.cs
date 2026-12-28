@@ -31,27 +31,28 @@ namespace PurrNet.Packing
             }
             else changes = MyersDiff.Diff(old.rawList, value.rawList);
 
-            if (changes.Count > 0)
+            try
             {
-                int count = changes.Count;
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < changes.Count; i++)
                     scope.Write<DiffOp<T>>(changes[i]);
+
+                scope.Write(DiffOp<T>.FinalOperation());
+                return scope.Complete();
             }
-
-            scope.Write(DiffOp<T>.FinalOperation());
-
-            var result = scope.Complete();
-
-            for (int i = 0; i < changes.Count; i++)
-                changes[i].values.Dispose();
-            changes.Dispose();
-
-            return result;
+            finally
+            {
+                for (int i = 0; i < changes.Count; i++)
+                    changes[i].Dispose();
+                changes.Dispose();
+            }
         }
 
         [UsedByIL]
         public static void ReadDisposableDeltaList<T>(BitPacker packer, DisposableList<T> old, ref DisposableList<T> value)
         {
+            // The caller may have assigned the baseline struct to the destination.
+            // It is still owned by the history, even when the delta clears the list.
+            if (!value.isDisposed && old.rawList == value.rawList) value = default;
             if (!DeltaReadingScope.ContinueDisposable(packer, old, ref value))
                 return;
 
@@ -64,7 +65,7 @@ namespace PurrNet.Packing
             var changes = DisposableList<DiffOp<T>>.Create();
             try
             {
-                long length = old.isDisposed ? (value.isDisposed ? 0 : value.Count) : old.Count;
+                long length = old.isDisposed ? 0 : old.Count;
                 int peak = DeserializationLimits.ValidateCollectionLength<T>(length);
                 long offset = 0;
                 long decodedValues = 0;
@@ -96,19 +97,12 @@ namespace PurrNet.Packing
                 }
 
                 if (value.isDisposed)
-                {
                     value = DisposableList<T>.Create(peak);
-                }
-                else if (!old.isDisposed && (old.rawList == value.rawList || value.rawList.Capacity < peak))
-                {
-                    if (old.rawList != value.rawList)
-                        value.Dispose();
-                    value = DisposableList<T>.Create(peak);
-                }
+                else
+                    value.Clear();
 
                 if (!old.isDisposed)
                 {
-                    value.Clear();
                     if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
                     {
                         for (int i = 0; i < old.Count; i++)

@@ -286,7 +286,8 @@ namespace PurrNet.Packing
         /// <returns>true if half1 and half2 are equal; otherwise, false.</returns>
         public static bool operator ==(Half half1, Half half2)
         {
-            return (!IsNaN(half1) && (half1.Value == half2.Value));
+            // Numerical equality coalesces signed zero. Serialization uses rawValue.
+            return half1.Value == half2.Value ? !IsNaN(half1) : ((half1.Value | half2.Value) & 0x7fff) == 0;
         }
 
         /// <summary>
@@ -297,7 +298,7 @@ namespace PurrNet.Packing
         /// <returns>true if half1 and half2 are not equal; otherwise, false.</returns>
         public static bool operator !=(Half half1, Half half2)
         {
-            return half1.Value != half2.Value;
+            return !(half1 == half2);
         }
 
         /// <summary>
@@ -681,17 +682,7 @@ namespace PurrNet.Packing
         /// <returns>true if value is a System.Half and equal to this instance; otherwise, false.</returns>
         public override bool Equals(object obj)
         {
-            bool result = false;
-            if (obj is Half)
-            {
-                Half half = (Half)obj;
-                if ((half == this) || (IsNaN(half) && IsNaN(this)))
-                {
-                    result = true;
-                }
-            }
-
-            return result;
+            return obj is Half other && Equals(other);
         }
 
         /// <summary>
@@ -700,7 +691,8 @@ namespace PurrNet.Packing
         /// <returns>A 32-bit signed integer hash code.</returns>
         public override int GetHashCode()
         {
-            return Value.GetHashCode();
+            if ((Value & 0x7fff) == 0) return 0;
+            return IsNaN(this) ? NaN.Value.GetHashCode() : Value.GetHashCode();
         }
 
         /// <summary>

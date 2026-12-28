@@ -177,27 +177,14 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static bool WriteDeltaDArray<T>(this BitPacker packer, DisposableArray<T> value, DisposableArray<T> newValue)
         {
-            using var old = value.isDisposed ? default : DisposableList<T>.Create(value);
-            using var @new = newValue.isDisposed ? default : DisposableList<T>.Create(newValue);
-
-            return DeltaPacker<DisposableList<T>>.Write(packer, old, @new);
+            return PackDisposableArrays.WriteDisposableArrayDelta(packer, value, newValue);
         }
 
         [UsedByIL]
         public static void ReadDeltaDArray<T>(this BitPacker packer, ref DisposableArray<T> value,
             ref DisposableArray<T> newValue)
         {
-            using var old = value.isDisposed ? default : DisposableList<T>.Create(value);
-            var @new = newValue.isDisposed ? default : DisposableList<T>.Create(newValue);
-
-            DeltaPacker<DisposableList<T>>.Read(packer, old, ref @new);
-
-            value.Dispose();
-
-            if (!@new.isDisposed)
-                value = DisposableArray<T>.Create(@new);
-
-            @new.Dispose();
+            PackDisposableArrays.ReadDisposablArrayDelta(packer, value, ref newValue);
         }
 
         [UsedByIL]
@@ -273,11 +260,20 @@ namespace PurrNet.Packing
             DeserializationLimits.ValidateCollectionLength<T>(length);
             value = DisposableHashSet<T>.Create(DeserializationLimits.ClampCapacity(packer, (int)length));
 
-            for (int i = 0; i < length; i++)
+            try
             {
-                T item = default;
-                Packer<T>.Read(packer, ref item);
-                value.Add(item);
+                for (int i = 0; i < length; i++)
+                {
+                    T item = default;
+                    Packer<T>.Read(packer, ref item);
+                    value.Add(item);
+                }
+            }
+            catch
+            {
+                value.Dispose();
+                value = default;
+                throw;
             }
         }
 
@@ -363,12 +359,17 @@ namespace PurrNet.Packing
                 value = new Stack<T>(DeserializationLimits.ClampCapacity(packer, (int)length));
             else value.Clear();
 
+            // Stack enumeration writes the top first. Push in reverse without
+            // changing the order seen on the wire by existing peers.
+            using var topFirst = DisposableList<T>.Create(DeserializationLimits.ClampCapacity(packer, (int)length));
             for (int i = 0; i < length; i++)
             {
                 T item = default;
                 Packer<T>.Read(packer, ref item);
-                value.Push(item);
+                topFirst.Add(item);
             }
+            for (int i = topFirst.Count - 1; i >= 0; --i)
+                value.Push(topFirst[i]);
         }
 
         private static void WriteDictionary<K, V>(BitPacker packer, Dictionary<K, V> value)
@@ -458,7 +459,10 @@ namespace PurrNet.Packing
             bool areEqual = packer.ReadBit();
 
             if (!areEqual)
+            {
+                if (ReferenceEquals(oldvalue, value)) value = null;
                 ReadArray(packer, ref value);
+            }
             else value = Packer.Copy(oldvalue);
         }
 
@@ -467,7 +471,10 @@ namespace PurrNet.Packing
             bool areEqual = packer.ReadBit();
 
             if (!areEqual)
+            {
+                if (ReferenceEquals(oldvalue, value)) value = null;
                 ReadList(packer, ref value);
+            }
             else value = Packer.Copy(oldvalue);
         }
 

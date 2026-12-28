@@ -163,6 +163,10 @@ namespace PurrNet.Packing
             }
 
             byte bitCount = (byte)(64 - CountLeadingZeroBits(value));
+            // Keep the legacy prefix width. At a power of two the largest length
+            // itself cannot fit, and writing it would shift the following field.
+            if (bitCount > maxBitCount || bitCount >= (1 << prefixBits))
+                throw new System.ArgumentOutOfRangeException(nameof(value), "Payload length does not fit the prefix.");
             int totalBits = prefixBits + bitCount;
             if (totalBits <= 64)
             {
@@ -206,7 +210,13 @@ namespace PurrNet.Packing
                 }
             }
 
-            byte bc = (byte)packer.ReadBits(prefixBits);
+            // Check the complete record before consuming a partial prefix.
+            packer.EnsureReadableBits(packer.positionInBits, prefixBits);
+            byte bc = (byte)packer.PeekBitsWithoutChecks(prefixBits);
+            if (bc > maxBitCount || bc > 64)
+                throw new System.Runtime.Serialization.SerializationException("Invalid prefixed integer length.");
+            packer.EnsureReadableBits(packer.positionInBits, prefixBits + bc);
+            packer.SkipBitsWithoutChecks(prefixBits);
             value = bc == 0 ? 0UL : packer.ReadBits(bc);
         }
 

@@ -17,7 +17,9 @@ namespace PurrNet.Packing
             }
 
             int strLen = value.Length;
-            packer.EnsureBitsExist(checked(33 + (strLen << 3)));
+            if (strLen > MAX_STRING_LENGTH)
+                throw new ArgumentOutOfRangeException(nameof(value), $"A packed string cannot exceed {MAX_STRING_LENGTH} characters.");
+            packer.EnsureBitsExist(33 + (strLen << 3));
 
             // Null flag (1 bit = 1) + 32-bit length in a single write
             packer.WriteBitsWithoutChecks(1UL | ((ulong)(uint)strLen << 1), 33);
@@ -55,6 +57,17 @@ namespace PurrNet.Packing
 
         [UsedByIL]
         public static void Read(this BitPacker packer, ref string value)
+        {
+            int start = packer.positionInBits;
+            try { ReadStringCore(ref value, packer); }
+            catch
+            {
+                packer.SetBitPosition(start);
+                throw;
+            }
+        }
+
+        private static void ReadStringCore(ref string value, BitPacker packer)
         {
             if (!packer.ReadBit())
             {

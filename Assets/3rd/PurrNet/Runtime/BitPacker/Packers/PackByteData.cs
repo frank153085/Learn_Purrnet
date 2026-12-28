@@ -50,20 +50,13 @@ namespace PurrNet.Packing
             Packer<Size>.Read(packer, ref length);
             int byteLength = DeserializationLimits.ValidateByteLength(packer, length.value);
 
-            if (data == null)
-                data = BitPackerPool.Get();
-            else data.ResetPositionAndMode(false);
-
-            var dest = data.GetSpan(byteLength);
-            packer.ReadBytes(dest);
-            data.AdvanceBytes(byteLength);
-            data.ResetPositionAndMode(true);
+            data = ReadPayload(byteLength, packer, data);
         }
 
         [UsedByIL]
         public static void Write(this BitPacker packer, BitPackerWithLength data)
         {
-            Write(packer, data.packer.ToByteData());
+            Write(packer, data.packer);
         }
 
         [UsedByIL]
@@ -73,13 +66,30 @@ namespace PurrNet.Packing
             Packer<Size>.Read(packer, ref length);
             int byteLength = DeserializationLimits.ValidateByteLength(packer, length.value);
 
-            var dataPacker = BitPackerPool.Get();
-            var span = dataPacker.GetSpan(byteLength);
-            packer.ReadBytes(span);
-            dataPacker.AdvanceBytes(byteLength);
-            dataPacker.ResetPositionAndMode(true);
+            data = new BitPackerWithLength(byteLength, ReadPayload(byteLength, packer, data.packer));
+        }
 
-            data = new BitPackerWithLength(length, dataPacker);
+        private static BitPacker ReadPayload(int byteLength, BitPacker source, BitPacker previous)
+        {
+            // A wrapper borrows its storage. Never reset the input or overwrite an
+            // external byte array when replacing the destination.
+            bool reuse = previous != null && !previous.isWrapper && previous != source;
+            var result = reuse ? previous : BitPackerPool.Get();
+            try
+            {
+                if (reuse) result.ResetPositionAndMode(false);
+                source.ReadBytes(result.GetSpan(byteLength));
+                result.AdvanceBytes(byteLength);
+                result.ResetPositionAndMode(true);
+            }
+            catch
+            {
+                if (!reuse) result.Dispose();
+                throw;
+            }
+
+            if (!reuse && previous != source) previous?.Dispose();
+            return result;
         }
 
         [UsedByIL]

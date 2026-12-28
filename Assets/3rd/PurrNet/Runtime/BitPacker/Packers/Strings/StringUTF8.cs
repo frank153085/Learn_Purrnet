@@ -42,7 +42,7 @@ namespace PurrNet
 
         public override int GetHashCode()
         {
-            return value.GetHashCode();
+            return value?.GetHashCode() ?? 0;
         }
 
         public static implicit operator string(StringUTF8 value)

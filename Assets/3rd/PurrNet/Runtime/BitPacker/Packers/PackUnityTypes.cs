@@ -420,13 +420,15 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void Read(this BitPacker packer, ref BoundsInt value)
         {
-            Vector3Int center = default;
+            // Older writers send the floating-point center, including half units
+            // for odd sizes. The BoundsInt constructor takes the corner instead.
+            Vector3 center = default;
             Vector3Int size = default;
 
             packer.Read(ref center);
             packer.Read(ref size);
 
-            value = new BoundsInt(center, size);
+            value = new BoundsInt(Vector3Int.RoundToInt(center - (Vector3)size * 0.5f), size);
         }
 
 

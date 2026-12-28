@@ -396,15 +396,14 @@ namespace PurrNet.Packing
         {
             bool isNetworkAsset = Packer<bool>.Read(packer);
 
-            var manager = NetworkManager.main;
-            if (isNetworkAsset && manager)
-            {
-                var id = Packer<NetworkAssetID>.Read(packer);
-                value = manager.networkAssetResolver.TryGetAsset(id, out var asset) && asset is T cast ? cast : default;
-                return true;
-            }
+            if (!isNetworkAsset) return false;
 
-            return false;
+            // The marker determines the format even when the local resolver is unavailable.
+            var id = Packer<NetworkAssetID>.Read(packer);
+            var manager = NetworkManager.main;
+            value = manager && manager.networkAssetResolver.TryGetAsset(id, out var asset) && asset is T cast
+                ? cast : default;
+            return true;
         }
 
         public static void WriteAsExactType<T>(BitPacker packer, Type type, T value)

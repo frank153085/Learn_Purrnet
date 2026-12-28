@@ -9,6 +9,10 @@ namespace PurrNet.Packing
         [UsedImplicitly]
         public static Allocator ReadAllocator { get; set; } = Allocator.Persistent;
 
+        // Compare list headers, not their contents or the data pointers of empty lists.
+        internal static unsafe bool SharesStorage<T>(NativeList<T> a, NativeList<T> b) where T : unmanaged =>
+            a.IsCreated && b.IsCreated && a.GetUnsafeList() == b.GetUnsafeList();
+
         /// <summary>Fast copy for PurrCopy; uses NativeArray.Copy instead of packer round-trip.</summary>
         [UsedByIL]
         public static NativeArray<T> CopyNativeArray<T>(in NativeArray<T> value) where T : unmanaged
@@ -103,20 +107,22 @@ namespace PurrNet.Packing
             {
                 MyersPackNativeLists.ReadNativeListDelta(packer, oldList, ref resultList);
 
+                if (value.IsCreated && value.Equals(old))
+                    value = default;
+
                 if (value.IsCreated && value.Length != (resultList.IsCreated ? resultList.Length : 0))
                 {
                     value.Dispose();
                     value = default;
                 }
-                if (!resultList.IsCreated)
-                    return;
-                int len = resultList.Length;
-                if (len == 0)
+                // The legacy array delta format treats empty and uncreated as the same state.
+                if (!resultList.IsCreated || resultList.Length == 0)
                 {
                     if (value.IsCreated) value.Dispose();
                     value = default;
                     return;
                 }
+                int len = resultList.Length;
                 if (!value.IsCreated)
                     value = new NativeArray<T>(len, ReadAllocator);
                 for (int i = 0; i < len; i++)

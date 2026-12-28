@@ -93,31 +93,18 @@ namespace PurrNet
 
         static Transform WalkThePath(Transform parent, DisposableList<int> inversedPath)
         {
-            try
+            if (inversedPath.rawList == null) return parent;
+            for (int i = inversedPath.Count - 1; i >= 0; i--)
             {
-                if (inversedPath.rawList == null || inversedPath.Count == 0)
-                    return parent;
-
-                int len = inversedPath.Count;
-                for (var i = len - 1; i >= 0; i--)
+                int index = inversedPath[i];
+                if ((uint)index >= (uint)parent.childCount)
                 {
-                    var siblingIndex = inversedPath[i];
-
-                    if (parent.childCount <= siblingIndex)
-                    {
-                        PurrLogger.LogWarning($"Parent {parent} doesn't have child with index {siblingIndex}");
-                        break;
-                    }
-
-                    parent = parent.GetChild(siblingIndex);
+                    PurrLogger.LogWarning($"Parent {parent} doesn't have child with index {index}");
+                    return null;
                 }
-
-                return parent;
+                parent = parent.GetChild(index);
             }
-            catch
-            {
-                return null;
-            }
+            return parent;
         }
 
         [UsedByIL]
@@ -196,11 +183,10 @@ namespace PurrNet
         [UsedByIL]
         public static void ReadTransform(this BitPacker packer, ref Transform trs)
         {
+            // Failed lookups must not leave the previous packet's target in place.
+            trs = null;
             if (!packer.ReadBit())
-            {
-                trs = null;
                 return;
-            }
             var isSpawned = packer.ReadBit();
 
             if (!isSpawned)
@@ -223,7 +209,8 @@ namespace PurrNet
                 }
 
                 var prefabId = Packer<PrefabID>.Read(packer);
-                if (NetworkManager.main && NetworkManager.main.prefabResolver.TryGetPrefabData(prefabId, out var prefabData))
+                if (NetworkManager.main && NetworkManager.main.prefabResolver.TryGetPrefabData(prefabId, out var prefabData)
+                    && prefabData.prefab)
                     trs = prefabData.prefab.transform;
                 return;
             }
@@ -247,7 +234,7 @@ namespace PurrNet
                 }
 
                 if (!networkManager.TryGetModule<HierarchyFactory>(networkManager.isServer, out var module) ||
-                    !module.TryGetIdentity(sceneId, id, out var result))
+                    !module.TryGetIdentity(sceneId, id, out var result) || !result)
                 {
                     trs = null;
                     return;

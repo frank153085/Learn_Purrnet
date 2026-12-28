@@ -1,0 +1,132 @@
+// Copied into Assets/Editor of two isolated projects. No generated registrations in game builds.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using PurrNet;
+using PurrNet.Packing;
+using PurrNet.Transports;
+using UnityEngine;
+using Half = PurrNet.Packing.Half;
+
+public static class CrossCodec
+{
+    static readonly SortedDictionary<string, string> Rows = new(StringComparer.Ordinal);
+    static Dictionary<string, string> input;
+
+    static string Arg(string name)
+    {
+        var args = Environment.GetCommandLineArgs();
+        int i = Array.IndexOf(args, name);
+        return i < 0 ? null : args[i + 1];
+    }
+
+    public static void Run()
+    {
+        NetworkManager.LoadOrGenerateHashes();
+        PackCollections.RegisterList<int>();
+        PackCollections.RegisterArray<int>();
+        PackCollections.RegisterNullable<int>();
+        PackCollections.RegisterDictionary<int, string>();
+        var read = Arg("-readSamples");
+        if (read != null)
+            input = File.ReadLines(read).Select(s => s.Split('\t')).ToDictionary(v => v[0], v => v[1]);
+        Rows.Clear();
+        Cases();
+        if (input != null && input.Count != Rows.Count) throw new InvalidDataException("Extra samples");
+        File.WriteAllLines(Arg("-writeSamples"), Rows.Select(r => r.Key + "\t" + r.Value), new UTF8Encoding(false));
+        Debug.Log("CROSS CODEC PASS " + Rows.Count);
+    }
+
+    static void Cases()
+    {
+        Sequence("i32", 0, -1, 1, -127, 128, int.MaxValue, int.MinValue, 0);
+        Sequence("u32", 0u, 1u, 127u, 128u, uint.MaxValue, 0u);
+        Sequence("i64", 0L, -1L, long.MinValue, long.MaxValue, 0L);
+        Sequence("u64", 0UL, 1UL, 1UL << 63, ulong.MaxValue, 0UL);
+        Sequence<PackedInt>("packed-i", 0, -63, 64, -8192, int.MaxValue, int.MinValue);
+        Sequence<PackedUInt>("packed-u", 0u, 127u, 128u, 16384u, uint.MaxValue);
+        Sequence("single", 0f, -0f, -1f, 0.25f, float.Epsilon, float.MinValue, float.MaxValue);
+        Sequence("double", 0d, -1d, 0.125d, double.MinValue, double.MaxValue);
+        Sequence("half", new Half(0f), new Half(-1f), new Half(1f / 1024), new Half(65504f));
+        Sequence<NormalizedFloat>("normalized", 0f, -1f, .25f, 1f, 0f);
+        Sequence<CompressedFloat>("compressed", 0f, -.001f, 10.125f, -1000f);
+        Sequence("vec2", Vector2.zero, new Vector2(1.5f, -.25f), Vector2.zero);
+        var p = new Vector3(-7.25f, 0f, .125f);
+        Sequence("vec3", Vector3.zero, p, Vector3.one);
+        Sequence<HalfVector3>("half-vec", Vector3.zero, p, Vector3.one);
+        var q = new Quaternion(.5f, -.5f, .5f, -.5f);
+        Sequence("quat", Quaternion.identity, q, Quaternion.identity);
+        Sequence<PackedQuaternion>("packed-quat", Quaternion.identity, q, new Quaternion(-1f, 0, 0, 0));
+        Sequence<HalfQuaternion>("half-quat", Quaternion.identity, q, Quaternion.identity);
+        Sequence<int?>("nullable", null, 0, -7, null);
+        Sequence("string", null, "", "abc", "éñÿ", new string('ä', 300), null);
+        // The legacy string codec keeps one byte per UTF-16 code unit.
+        Pair("string-legacy", "", "猫🐾 e\u0301", (a,b) => new string(a.Select(c => (char)(byte)c).ToArray()) == b);
+        Sequence<StringUTF8>("utf8", "", "猫🐾 e\u0301", new string('界', 200), "𠀋");
+        var old = new[] { 1, 2, 3, 4, 5 };
+        var next = new[] { 2, 3, 7, 5, 1 };
+        Pair("array", old, next, EqualItems);
+        Pair("array-empty", old, Array.Empty<int>(), EqualItems);
+        Pair<int[]>("array-null", null, next, EqualItems);
+        Pair("list", old.ToList(), next.ToList(), EqualItems);
+        Pair("list-empty", old.ToList(), new List<int>(), EqualItems);
+        Pair<List<int>>("list-null", old.ToList(), null, EqualItems);
+        Pair("dict", new Dictionary<int, string> { [1] = "é", [4] = "" },
+            new Dictionary<int, string> { [4] = "ñ", [7] = "abc" },
+            (a,b) => a.OrderBy(k => k.Key).SequenceEqual(b.OrderBy(k => k.Key)));
+        Pair("slice", ByteData.empty, new ByteData(new byte[] { 9, 0, 255, 2, 10 }, 1, 3),
+            (a,b) => a.span.SequenceEqual(b.span));
+        Pair<NetworkIdentity>("missing-identity", null, null);
+    }
+
+    static bool EqualItems(IEnumerable<int> a, IEnumerable<int> b) =>
+        ReferenceEquals(a,b) || a != null && b != null && a.SequenceEqual(b);
+
+    static void Sequence<T>(string name, params T[] values)
+    {
+        for (int i = 1; i < values.Length; i++) Pair(name + "/" + i, values[i-1], values[i]);
+    }
+
+    static void Pair<T>(string name, T from, T to, Func<T,T,bool> same = null)
+    {
+        if (!Packer<T>.HasPacker()) throw new InvalidDataException("Missing packer " + name);
+        Check("full", false, to);
+        Check("change", true, to);
+        Check("unchanged", true, from);
+
+        void Check(string suffix, bool delta, T expected)
+        {
+            var key = name + "/" + suffix;
+            using var writer = BitPackerPool.Get();
+            Array.Clear(writer.buffer, 0, writer.buffer.Length);
+            if (delta) DeltaPacker<T>.Write(writer, from, expected);
+            else Packer<T>.Write(writer, expected);
+            int bits = writer.positionInBits;
+            if (bits <= 0) throw new InvalidDataException("Empty sample " + key);
+            var bytes = writer.AsSegment().ToArray();
+            if ((bits & 7) != 0) bytes[bytes.Length-1] &= (byte)((1 << (bits & 7)) - 1);
+            string value = bits + ":" + Convert.ToBase64String(bytes);
+            Rows.Add(key, value);
+            if (input != null)
+            {
+                if (!input.TryGetValue(key, out var external) || value != external)
+                    throw new InvalidDataException("Wire mismatch " + key);
+                bytes = Convert.FromBase64String(external.Split(':')[1]);
+            }
+            using var reader = BitPackerPool.Get(bytes);
+            T decoded = default;
+            if (delta) DeltaPacker<T>.Read(reader, from, ref decoded);
+            else Packer<T>.Read(reader, ref decoded);
+            // Generated UTF8 deltas encode the nested string in the legacy format.
+            // Full UTF8 and unchanged values must preserve the complete text.
+            var equal = same ?? EqualityComparer<T>.Default.Equals;
+            bool matches = suffix == "change" && expected is StringUTF8 utf8 && decoded is StringUTF8 result
+                ? result.value == new string(utf8.value.Select(c => (char)(byte)c).ToArray())
+                : equal(expected, decoded);
+            if (reader.positionInBits != bits || !matches)
+                throw new InvalidDataException($"Decode mismatch {key}, {reader.positionInBits}/{bits} bits: {expected} -> {decoded}");
+        }
+    }
+}

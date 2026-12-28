@@ -35,47 +35,48 @@ namespace PurrNet.Packing
             var trace = DisposableList<DisposableArray<int>>.Create(max + 1);
             var v = DisposableArray<int>.Create(size);
 
-            // Forward search
-            for (int d = 0; d <= max; d++)
+            try
             {
-                trace.Add(DisposableArray<int>.Create(v));
-
-                for (int k = -d; k <= d; k += 2)
+                // Forward search
+                for (int d = 0; d <= max; d++)
                 {
-                    int kIndex = k + max;
-                    int x;
-                    if (k == -d || (k != d && v[kIndex - 1] < v[kIndex + 1]))
-                        x = v[kIndex + 1];   // down
-                    else
-                        x = v[kIndex - 1] + 1; // right
+                    trace.Add(DisposableArray<int>.Create(v));
 
-                    int y = x - k;
-                    // follow diagonal (the "snake")
-                    while (x < n && y < m && PurrEquality<T>.Equals(a[x], b[y]))
+                    for (int k = -d; k <= d; k += 2)
                     {
-                        x++;
-                        y++;
-                    }
+                        int kIndex = k + max;
+                        int x;
+                        if (k == -d || (k != d && v[kIndex - 1] < v[kIndex + 1]))
+                            x = v[kIndex + 1];   // down
+                        else
+                            x = v[kIndex - 1] + 1; // right
 
-                    v[kIndex] = x;
+                        int y = x - k;
+                        // follow diagonal (the "snake")
+                        while (x < n && y < m && PurrEquality<T>.Equals(a[x], b[y]))
+                        {
+                            x++;
+                            y++;
+                        }
 
-                    if (x >= n && y >= m)
-                    {
-                        var res = Backtrack(a, b, trace, d, max);
-                        v.Dispose();
-                        for (var i = 0; i < trace.Count; i++)
-                            trace[i].Dispose();
-                        trace.Dispose();
-                        return res;
+                        v[kIndex] = x;
+
+                        if (x >= n && y >= m)
+                        {
+                            return Backtrack(a, b, trace, d, max);
+                        }
                     }
                 }
-            }
 
-            v.Dispose();
-            for (var i = 0; i < trace.Count; i++)
-                trace[i].Dispose();
-            trace.Dispose();
-            return DisposableList<DiffOp<T>>.Create();
+                return DisposableList<DiffOp<T>>.Create();
+            }
+            finally
+            {
+                v.Dispose();
+                for (var i = 0; i < trace.Count; i++)
+                    trace[i].Dispose();
+                trace.Dispose();
+            }
         }
 
         private static DisposableList<DiffOp<T>> Backtrack<T>(

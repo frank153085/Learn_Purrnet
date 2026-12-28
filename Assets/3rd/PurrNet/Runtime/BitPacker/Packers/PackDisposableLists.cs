@@ -95,6 +95,7 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadDisposableDeltaList<T>(this BitPacker packer, DisposableList<T> old, ref DisposableList<T> value)
         {
+            if (!value.isDisposed && old.rawList == value.rawList) value = default;
             bool hasChanged = packer.ReadBits(1) == 1;
 
             if (!hasChanged)

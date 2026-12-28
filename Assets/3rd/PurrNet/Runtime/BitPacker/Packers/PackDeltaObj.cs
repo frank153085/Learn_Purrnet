@@ -43,9 +43,10 @@ namespace PurrNet.Packing
         {
             if (!packer.ReadBit())
             {
+                var copy = oldvalue == null ? null : Packer.Copy(oldvalue);
                 if (value is IDisposable disposable)
                     disposable.Dispose();
-                value = oldvalue == null ? null : Packer.Copy(oldvalue);
+                value = copy;
                 return;
             }
 
@@ -62,10 +63,18 @@ namespace PurrNet.Packing
                 var newType = Hasher.ResolveType(newHash);
                 var oldValueSanitized = oldType != newType ? null : oldvalue;
 
+                if (value != null && value.GetType() != newType)
+                {
+                    if (value is IDisposable disposable)
+                        disposable.Dispose();
+                    value = null;
+                }
                 DeltaPacker.Read(packer, newType, oldValueSanitized, ref value);
             }
             else
             {
+                if (value is IDisposable disposable)
+                    disposable.Dispose();
                 value = null;
             }
         }

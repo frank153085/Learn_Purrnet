@@ -64,18 +64,14 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadNativeListDelta<T>(BitPacker packer, NativeList<T> old, ref NativeList<T> value) where T : unmanaged
         {
+            if (PackNativeCollections.SharesStorage(old, value))
+                value = default;
+
             if (!packer.ReadBit())
             {
                 if (value.IsCreated)
                     value.Dispose();
-                if (old.IsCreated)
-                {
-                    value = new NativeList<T>(old.Length, PackNativeCollections.ReadAllocator);
-                    for (int i = 0; i < old.Length; i++)
-                        value.Add(old[i]);
-                }
-                else
-                    value = default;
+                value = PackNativeCollections.CopyNativeList(old);
                 return;
             }
 
@@ -91,17 +87,6 @@ namespace PurrNet.Packing
             DeserializationLimits.ValidateCollectionLength<T>(length);
             long offset = 0;
             long decodedValues = 0;
-
-            if (!value.IsCreated)
-                value = new NativeList<T>(0, PackNativeCollections.ReadAllocator);
-            else
-                value.Clear();
-
-            if (old.IsCreated)
-            {
-                for (int i = 0; i < old.Length; i++)
-                    value.Add(old[i]);
-            }
 
             var changes = new NativeList<DiffOpNative<T>>(8, Allocator.Temp);
             try
@@ -132,6 +117,12 @@ namespace PurrNet.Packing
                     }
                 }
 
+                if (!value.IsCreated)
+                    value = new NativeList<T>((int)length, PackNativeCollections.ReadAllocator);
+                else
+                    value.Clear();
+                if (old.IsCreated)
+                    value.AddRange(old.AsArray());
                 if (changes.Length > 0)
                     MyersDiffNative.Apply(value, changes);
             }

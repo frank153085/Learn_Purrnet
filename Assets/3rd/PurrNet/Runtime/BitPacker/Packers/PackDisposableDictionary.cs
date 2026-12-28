@@ -69,10 +69,13 @@ namespace PurrNet.Packing
             DisposableDictionary<TKey, TValue> a,
             DisposableDictionary<TKey, TValue> b)
         {
-            var valueEq = PurrEquality<TValue>.Default;
+            // Subsequent deltas use positional key and value lists. An order-only
+            // change must also reach the reader before those positions can be reused.
+            using var other = b.GetEnumerator();
             foreach (var pair in a)
             {
-                if (!b.TryGetValue(pair.Key, out var bVal) || !valueEq.Equals(pair.Value, bVal))
+                if (!other.MoveNext() || !PurrEquality<TKey>.Equals(pair.Key, other.Current.Key) ||
+                    !PurrEquality<TValue>.Equals(pair.Value, other.Current.Value))
                     return false;
             }
             return true;
@@ -112,17 +115,14 @@ namespace PurrNet.Packing
 
             if (newCount > 0)
             {
-                DisposableList<TKey> oldKeysList = default;
-                DisposableList<TValue> oldValuesList = default;
+                using var oldKeysList = oldCount.value < 0 ? default : DisposableList<TKey>.Create(oldCount.value);
+                using var oldValuesList = oldCount.value < 0 ? default : DisposableList<TValue>.Create(oldCount.value);
 
                 using var newKeysList = DisposableList<TKey>.Create(newCount.value);
                 using var newValuesList = DisposableList<TValue>.Create(newCount.value);
 
                 if (oldCount.value >= 0)
                 {
-                    oldKeysList = DisposableList<TKey>.Create(oldCount.value);
-                    oldValuesList = DisposableList<TValue>.Create(oldCount.value);
-
                     foreach (var (key, val) in old)
                     {
                         oldKeysList.Add(key);
@@ -137,12 +137,7 @@ namespace PurrNet.Packing
                 }
 
                 hasChanged = DeltaPacker<DisposableList<TKey>>.Write(packer, oldKeysList, newKeysList) || hasChanged;
-                //hasChanged = packer.WriteDisposableDeltaList(oldKeysList, newKeysList) || hasChanged;
                 hasChanged = DeltaPacker<DisposableList<TValue>>.Write(packer, oldValuesList, newValuesList) || hasChanged;
-                //hasChanged = packer.WriteDisposableDeltaList(oldValuesList, newValuesList) || hasChanged;
-
-                oldKeysList.Dispose();
-                oldValuesList.Dispose();
             }
 
             packer.WriteAt(start, hasChanged);
@@ -157,6 +152,7 @@ namespace PurrNet.Packing
             DisposableDictionary<TKey, TValue> oldvalue,
             ref DisposableDictionary<TKey, TValue> value)
         {
+            if (!value.isDisposed && value.dictionary == oldvalue.dictionary) value = default;
             bool hasChanged = default;
             packer.Read(ref hasChanged);
 
@@ -224,7 +220,8 @@ namespace PurrNet.Packing
 
                 DeltaPacker<DisposableList<TKey>>.Read(packer, oldKeysList, ref keysList);
                 DeltaPacker<DisposableList<TValue>>.Read(packer, oldValuesList, ref valuesList);
-                if (keysList.Count != valuesList.Count)
+                if (keysList.isDisposed || valuesList.isDisposed ||
+                    keysList.Count != newCount.value || valuesList.Count != newCount.value)
                     throw new System.Runtime.Serialization.SerializationException("Dictionary delta counts do not match.");
 
                 for (int i = 0; i < keysList.Count; i++)

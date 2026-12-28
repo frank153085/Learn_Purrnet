@@ -132,8 +132,16 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void DeltaRead<T>(this BitPacker packer, DiffOpNative<T> old, ref DiffOpNative<T> newVal) where T : unmanaged
         {
-            if (!DeltaReadingScope.ContinueDisposable(packer, old, ref newVal))
+            if (PackNativeCollections.SharesStorage(old.values, newVal.values))
+                newVal = default;
+            if (!packer.ReadBit())
+            {
+                // A bitwise copy of this unmanaged struct would share the list's disposal handle.
+                newVal.Dispose();
+                newVal = new DiffOpNative<T>(old.type, old.index, old.length,
+                    PackNativeCollections.CopyNativeList(old.values));
                 return;
+            }
 
             packer.ReadOperation<T>(ref newVal);
         }

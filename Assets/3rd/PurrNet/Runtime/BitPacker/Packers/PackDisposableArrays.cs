@@ -16,26 +16,29 @@ namespace PurrNet.Packing
             using var oldDisposableList = oldValue.isDisposed ? default : DisposableList<T>.Create(oldValue);
             DisposableList<T> newDisposableList = default;
 
-            DeltaPacker<DisposableList<T>>.Read(packer, oldDisposableList, ref newDisposableList);
-
-            if (newDisposableList.isDisposed)
+            try
             {
-                value.Dispose();
-                return;
+                DeltaPacker<DisposableList<T>>.Read(packer, oldDisposableList, ref newDisposableList);
+
+                if (!value.isDisposed && ReferenceEquals(value.array, oldValue.array))
+                    value = default;
+                if (newDisposableList.isDisposed)
+                {
+                    value.Dispose();
+                    return;
+                }
+
+                if (value.isDisposed)
+                    value = DisposableArray<T>.Create(newDisposableList);
+                else
+                {
+                    if (value.Count != newDisposableList.Count)
+                        value.Resize(newDisposableList.Count);
+
+                    newDisposableList.CopyTo(value.array, 0);
+                }
             }
-
-            if (value.isDisposed)
-            {
-                value = DisposableArray<T>.Create(newDisposableList);
-                newDisposableList.Dispose();
-                return;
-            }
-
-            if (value.Count != newDisposableList.Count)
-                value.Resize(newDisposableList.Count);
-
-            newDisposableList.CopyTo(value.array, 0);
-            newDisposableList.Dispose();
+            finally { newDisposableList.Dispose(); }
         }
     }
 }

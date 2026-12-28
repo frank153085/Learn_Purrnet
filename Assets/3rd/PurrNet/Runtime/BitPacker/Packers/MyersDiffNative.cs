@@ -65,29 +65,19 @@ namespace PurrNet.Packing
 
                         if (x >= n && y >= m)
                         {
-                            var res = Backtrack(a, b, trace, d, max, n, m, allocator);
-                            v.Dispose();
-                            for (int i = 0; i < trace.Length; i++)
-                                trace[i].Dispose();
-                            trace.Dispose();
-                            return res;
+                            return Backtrack(a, b, trace, d, max, n, m, allocator);
                         }
                     }
                 }
 
-                v.Dispose();
-                for (int i = 0; i < trace.Length; i++)
-                    trace[i].Dispose();
-                trace.Dispose();
                 return new NativeList<DiffOpNative<T>>(allocator);
             }
-            catch
+            finally
             {
                 v.Dispose();
                 for (int i = 0; i < trace.Length; i++)
                     trace[i].Dispose();
                 trace.Dispose();
-                throw;
             }
         }
 
@@ -267,24 +257,13 @@ namespace PurrNet.Packing
         static void InsertRange<T>(NativeList<T> list, int index, NativeList<T> values) where T : unmanaged
         {
             if (values.Length == 0) return;
-            // Use Persistent and dispose immediately to avoid Temp lifetime issues when list is Persistent
-            var temp = new NativeList<T>(list.Length + values.Length, Allocator.Persistent);
-            try
-            {
-                for (int i = 0; i < index; i++)
-                    temp.Add(list[i]);
-                for (int i = 0; i < values.Length; i++)
-                    temp.Add(values[i]);
-                for (int i = index; i < list.Length; i++)
-                    temp.Add(list[i]);
-                list.Clear();
-                for (int i = 0; i < temp.Length; i++)
-                    list.Add(temp[i]);
-            }
-            finally
-            {
-                temp.Dispose();
-            }
+            int count = values.Length;
+            int length = list.Length;
+            list.ResizeUninitialized(checked(length + count));
+            for (int i = length - 1; i >= index; --i)
+                list[i + count] = list[i];
+            for (int i = 0; i < count; ++i)
+                list[index + i] = values[i];
         }
     }
 }
