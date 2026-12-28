@@ -1,30 +1,53 @@
 ﻿#if UNITY_ANIMATION
 using System;
-using System.Collections.Generic;
 using JetBrains.Annotations;
-using PurrNet.Pooling;
 
 namespace PurrNet
 {
     public sealed partial class NetworkAnimator : ITick
     {
-        [NonSerialized] private ActionQueue _queue;
+        [NonSerialized] private AnimatorCommandQueue _queue;
 
-        readonly List<NetAnimatorRPC> _ikActions = new List<NetAnimatorRPC>();
-
-        readonly List<PlayerID> _reconcilePlayers = new List<PlayerID>();
+        [NonSerialized] private AnimatorIkState _ik = AnimatorIkState.Create();
 
         // set when a reconcile went out while the animator was disabled and thus
         // couldn't include animation state (Play/layer weights); once the animator
         // is active again a full reconcile is re-sent
         private bool _needsStateReconcile;
-        private bool _sendingActions;
+
+        private bool _wasController;
+
+        protected override void OnSpawned()
+        {
+            _wasController = IsController(_ownerAuth);
+        }
+
+        protected override void OnOwnerChanged(
+            PlayerID? oldOwner,
+            PlayerID? newOwner,
+            bool isSpawner,
+            bool asServer)
+        {
+            bool isControlling = IsController(_ownerAuth);
+
+            bool shouldReconcile = !isSpawner &&
+                ((hasConnectedOwner && isOwner && !asServer) || (asServer && isControlling));
+
+            if (shouldReconcile)
+                Reconcile();
+
+            if (_wasController != isControlling)
+            {
+                _wasController = isControlling;
+                if (_autoSyncParameters)
+                    _parameters.Capture(_animator);
+            }
+        }
 
         protected override void OnPoolReset()
         {
             // Outgoing actions intentionally survive until a flush or a non-controller tick.
-            _reconcilePlayers.Clear();
-            _ikActions.Clear();
+            _ik.Reset();
             _needsStateReconcile = false;
         }
 
@@ -49,8 +72,7 @@ namespace PurrNet
             }
 
             using var data = _parameters.Reconcile(_animator, false);
-            if (!_reconcilePlayers.Contains(target))
-                _reconcilePlayers.Add(target);
+            _ik.AddObserver(target);
             ReconcileState(target, data);
 
             if (_animator && !_animator.isActiveAndEnabled)
@@ -58,21 +80,17 @@ namespace PurrNet
         }
 
         protected override void OnObserverRemoved(PlayerID player) =>
-            _reconcilePlayers.Remove(player == localPlayer ? PlayerID.hostView : player);
+            _ik.RemoveObserver(player == localPlayer ? PlayerID.hostView : player);
 
         public void OnTick(float delta)
         {
             _parameters.ApplyPending(_animator);
             TryCatchUpStateReconcile();
 
-            if (!IsController(_ownerAuth))
-            {
-                if (_queue.hasActions)
-                    _queue.Clear();
-                return;
-            }
-
-            FlushImmediately();
+            if (IsController(_ownerAuth))
+                FlushImmediately();
+            else
+                _queue.Clear();
         }
 
         private void TryCatchUpStateReconcile()
@@ -108,15 +126,17 @@ namespace PurrNet
         /// <param name="isIk">Whether to reconcile the IK state or the regular state.</param>
         public void Reconcile(PlayerID target, bool isIk = false) => SendSnapshot(target, isIk);
 
-        private void SendSnapshot(PlayerID? target, bool isIk)
+        public void ReconcileAnimationTime() => SendSnapshot(null, false, timeOnly: true);
+
+        private void SendSnapshot(PlayerID? target, bool isIk, bool timeOnly = false)
         {
             if (!_animator || !IsController(_ownerAuth))
                 return;
 
-            if (!isIk && !_animator.isActiveAndEnabled)
+            if (!isIk && !timeOnly && !_animator.isActiveAndEnabled)
                 _needsStateReconcile = true;
 
-            using var data = _parameters.Reconcile(_animator, isIk);
+            using var data = timeOnly ? _parameters.ReconcileTime(_animator) : _parameters.Reconcile(_animator, isIk);
             if (target.HasValue)
             {
                 if (isServer) ReconcileState(target.Value, data);
@@ -129,23 +149,6 @@ namespace PurrNet
             }
         }
 
-        public void ReconcileAnimationTime()
-        {
-            if (!_animator || !IsController(_ownerAuth))
-                return;
-
-            using var data = _parameters.ReconcileTime(_animator);
-
-            if (isServer)
-            {
-                ApplyActionsOnObservers(data);
-            }
-            else
-            {
-                ForwardThroughServer(data);
-            }
-        }
-
         /// <summary>
         /// Send pending actions.
         /// (if auto sync enabled it gathers changed params first)
@@ -155,46 +158,30 @@ namespace PurrNet
             _parameters.ApplyPending(_animator);
 
             if (_autoSyncParameters)
-                _parameters.CheckForChanges(this);
-            SendDirtyActions();
-        }
-
-        private void SendDirtyActions()
-        {
-            if (_sendingActions || !_queue.hasActions)
+                _parameters.CheckForChanges(_animator, ref _queue);
+            if (!_queue.TryBeginSend(out var batch))
                 return;
 
-            // The RPC hook can enqueue actions or request a nested flush. Only consume
-            // actions present at entry, leaving later writes for the next batch.
-            using var batch = _queue.TakeBatch();
-            _sendingActions = true;
-            try
+            using (batch)
             {
-                if (isServer) ApplyActionsOnObservers(batch);
-                else ForwardThroughServer(batch);
-            }
-            finally
-            {
-                _sendingActions = false;
+                try
+                {
+                    if (isServer) ApplyActionsOnObservers(batch);
+                    else ForwardThroughServer(batch);
+                }
+                finally
+                {
+                    _queue.EndSend();
+                }
             }
         }
 
         private void OnAnimatorIK(int layerIndex)
         {
             if (IsController(_ownerAuth))
-            {
-                _ikActions.Clear();
-
-                for (var i = 0; i < _reconcilePlayers.Count; i++)
-                    Reconcile(_reconcilePlayers[i], true);
-                _reconcilePlayers.Clear();
-                return;
-            }
-
-            _reconcilePlayers.Clear();
-
-            for (var i = 0; i < _ikActions.Count; i++)
-                _ikActions[i].Apply(_animator);
+                _ik.Reconcile(this);
+            else
+                _ik.Apply(_animator);
         }
 
         [TargetRpc(compressionLevel: CompressionLevel.Fast)]
@@ -259,122 +246,9 @@ namespace PurrNet
                 if (!_parameters.PrepareIncoming(_animator, ref action))
                     continue;
 
-                bool isIk = action.type is
-                    NetAnimatorAction.SetIKPosition or NetAnimatorAction.SetIKRotation or
-                    NetAnimatorAction.SetIKHintPosition or NetAnimatorAction.SetLookAtPosition or
-                    NetAnimatorAction.SetBoneLocalRotation or NetAnimatorAction.SetIKHintPositionWeight or
-                    NetAnimatorAction.SetIKPositionWeight or NetAnimatorAction.SetIKRotationWeight or
-                    NetAnimatorAction.SetBodyPosition or NetAnimatorAction.SetBodyRotation or
-                    NetAnimatorAction.SetLookAtWeight;
-
-                if (isIk) SetIkState(action);
-                else action.Apply(_animator);
+                if (!_ik.Remember(action))
+                    action.Apply(_animator);
             }
-        }
-
-        private void SetIkState(in NetAnimatorRPC action)
-        {
-            // IK goals persist between callbacks, but each key needs only its latest value.
-            for (int i = 0; i < _ikActions.Count; ++i)
-            {
-                if (!ActionQueue.SameKey(_ikActions[i], action)) continue;
-                _ikActions.RemoveAt(i);
-                break;
-            }
-            _ikActions.Add(action);
-        }
-
-        [DontPack]
-        private struct ActionQueue
-        {
-            private DisposableList<NetAnimatorRPC> _actions;
-            private HashSet<(NetAnimatorAction type, int key)> _seen;
-
-            private void EnsureAllocated()
-            {
-                if (_actions.isDisposed)
-                    _actions = DisposableList<NetAnimatorRPC>.Create();
-            }
-
-            public bool hasActions => !_actions.isDisposed && _actions.Count > 0;
-
-            public void Append(in NetAnimatorRPC action)
-            {
-                EnsureAllocated();
-                _actions.Add(action);
-            }
-
-            public void ReplaceLastOrAppend(in NetAnimatorRPC action)
-            {
-                EnsureAllocated();
-                int last = _actions.Count - 1;
-                if (last >= 0 && SameKey(_actions[last], action))
-                    _actions[last] = action;
-                else
-                    _actions.Add(action);
-            }
-
-            public static bool SameKey(in NetAnimatorRPC a, in NetAnimatorRPC b)
-            {
-                if (a.type != b.type)
-                    return false;
-
-                return a.type switch
-                {
-                    NetAnimatorAction.SetBool => a._bool.nameHash == b._bool.nameHash,
-                    NetAnimatorAction.SetFloat => a._float.nameHash == b._float.nameHash,
-                    NetAnimatorAction.SetInteger => a._integer.nameHash == b._integer.nameHash,
-                    NetAnimatorAction.SetTrigger => a._trigger.nameHash == b._trigger.nameHash,
-                    NetAnimatorAction.ResetTrigger => a._resetTrigger.nameHash == b._resetTrigger.nameHash,
-                    NetAnimatorAction.SetLayerWeight => a._setLayerWeight.layerIndex.value == b._setLayerWeight.layerIndex.value,
-                    NetAnimatorAction.SetBoneLocalRotation => a._setBoneLocalRotation.bone == b._setBoneLocalRotation.bone,
-                    NetAnimatorAction.SetIKPosition => a._setIKPosition.goal == b._setIKPosition.goal,
-                    NetAnimatorAction.SetIKRotation => a._setIKRotation.goal == b._setIKRotation.goal,
-                    NetAnimatorAction.SetIKHintPosition => a._setIKHintPosition.hint == b._setIKHintPosition.hint,
-                    NetAnimatorAction.SetIKPositionWeight => a._setIKPositionWeight.goal == b._setIKPositionWeight.goal,
-                    NetAnimatorAction.SetIKRotationWeight => a._setIKRotationWeight.goal == b._setIKRotationWeight.goal,
-                    NetAnimatorAction.SetIKHintPositionWeight => a._setIKHintPositionWeight.hint == b._setIKHintPositionWeight.hint,
-                    _ => true
-                };
-            }
-
-            private void OptimizeBatch()
-            {
-                if (_actions.Count < 2) return;
-                _seen ??= new HashSet<(NetAnimatorAction, int)>();
-                _seen.Clear();
-                int write = _actions.Count;
-                for (int i = _actions.Count - 1; i >= 0; i--)
-                {
-                    var action = _actions[i];
-                    // Preserve last-occurrence order without repeatedly shifting the batch.
-                    int? key = action.type switch
-                    {
-                        NetAnimatorAction.SetBool => action._bool.nameHash,
-                        NetAnimatorAction.SetFloat => action._float.nameHash,
-                        NetAnimatorAction.SetInteger => action._integer.nameHash,
-                        NetAnimatorAction.SetTrigger => action._trigger.nameHash,
-                        NetAnimatorAction.SetLayerWeight => action._setLayerWeight.layerIndex.value,
-                        NetAnimatorAction.SetSpeed => 0,
-                        _ => null
-                    };
-                    if (key.HasValue && !_seen.Add((action.type, key.Value))) continue;
-                    if (--write != i) _actions[write] = action;
-                }
-                if (write > 0) _actions.list.RemoveRange(0, write);
-            }
-
-            public NetAnimatorActionBatch TakeBatch()
-            {
-                OptimizeBatch();
-                var batch = new NetAnimatorActionBatch { actions = _actions };
-                _actions = default;
-                return batch;
-            }
-
-            public void Clear() => _actions.Clear();
-
-            public void Dispose() => _actions.Dispose();
         }
     }
 }

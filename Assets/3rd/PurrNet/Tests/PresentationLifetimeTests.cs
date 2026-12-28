@@ -101,7 +101,8 @@ namespace PurrNet.Tests
         {
             var network = CreateAnimator();
             var execute = typeof(NetworkAnimator).GetMethod("ExecuteBatch", Private);
-            var active = (List<NetAnimatorRPC>)typeof(NetworkAnimator).GetField("_ikActions", Private).GetValue(network);
+            var ik = typeof(NetworkAnimator).GetField("_ik", Private).GetValue(network);
+            var active = (IReadOnlyList<NetAnimatorRPC>)typeof(AnimatorIkState).GetField("_goals", Private).GetValue(ik);
             using var updates = DisposableList<NetAnimatorRPC>.Create();
             for (int i = 0; i < 32; i++)
                 updates.Add(new NetAnimatorRPC(new SetIKPosition
@@ -115,8 +116,29 @@ namespace PurrNet.Tests
             Assert.AreEqual(2, active.Count);
             Assert.AreEqual(Vector3.up * 30, active[0]._setIKPosition.position);
             Assert.AreEqual(Vector3.up * 31, active[1]._setIKPosition.position);
+            Assert.AreEqual(AvatarIKGoal.LeftHand, active[0]._setIKPosition.goal);
+            Assert.AreEqual(AvatarIKGoal.RightHand, active[1]._setIKPosition.goal);
+
+            network.SetInteger(42, 17);
             network.ResetIdentity();
             Assert.IsEmpty(active);
+            Spawn(7300);
+
+            NetAnimatorRPC[] sent = null;
+            void Capture(RPCSignature signature, ref BitPacker payload)
+            {
+                if (signature.rpcName == "ApplyActionsOnObservers") sent = ReadBatch(payload);
+            }
+            RPCModule.onPreProcessRpc += Capture;
+            try
+            {
+                network.FlushImmediately();
+                Assert.AreEqual(1, sent.Length);
+                Assert.AreEqual(NetAnimatorAction.SetInteger, sent[0].type);
+                Assert.AreEqual(42, sent[0]._integer.nameHash);
+                Assert.AreEqual(17, sent[0]._integer.value);
+            }
+            finally { RPCModule.onPreProcessRpc -= Capture; }
         }
 
         [Test]

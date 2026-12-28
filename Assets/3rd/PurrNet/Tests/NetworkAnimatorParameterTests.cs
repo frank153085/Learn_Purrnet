@@ -72,6 +72,39 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void DisabledParametersSeparateLocalStateFromOutgoingCommands()
+        {
+            _animator.enabled = false;
+            var parameters = AnimatorParameterState.Create();
+            var queue = new AnimatorCommandQueue();
+            try
+            {
+                int flag = Animator.StringToHash("Flag");
+                int speed = Animator.StringToHash("Speed");
+                parameters.WriteBool(_animator, flag, true, false, ref queue);
+                Assert.IsFalse(queue.hasActions);
+                parameters.WriteFloat(_animator, speed, 3.5f, true, ref queue, .2f, .1f);
+                Assert.IsTrue(queue.TryBeginSend(out var batch));
+                using (batch)
+                {
+                    Assert.AreEqual(1, batch.actions.Count);
+                    Assert.AreEqual(NetAnimatorAction.SetFloat, batch.actions[0].type);
+                    Assert.AreEqual(3.5f, batch.actions[0]._float.value);
+                    queue.EndSend();
+                }
+
+                _animator.enabled = true;
+                parameters.ApplyPending(_animator);
+                Assert.IsTrue(_animator.GetBool(flag));
+                Assert.AreEqual(3.5f, _animator.GetFloat(speed));
+            }
+            finally
+            {
+                queue.Dispose();
+            }
+        }
+
+        [Test]
         public void DecodedActionsApplyTheSelectedValuesToTheAnimator()
         {
             NetworkManager.CallAllRegisters();

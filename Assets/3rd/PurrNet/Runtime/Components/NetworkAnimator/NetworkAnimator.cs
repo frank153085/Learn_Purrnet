@@ -31,7 +31,7 @@ namespace PurrNet
         [SerializeField] [Tooltip("Parameters names that should not be synced")]
         private List<string> _dontSyncParameters = new List<string>();
 
-        [NonSerialized] private ParameterState _parameters = ParameterState.Create();
+        [NonSerialized] private AnimatorParameterState _parameters = AnimatorParameterState.Create();
 
         /// <summary>
         /// If true the owner has authority over this animator, if no owner is set it is controlled by the server
@@ -58,7 +58,7 @@ namespace PurrNet
         /// <remarks>Use this when switching animators at runtime (e.g. after spawning, pooling, or model swap).</remarks>
         public void SetAnimator(Animator animator)
         {
-            if (_animator != animator) _ikActions.Clear();
+            if (_animator != animator) _ik.ClearGoals();
             _animator = animator;
             _avatarRoot = null;
             _parameters.Rebind(animator, _dontSyncParameters);
@@ -538,58 +538,30 @@ namespace PurrNet
 
         public int GetInteger(int nameHash) => _parameters.GetInteger(_animator, nameHash);
 
+        // Local exclusions are writable even by observers. Only the controller
+        // may change a synchronized parameter or enqueue its network command.
+        private bool CanWriteParameter(int hash, out bool sync)
+        {
+            sync = !_parameters.IsExcluded(hash);
+            return !sync || IsController(_ownerAuth);
+        }
+
         public void ResetTrigger(int nameHash)
         {
-            if (_parameters.IsExcluded(nameHash))
-            {
-                if (CanApplyParameters(_animator))
-                    _animator.ResetTrigger(nameHash);
-                else
-                    _parameters.QueuePendingTrigger(new NetAnimatorRPC(new ResetTrigger { nameHash = nameHash }));
-                return;
-            }
-
-            if (!IsController(_ownerAuth))
-                return;
-
-            var resetTrigger = _parameters.ResetTrigger(_animator, nameHash);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(resetTrigger));
+            if (CanWriteParameter(nameHash, out bool sync))
+                _parameters.WriteTrigger(_animator, nameHash, true, sync, ref _queue);
         }
 
         public void SetTrigger(int nameHash)
         {
-            if (_parameters.IsExcluded(nameHash))
-            {
-                if (CanApplyParameters(_animator))
-                    _animator.SetTrigger(nameHash);
-                else
-                    _parameters.QueuePendingTrigger(new NetAnimatorRPC(new SetTrigger { nameHash = nameHash }));
-                return;
-            }
-
-            if (!IsController(_ownerAuth))
-                return;
-
-            var trigger = _parameters.SetTrigger(_animator, nameHash);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(trigger));
+            if (CanWriteParameter(nameHash, out bool sync))
+                _parameters.WriteTrigger(_animator, nameHash, false, sync, ref _queue);
         }
 
         public void SetFloat(int nameHash, float value)
         {
-            if (_parameters.IsExcluded(nameHash))
-            {
-                if (CanApplyParameters(_animator))
-                    _animator.SetFloat(nameHash, value);
-                else
-                    _parameters.Defer(nameHash, value);
-                return;
-            }
-
-            if (!IsController(_ownerAuth))
-                return;
-
-            var setFloat = _parameters.SetFloat(_animator, nameHash, value);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFloat));
+            if (CanWriteParameter(nameHash, out bool sync))
+                _parameters.WriteFloat(_animator, nameHash, value, sync, ref _queue);
         }
 
         /// <summary>
@@ -600,56 +572,20 @@ namespace PurrNet
         /// </remarks>
         public void SetFloat(int nameHash, float value, float dampTime, float deltaTime)
         {
-            if (_parameters.IsExcluded(nameHash))
-            {
-                if (CanApplyParameters(_animator))
-                    _animator.SetFloat(nameHash, value, dampTime, deltaTime);
-                else
-                    _parameters.Defer(nameHash, value);
-                return;
-            }
-
-            if (!IsController(_ownerAuth))
-                return;
-
-            var setFloat = _parameters.SetFloat(_animator, nameHash, value, dampTime, deltaTime);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setFloat));
+            if (CanWriteParameter(nameHash, out bool sync))
+                _parameters.WriteFloat(_animator, nameHash, value, sync, ref _queue, dampTime, deltaTime);
         }
 
         public void SetBool(int nameHash, bool value)
         {
-            if (_parameters.IsExcluded(nameHash))
-            {
-                if (CanApplyParameters(_animator))
-                    _animator.SetBool(nameHash, value);
-                else
-                    _parameters.Defer(nameHash, value);
-                return;
-            }
-
-            if (!IsController(_ownerAuth))
-                return;
-
-            var setBool = _parameters.SetBool(_animator, nameHash, value);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setBool));
+            if (CanWriteParameter(nameHash, out bool sync))
+                _parameters.WriteBool(_animator, nameHash, value, sync, ref _queue);
         }
 
         public void SetInteger(int nameHash, int value)
         {
-            if (_parameters.IsExcluded(nameHash))
-            {
-                if (CanApplyParameters(_animator))
-                    _animator.SetInteger(nameHash, value);
-                else
-                    _parameters.Defer(nameHash, value);
-                return;
-            }
-
-            if (!IsController(_ownerAuth))
-                return;
-
-            var setInteger = _parameters.SetInteger(_animator, nameHash, value);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setInteger));
+            if (CanWriteParameter(nameHash, out bool sync))
+                _parameters.WriteInteger(_animator, nameHash, value, sync, ref _queue);
         }
 
         public void Play(string stateName, int layer)
@@ -927,8 +863,7 @@ namespace PurrNet
             if (!IsController(_ownerAuth))
                 return;
 
-            var setLayerWeight = _parameters.SetLayerWeight(_animator, layerIndex, weight);
-            _queue.ReplaceLastOrAppend(new NetAnimatorRPC(setLayerWeight));
+            _parameters.SetLayerWeight(_animator, layerIndex, weight, ref _queue);
         }
 
         public void WriteDefaultValues()

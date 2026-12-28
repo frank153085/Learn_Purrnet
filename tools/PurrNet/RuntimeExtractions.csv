@@ -4,3 +4,8 @@ Task,Source,RuntimeFile
 4.1,CoreModules/NetworkTransform/NetworkTransformModule.AdaptiveSend.cs,CoreModules/NetworkTransform/NTLastAdaptiveWrite.cs
 4.3,CoreModules/NetworkTransform/NetworkTransformModule.cs,CoreModules/NetworkTransform/NTPacketWriter.cs
 4.5,Components/NetworkBehaviour/NetworkTransform.cs,Components/NetworkBehaviour/NetworkTransformCodec.cs
+5.08,Components/NetworkAnimator/NetworkAnimatorReflection.cs,Components/NetworkAnimator/AnimatorParameterState.cs
+5.08,Components/NetworkAnimator/NetworkAnimator.cs,Components/NetworkAnimator/AnimatorCommandQueue.cs
+5.08,Components/NetworkAnimator/NetworkAnimator.cs,Components/NetworkAnimator/AnimatorIkState.cs
+5.10,BitPacker/BitPacker.cs,BitPacker/BitBuffer.cs
+5.11,Components/NetworkModule/SyncArray.cs,Components/NetworkModule/SyncDelivery.cs

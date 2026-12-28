@@ -55,6 +55,47 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void NestedFlushCannotConsumeNextBatchOrMutateTheSendingBatch()
+        {
+            var queue = new AnimatorCommandQueue();
+            try
+            {
+                queue.ReplaceLastOrAppend(new NetAnimatorRPC(new SetInteger { nameHash = 1, value = 11 }));
+                Assert.IsTrue(queue.TryBeginSend(out var current));
+                using (current)
+                {
+                    queue.ReplaceLastOrAppend(new NetAnimatorRPC(new SetInteger { nameHash = 1, value = 22 }));
+                    Assert.IsFalse(queue.TryBeginSend(out _));
+                    Assert.AreEqual(1, current.actions.Count);
+                    Assert.AreEqual(11, current.actions[0]._integer.value);
+                    queue.EndSend();
+                }
+                Assert.IsTrue(queue.TryBeginSend(out var next));
+                using (next)
+                {
+                    Assert.AreEqual(1, next.actions.Count);
+                    Assert.AreEqual(22, next.actions[0]._integer.value);
+                    queue.EndSend();
+                }
+                Assert.IsFalse(queue.TryBeginSend(out _));
+            }
+            finally
+            {
+                queue.Dispose();
+            }
+        }
+
+        [Test]
+        public void OnlyIkCommandsWaitForTheAnimatorCallback()
+        {
+            var ik = AnimatorIkState.Create();
+            Assert.IsFalse(ik.Remember(new NetAnimatorRPC(new SetSpeed { speed = 2f })));
+            Assert.IsTrue(ik.Remember(new NetAnimatorRPC(new SetIKPosition { goal = AvatarIKGoal.LeftFoot })));
+            Assert.IsTrue(ik.Remember(new NetAnimatorRPC(new SetBodyRotation { value = Quaternion.identity })));
+            Assert.IsTrue(ik.Remember(new NetAnimatorRPC(new SetBoneLocalRotation { bone = HumanBodyBones.Head })));
+        }
+
+        [Test]
         public void TargetedAndBroadcastSnapshotsShareOneCatchUpWhenTheAnimatorIsEnabled()
         {
             SpawnAnimator();
