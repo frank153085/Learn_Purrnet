@@ -135,6 +135,7 @@ namespace PurrNet.Tests
                 const string key = "server|game|project";
 
                 room.RememberAllocation(transport, first, key, info, cancelled: true);
+                room.RememberAllocation(transport, first, key, info, cancelled: false);
                 room.RememberAllocation(transport, second, "server|other|project", info, cancelled: true);
                 Assert.IsFalse(room.CanReuse(key));
                 Assert.IsNull(room.generation);

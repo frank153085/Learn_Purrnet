@@ -169,15 +169,68 @@ namespace PurrNet.Transports
             public int byteCount;
         }
 
+        readonly struct Fragment
+        {
+            public readonly uint messageId;
+            public readonly int totalLength;
+            public readonly ushort stride;
+            public readonly byte index;
+            public readonly byte count;
+            public readonly ByteData payload;
+
+            public Fragment(ByteData data)
+            {
+                int start = data.offset;
+                messageId = ReadUInt32(data.data, start + 1);
+                totalLength = ReadInt32(data.data, start + 5);
+                stride = ReadUInt16(data.data, start + 9);
+                index = data.data[start + 11];
+                count = data.data[start + 12];
+                payload = new ByteData(data.data, start + FRAGMENT_OVERHEAD, data.length - FRAGMENT_OVERHEAD);
+            }
+
+            public bool IsValid()
+            {
+                if (totalLength <= 0 || totalLength > MAX_MESSAGE_SIZE || stride == 0 || index >= count)
+                    return false;
+
+                return (totalLength + stride - 1) / stride == count &&
+                       payload.length == Math.Min(stride, totalLength - index * stride);
+            }
+        }
+
         struct ReassemblyEntry
         {
-            public byte totalFragments;
-            public byte receivedCount;
-            public ushort fragmentStride;
-            public int totalLength;
-            public int createdAtTick;
-            public bool sequenced;
+            readonly byte _totalFragments;
+            byte _receivedCount;
+            public readonly ushort fragmentStride;
+            public readonly int totalLength;
+            public readonly int createdAtTick;
+            public readonly bool sequenced;
             public DisposableArray<byte> buffer;
+
+            public ReassemblyEntry(in Fragment first, bool sequenced) : this()
+            {
+                _totalFragments = first.count;
+                fragmentStride = first.stride;
+                totalLength = first.totalLength;
+                createdAtTick = Environment.TickCount;
+                this.sequenced = sequenced;
+                buffer = DisposableArray<byte>.CreateUninitialized(totalLength);
+            }
+
+            public bool isComplete => _receivedCount == _totalFragments;
+
+            public bool TryAppend(in Fragment part)
+            {
+                // Count follows from validated length and stride. Each range must be written once.
+                if (part.totalLength != totalLength || part.stride != fragmentStride || !TryMarkReceived(part.index))
+                    return false;
+                Buffer.BlockCopy(part.payload.data, part.payload.offset, buffer.array,
+                    part.index * fragmentStride, part.payload.length);
+                ++_receivedCount;
+                return true;
+            }
 
             // 255 flags without allocating a second array for every pending message.
             ulong _received0;
@@ -186,7 +239,7 @@ namespace PurrNet.Transports
             ulong _received3;
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool TryMarkReceived(byte index)
+            bool TryMarkReceived(byte index)
             {
                 int word = index >> 6;
                 ulong bit = 1UL << (index & 63);
@@ -417,72 +470,49 @@ namespace PurrNet.Transports
             if (flag != FLAG_FRAGMENTED || data.length < FRAGMENT_OVERHEAD)
                 return false;
 
-            uint messageId = ReadUInt32(data.data, header + 1);
-            int totalLength = ReadInt32(data.data, header + 5);
-            ushort fragmentStride = ReadUInt16(data.data, header + 9);
-            byte fragmentIndex = data.data[header + 11];
-            byte totalFragments = data.data[header + 12];
-            int payloadLength = data.length - FRAGMENT_OVERHEAD;
+            return ReceiveFragment(senderId, streamId, sequenced, new Fragment(data), out assembled);
+        }
 
-            if (!ValidateFragment(totalLength, fragmentStride, fragmentIndex, totalFragments, payloadLength))
+        bool ReceiveFragment(int senderId, byte streamId, bool sequenced, in Fragment part, out ByteData assembled)
+        {
+            assembled = default;
+            if (!part.IsValid())
                 return false;
 
-            var key = new ReassemblyKey(senderId, streamId, messageId);
-            bool hasEntry = _pending.TryGetValue(key, out var entry);
-
-            if (!sequenced && !hasEntry && _unreliableEvictions.ContainsKey(key))
+            var key = new ReassemblyKey(senderId, streamId, part.messageId);
+            if (!TryAdmit(key, sequenced, in part, out var entry) || !entry.TryAppend(in part))
                 return false;
 
-            if (sequenced && !AcceptSequenced(key, hasEntry))
-                return false;
-
-            if (!hasEntry)
-            {
-                if (!TryReserve(senderId, totalLength, sequenced))
-                {
-                    ReportRejected(key, totalLength, fragmentIndex, payloadLength, data, header);
-                    return false;
-                }
-
-                entry = new ReassemblyEntry
-                {
-                    totalFragments = totalFragments,
-                    fragmentStride = fragmentStride,
-                    totalLength = totalLength,
-                    createdAtTick = Environment.TickCount,
-                    sequenced = sequenced,
-                    // Every range is validated and copied exactly once before completion.
-                    buffer = DisposableArray<byte>.CreateUninitialized(totalLength)
-                };
-            }
-            else if (entry.totalFragments != totalFragments ||
-                     entry.fragmentStride != fragmentStride ||
-                     entry.totalLength != totalLength)
-            {
-                return false;
-            }
-
-            if (!entry.TryMarkReceived(fragmentIndex))
-                return false;
-
-            int destinationOffset = fragmentIndex * fragmentStride;
-            Buffer.BlockCopy(data.data, header + FRAGMENT_OVERHEAD, entry.buffer.array,
-                destinationOffset, payloadLength);
-            entry.receivedCount++;
-
-            if (entry.receivedCount < entry.totalFragments)
+            if (!entry.isComplete)
             {
                 _pending[key] = entry;
                 return false;
             }
 
+            _pending.Remove(key);
+            Release(senderId, entry.totalLength);
             _completedBuffer.Dispose();
             _completedBuffer = entry.buffer;
             _buffersTouched = true;
-            _pending.Remove(key);
-            Release(senderId, totalLength);
+            assembled = new ByteData(_completedBuffer.array, 0, entry.totalLength);
+            return true;
+        }
 
-            assembled = new ByteData(_completedBuffer.array, 0, totalLength);
+        bool TryAdmit(ReassemblyKey key, bool sequenced, in Fragment part, out ReassemblyEntry entry)
+        {
+            bool pending = _pending.TryGetValue(key, out entry);
+            if (sequenced ? !AcceptSequenced(key, pending) : !pending && _unreliableEvictions.ContainsKey(key))
+                return false;
+            if (pending)
+                return true;
+
+            if (!TryReserve(key.senderId, part.totalLength, sequenced))
+            {
+                ReportRejected(key, in part);
+                return false;
+            }
+
+            entry = new ReassemblyEntry(in part, sequenced);
             return true;
         }
 
@@ -781,8 +811,7 @@ namespace PurrNet.Transports
             QueueDrop(new FragmentDropInfo(senderId, reason, entry.totalLength, hasFirstWord, firstWord));
         }
 
-        void ReportRejected(ReassemblyKey key, int totalLength, byte fragmentIndex, int payloadLength,
-            ByteData data, int header)
+        void ReportRejected(ReassemblyKey key, in Fragment part)
         {
             // Every fragment of a rejected message retries the reservation; report the message once.
             if (_hasLastRejectedKey && _lastRejectedKey.Equals(key))
@@ -794,9 +823,9 @@ namespace PurrNet.Transports
             if (onMessageDropped == null)
                 return;
 
-            bool hasFirstWord = fragmentIndex == 0 && payloadLength >= sizeof(uint);
-            uint firstWord = hasFirstWord ? ReadUInt32(data.data, header + FRAGMENT_OVERHEAD) : 0u;
-            QueueDrop(new FragmentDropInfo(key.senderId, FragmentDropReason.BudgetExceeded, totalLength,
+            bool hasFirstWord = part.index == 0 && part.payload.length >= sizeof(uint);
+            uint firstWord = hasFirstWord ? ReadUInt32(part.payload.data, part.payload.offset) : 0u;
+            QueueDrop(new FragmentDropInfo(key.senderId, FragmentDropReason.BudgetExceeded, part.totalLength,
                 hasFirstWord, firstWord));
         }
 
@@ -865,21 +894,6 @@ namespace PurrNet.Transports
         {
             for (int i = 0; i < _removeBuffer.Count; i++)
                 Discard(_removeBuffer[i], reason);
-        }
-
-        static bool ValidateFragment(int totalLength, ushort stride, byte index, byte count, int payloadLength)
-        {
-            if (totalLength <= 0 || totalLength > MAX_MESSAGE_SIZE || stride == 0 ||
-                count == 0 || index >= count)
-                return false;
-
-            int expectedCount = (totalLength + stride - 1) / stride;
-            if (expectedCount != count)
-                return false;
-
-            int offset = index * stride;
-            int expectedPayload = Math.Min(stride, totalLength - offset);
-            return expectedPayload > 0 && payloadLength == expectedPayload;
         }
 
         static void EnsureBuffer(ref DisposableArray<byte> buffer, int size)

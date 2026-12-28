@@ -860,19 +860,26 @@ namespace PurrNet.Transports
         private void ResolveHostConn(int connId, bool direct)
         {
             _hostNat.Resolve(connId, direct);
-            var conn = new Connection(connId);
-            if (!_connections.Contains(conn))
-                _connections.Add(conn);
-            onConnected?.Invoke(conn, true);
+            PublishHostConnection(connId);
         }
 
-        private void ResolveClientConn(bool p2p)
+        private void PublishHostConnection(int connId, List<ArraySegment<byte>> pending = null)
         {
-            if (!_clientNat.TryResolve(p2p))
+            var conn = new Connection(connId);
+            if (_connections.Contains(conn))
+                return;
+            var source = _hostChannel.web;
+            _connections.Add(conn);
+            onConnected?.Invoke(conn, true);
+            if (pending == null)
                 return;
 
-            clientState = ConnectionState.Connected;
-            onConnected?.Invoke(new Connection(0), false);
+            foreach (var packet in pending)
+            {
+                if (source != _hostChannel.web || !_connections.Contains(conn))
+                    break;
+                RaiseDataReceived(conn, new ByteData(packet), true);
+            }
         }
 
         private void OnEnable()
@@ -929,81 +936,6 @@ namespace PurrNet.Transports
             Listen(0);
         }
 
-        private void OnHostDataUDP(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliveryMethod)
-        {
-            var data = new ByteData(reader.RawData, reader.UserDataOffset, reader.UserDataSize);
-
-            // Any non-relay peer is a P2P peer. If it is still mapped, deliver its game
-            // data; if it was already dropped (relay won the race, or the session ended)
-            // ignore the stale packets — raw P2P bytes must never reach OnHostData, which
-            // would misparse them as a relay control frame.
-            if (serverNatEnabled && !ReferenceEquals(peer, _hostChannel.relayPeer))
-            {
-                if (_hostNat.TryGetConnectionId(peer, out var p2pConnId))
-                {
-                    if (_hostNat.IsPending(p2pConnId))
-                        ResolveHostConn(p2pConnId, direct: true);
-
-                    RaiseDataReceived(new Connection(p2pConnId), data, true);
-                }
-                return;
-            }
-
-            OnHostData(data.segment);
-        }
-
-        private void OnHostData(ArraySegment<byte> data)
-        {
-            if (data.Array == null || data.Count == 0 || listenerState == ConnectionState.Disconnected ||
-                listenerState == ConnectionState.Disconnecting)
-                return;
-
-            var type = (SERVER_PACKET_TYPE)data.Array[data.Offset];
-
-            switch (type)
-            {
-                case SERVER_PACKET_TYPE.SERVER_AUTHENTICATED:
-                    _relay.HostAuthenticated();
-                    listenerState = ConnectionState.Connected;
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_AUTHENTICATION_FAILED:
-                    StopListening();
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_CLIENT_CONNECTED:
-                    OnRelayClientsConnected(data);
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_CLIENT_DISCONNECTED:
-                    OnRelayClientDisconnected(data);
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_CLIENT_DATA:
-                    OnRelayClientData(data);
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_WEBRTC_SIGNAL:
-                    webRtc.HandleSignal(data, true);
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_HOST_VIEW:
-                    _relayKeepsHostView = data.Count > 1 && data.Array[data.Offset + 1] != 0;
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_NAT_INTRODUCE:
-                {
-                    if (serverNatEnabled && data.Count > 1)
-                    {
-                        var token = Encoding.UTF8.GetString(data.Array, data.Offset + 1, data.Count - 1);
-                        int underscore = token.LastIndexOf('_');
-                        if (underscore >= 0 && underscore < token.Length - 1 &&
-                            int.TryParse(token.Substring(underscore + 1), out var clientConnId))
-                        {
-                            BeginPunch(token, true, clientConnId);
-                        }
-                    }
-                    break;
-                }
-                default:
-                    PurrLogger.LogError($"Unexpected packet type {type} from server");
-                    break;
-            }
-        }
-
         private void OnRelayClientsConnected(ArraySegment<byte> data)
         {
             // Join callbacks can send via the shared writer or stop and restart the host.
@@ -1038,22 +970,7 @@ namespace PurrNet.Transports
                         _hostNat.WaitForPeer(clientId, Time.realtimeSinceStartup + P2PResolveTimeout);
                     }
                 }
-                else
-                {
-                    var conn = new Connection(clientId);
-                    var pending = webRtc.TakePendingHostData(clientId);
-                    _connections.Add(conn);
-                    onConnected?.Invoke(conn, true);
-                    if (pending != null)
-                    {
-                        foreach (var packet in pending)
-                        {
-                            if (!ReferenceEquals(source, _hostChannel.web) || !_connections.Contains(conn))
-                                break;
-                            RaiseDataReceived(conn, new ByteData(packet), true);
-                        }
-                    }
-                }
+                else PublishHostConnection(clientId, webRtc.TakePendingHostData(clientId));
             }
         }
 
@@ -1121,7 +1038,7 @@ namespace PurrNet.Transports
                 _clientNat.punch = null;
 
                 if (_clientNat.pending)
-                    ResolveClientConn(true);
+                    _clientChannel.ResolveClient(true);
                 else
                 {
                     var stale = _clientNat.hostPeer;
@@ -1131,14 +1048,14 @@ namespace PurrNet.Transports
                 return;
             }
 
-            OnClientConnectedUDP(peer);
+            peer.Send(BuildSignIn(asServer: false, udp: true), DeliveryMethod.ReliableOrdered);
         }
 
         private void OnClientOrPipeDisconnectedUDP(NetPeer peer, DisconnectInfo info)
         {
             if (isPipeMode)
             {
-                OnPipeDisconnectedUDP();
+                OnPipeDisconnected();
                 return;
             }
 
@@ -1150,93 +1067,11 @@ namespace PurrNet.Transports
                 if (_clientNat.DetachPeer())
                     Disconnect();
                 else
-                    ResolveClientConn(false);
+                    _clientChannel.ResolveClient(false);
                 return;
             }
 
-            OnClientDisconnectedUDP();
-        }
-
-        private void OnClientOrPipeDataUDP(NetPeer peer, NetPacketReader reader, byte channel, DeliveryMethod deliveryMethod)
-        {
-            var data = reader.GetRemainingBytesSegment();
-            if (isPipeMode)
-            {
-                OnPipeData(data);
-                return;
-            }
-
-            // Any non-relay peer is the P2P link. Deliver while it is the live host
-            // peer; ignore stale packets from a dropped P2P peer so they never reach
-            // OnClientData and get misparsed as a relay control frame.
-            if (clientNatEnabled && !ReferenceEquals(peer, _clientChannel.relayPeer))
-            {
-                if (ReferenceEquals(peer, _clientNat.hostPeer))
-                {
-                    if (_clientNat.pending)
-                        ResolveClientConn(true);
-
-                    if (clientState == ConnectionState.Connected)
-                        RaiseDataReceived(new Connection(0), new ByteData(data.Array, data.Offset, data.Count), false);
-                }
-                return;
-            }
-
-            OnClientData(data);
-        }
-
-        private void OnClientData(ArraySegment<byte> data)
-        {
-            if (data.Array == null || data.Count == 0 || clientState == ConnectionState.Disconnected ||
-                clientState == ConnectionState.Disconnecting)
-                return;
-
-            if (_clientNat.pending)
-                ResolveClientConn(false);
-
-            if (clientState == ConnectionState.Connected)
-            {
-                if (webRtc.clientDirect)
-                    return;
-                var bdata = new ByteData(data.Array, data.Offset, data.Count);
-                RaiseDataReceived(new Connection(0), bdata, false);
-                return;
-            }
-
-            var type = (SERVER_PACKET_TYPE)data.Array[data.Offset];
-
-            switch (type)
-            {
-                case SERVER_PACKET_TYPE.SERVER_AUTHENTICATED:
-                    if (clientNatEnabled && !webRtc.clientDirect && _clientNat.punch != null && !isPinging)
-                    {
-                        _clientNat.WaitForPeer(Time.realtimeSinceStartup + P2PResolveTimeout);
-                    }
-                    else
-                    {
-                        clientState = ConnectionState.Connected;
-                        onConnected?.Invoke(new Connection(0), false);
-                        if (webRtc.clientDirect)
-                            webRtc.DeliverPendingClientData();
-                    }
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_AUTHENTICATION_FAILED:
-                    Disconnect();
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_WEBRTC_SIGNAL:
-                    webRtc.HandleSignal(data, false);
-                    break;
-                case SERVER_PACKET_TYPE.SERVER_NAT_INTRODUCE:
-                    if (clientNatEnabled && data.Count > 1)
-                    {
-                        var token = Encoding.UTF8.GetString(data.Array, data.Offset + 1, data.Count - 1);
-                        BeginPunch(token, false, 0);
-                    }
-                    break;
-                default:
-                    PurrLogger.LogError($"Unexpected packet type {type} from server");
-                    break;
-            }
+            Disconnect();
         }
 
         private byte[] BuildSignIn(bool asServer, bool udp)
@@ -1252,12 +1087,6 @@ namespace PurrNet.Transports
                 hostView = asServer
             };
             return Encoding.UTF8.GetBytes(JsonUtility.ToJson(authenticate));
-        }
-
-        private void OnHostConnected()
-        {
-            var data = BuildSignIn(asServer: true, udp: false);
-            _hostChannel.web.Send(data);
         }
 
         private void OnHostConnectedUDP(NetPeer peer)
@@ -1276,18 +1105,6 @@ namespace PurrNet.Transports
             }
 
             var data = BuildSignIn(asServer: true, udp: true);
-            peer.Send(data, DeliveryMethod.ReliableOrdered);
-        }
-
-        private void OnClientConnected()
-        {
-            var data = BuildSignIn(asServer: false, udp: false);
-            _clientChannel.web.Send(data);
-        }
-
-        private void OnClientConnectedUDP(NetPeer peer)
-        {
-            var data = BuildSignIn(asServer: false, udp: true);
             peer.Send(data, DeliveryMethod.ReliableOrdered);
         }
 
@@ -1315,21 +1132,6 @@ namespace PurrNet.Transports
             StopListening();
         }
 
-        private void OnHostDisconnected()
-        {
-            StopListening();
-        }
-
-        private void OnClientDisconnected()
-        {
-            Disconnect();
-        }
-
-        private void OnClientDisconnectedUDP()
-        {
-            Disconnect();
-        }
-
         [StripInClientOnlyBuild]
         public async void Listen(ushort port)
         {
@@ -1339,95 +1141,42 @@ namespace PurrNet.Transports
                 return;
             }
 
-            // StopListening cancels this: an attempt that finishes after that must not touch the one that replaced it.
-            var token = new CancellationTokenSource();
             var attempt = _relay.BeginListen();
+            var token = new CancellationTokenSource();
             try
             {
                 if (listenerState != ConnectionState.Disconnected)
                     StopListening();
+                // A disconnect callback may already have started a newer listen.
+                if (!_relay.IsCurrentListen(attempt))
+                    return;
 
-                // State handlers may stop or replace this attempt synchronously.
                 _relay.Track(token, true);
                 listenerState = ConnectionState.Connecting;
                 if (token.IsCancellationRequested)
                     return;
 
-                // Made up before anything is waited for, so roomName already says it when Listen returns.
-                bool discovered = localDiscovery && !_relay.hasPreparedMigration;
-                if (discovered)
-                    NewLocalRoom();
-
                 _hostChannel.Open(this);
+                await _relay.PrepareHost(this, attempt, token);
+                if (token.IsCancellationRequested)
+                    return;
 
-                try
-                {
-                    if (!_relay.TryUsePreparedHost(this))
-                    {
-                        if (!hasRegionAndHost)
-                        {
-                            var relayServer = await PurrTransportUtils.GetRelayServerAsync(_masterServer, token);
-                            if (token.IsCancellationRequested)
-                                return;
-                            SetServer(relayServer);
-                        }
-
-                        if (discovered)
-                        {
-                            await AnnounceLocalRoom(token);
-                            if (token.IsCancellationRequested)
-                                return;
-                        }
-
-                        bool roomExists = _relay.CanReuse(hostJoinKey) &&
-                                          await PurrTransportUtils.RoomExistsAsync(_masterServer, _roomName, projectKey);
-                        if (token.IsCancellationRequested)
-                            return;
-
-                        if (!roomExists)
-                        {
-                            var joinKey = hostJoinKey;
-                            var joinInfo = await PurrTransportUtils.Alloc(_masterServer, _region, _roomName, token, projectKey);
-                            _relay.RememberAllocation(this, attempt, joinKey, joinInfo, token.IsCancellationRequested);
-                            if (token.IsCancellationRequested)
-                                return;
-                        }
-
-                        _relay.SetHostRoomName(_roomName);
-                    }
-
-                    if (token.IsCancellationRequested)
-                        return;
-
-                    var info = _relay.host;
-                    await _hostChannel.Connect(this, token.Token, _host, info.udpPortV2, info.port,
-                        info.ssl, info.webRtcUrl);
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception) when (token.IsCancellationRequested)
-                {
-                }
-                catch (RelayRefusedException e)
-                {
-                    StopListening();
-                    if (e.usage != null && e.usage.isValid) relayUsage = e.usage;
-                    PurrLogger.LogError(e.Message);
-                }
-                catch (Exception e)
-                {
-                    StopListening();
-                    _relay.ReportListenFailure(e);
-                }
+                var info = _relay.host;
+                await _hostChannel.Connect(token.Token, _host, info.udpPortV2, info.port,
+                    info.ssl, info.webRtcUrl);
             }
-            catch (Exception) when (token.IsCancellationRequested)
+            catch (Exception) when (token.IsCancellationRequested || !_relay.IsCurrentListen(attempt))
             {
+            }
+            catch (OperationCanceledException)
+            {
+                StopListening();
             }
             catch (Exception e)
             {
                 StopListening();
-                _relay.ReportListenFailure(e);
+                if (_relay.IsCurrentListen(attempt))
+                    _relay.ReportListenFailure(this, e);
             }
         }
 
@@ -1446,8 +1195,7 @@ namespace PurrNet.Transports
             finally
             {
                 _connections.Clear();
-                _hostChannel.Close(this);
-                _relayKeepsHostView = false;
+                _hostChannel.Close();
                 _hostNat.Clear();
                 _hostChannel.FinishDisconnect(this);
             }
@@ -1500,9 +1248,23 @@ namespace PurrNet.Transports
             finally
             {
                 _clientNat = default;
-                try { _clientChannel.Close(this); }
+                try { _clientChannel.Close(); }
                 finally { _clientChannel.FinishDisconnect(this); }
             }
+        }
+
+        private bool TryBeginClientRequest(CancellationTokenSource token, bool pipe)
+        {
+            // A pipe and a room share the client channel. A close callback may claim it first.
+            if (isPipeMode) DisconnectPipe();
+            else if (clientState != ConnectionState.Disconnected) Disconnect();
+            if (clientState != ConnectionState.Disconnected)
+                return false;
+
+            if (pipe) _pipe.Begin();
+            _relay.Track(token, false);
+            clientState = ConnectionState.Connecting;
+            return !token.IsCancellationRequested;
         }
 
         public async void Connect(string ip, ushort port)
@@ -1525,15 +1287,8 @@ namespace PurrNet.Transports
             var token = new CancellationTokenSource();
             try
             {
-                if (clientState != ConnectionState.Disconnected)
-                {
-                    Disconnect();
-                    if (clientState != ConnectionState.Disconnected)
-                        return;
-                }
-
-                _relay.Track(token, false);
-                clientState = ConnectionState.Connecting;
+                if (!TryBeginClientRequest(token, pipe: false))
+                    return;
 
                 while (!token.IsCancellationRequested && listenerState == ConnectionState.Connecting)
                     await UnityLatestUpdate.Yield();
@@ -1543,29 +1298,12 @@ namespace PurrNet.Transports
 
                 _clientChannel.Open(this);
 
-                // A host's own client is in the room it just made; any other asks which room this machine hosts.
-                bool rejoinRoom = keepRoomForTransfer && !string.IsNullOrEmpty(_roomName);
-                if (localDiscovery && listenerState != ConnectionState.Connected && !rejoinRoom)
-                {
-                    await FindLocalRoom(() => !token.IsCancellationRequested);
-                    if (token.IsCancellationRequested)
-                        return;
-                }
-
-                var joinInfo =
-#if UNITY_INCLUDE_TESTS
-                    relayJoinForTests ??
-#endif
-                    await PurrTransportUtils.Join(_masterServer, _roomName, token, projectKey);
+                await _relay.Join(this, token);
                 if (token.IsCancellationRequested)
                     return;
 
-                _relay.RememberJoin(joinInfo, _roomName);
-                NoteRelayUsage(joinInfo.usage);
-                if (token.IsCancellationRequested)
-                    return;
-
-                await _clientChannel.Connect(this, token.Token, joinInfo.host, joinInfo.udpPortV2, joinInfo.port,
+                var joinInfo = _relay.client;
+                await _clientChannel.Connect(token.Token, joinInfo.host, joinInfo.udpPortV2, joinInfo.port,
                     joinInfo.ssl, joinInfo.webRtcUrl);
             }
             catch (Exception) when (token.IsCancellationRequested)
@@ -1645,9 +1383,7 @@ namespace PurrNet.Transports
             RaiseDataSent(target, data, true);
         }
 
-        private bool _relayKeepsHostView;
-
-        internal bool relayKeepsHostView => _relayKeepsHostView && listenerState == ConnectionState.Connected;
+        internal bool relayKeepsHostView => _hostChannel.keepsHostView;
 
         internal void SendForRelayToKeep(Connection target, ByteData odata, Channel method)
         {
@@ -1730,20 +1466,14 @@ namespace PurrNet.Transports
             var token = new CancellationTokenSource();
             try
             {
-                if (isPipeMode && clientState != ConnectionState.Disconnected)
-                    DisconnectPipe();
-
-                _pipe.Begin();
-                _relay.Track(token, false);
-                clientState = ConnectionState.Connecting;
-                if (token.IsCancellationRequested)
+                if (!TryBeginClientRequest(token, pipe: true))
                     return;
 
                 _clientChannel.Open(this, pipe: true);
 
                 bool secure = Uri.TryCreate(webRtcUrl, UriKind.Absolute, out var rtcUri) &&
                               rtcUri.Scheme == Uri.UriSchemeHttps;
-                await _clientChannel.Connect(this, token.Token, relayHost, udpPort, wsPort, secure, webRtcUrl, pipe: true);
+                await _clientChannel.Connect(token.Token, relayHost, udpPort, wsPort, secure, webRtcUrl);
             }
             catch (Exception) when (token.IsCancellationRequested)
             {
@@ -1776,11 +1506,6 @@ namespace PurrNet.Transports
                 onDisconnected?.Invoke(new Connection(pipeConnId), DisconnectReason.ServerRequest, false);
                 clientState = ConnectionState.Disconnected;
             }
-        }
-
-        private void OnPipeDisconnectedUDP()
-        {
-            OnPipeDisconnected();
         }
 
         /// <summary>
@@ -1822,7 +1547,7 @@ namespace PurrNet.Transports
 
             _relay.CancelRequests(false);
 
-            _clientChannel.Close(this, pipe: true);
+            _clientChannel.Close();
             _clientChannel.FinishDisconnect(this);
         }
 
@@ -1858,22 +1583,6 @@ namespace PurrNet.Transports
             catch { /* ignored */ }
 
             _hostNat.AcceptOrReject(request, token);
-        }
-
-        /// <summary>
-        /// Starts (or no-ops if already running) a NAT introduce handshake for the given token.
-        /// PollNatPunch resends the introduce request until it succeeds or the deadline passes;
-        /// failure is harmless — the relay link keeps carrying the traffic.
-        /// </summary>
-        private void BeginPunch(string token, bool isServer, int clientConnId)
-        {
-            if (!(isServer ? serverNatEnabled : clientNatEnabled) || string.IsNullOrEmpty(token))
-                return;
-
-            if (isServer)
-                _hostNat.BeginPunch(token, clientConnId, Time.realtimeSinceStartup);
-            else
-                _clientNat.punch ??= new PunchSession(token, clientConnId, Time.realtimeSinceStartup);
         }
 
         /// <summary>Client side of a successful NAT introduction — connect directly to the host.</summary>
@@ -1912,7 +1621,7 @@ namespace PurrNet.Transports
             float now = Time.realtimeSinceStartup;
 
             if (_clientNat.TimedOut(now))
-                ResolveClientConn(false);
+                _clientChannel.ResolveClient(false);
 
             _hostNat.ResolveTimeouts(this, now);
             if (_relayUdpEndPoint == null)

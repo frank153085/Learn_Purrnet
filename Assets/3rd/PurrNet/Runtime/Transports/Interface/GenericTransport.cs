@@ -270,57 +270,12 @@ namespace PurrNet.Transports
                     layer.Connect(address, port);
                 else StartClientInternal();
 
-                bool leftDisconnected = false;
-                var graceUntil = startedAt + CONNECT_GRACE_SECONDS;
-
-                while (layer.clientState != ConnectionState.Connected)
-                {
-                    if (layer.clientState == ConnectionState.Disconnected)
-                    {
-                        if (leftDisconnected)
-                            return PingResult.Failed("Transport disconnected while connecting.");
-
-                        if (Time.realtimeSinceStartupAsDouble > graceUntil)
-                            return PingResult.Failed("Transport never started connecting.");
-                    }
-                    else leftDisconnected = true;
-
-                    if (token.IsCancellationRequested)
-                        return PingResult.Failed("Cancelled.");
-
-                    if (Time.realtimeSinceStartupAsDouble > deadline)
-                        return PingResult.Failed($"Timed out after {timeoutSeconds:0.#}s while connecting.");
-
-                    await PumpAndYield(layer);
-                }
+                string failure = await WaitForConnection(layer, startedAt, timeoutSeconds, token);
+                if (failure != null)
+                    return PingResult.Failed(failure);
 
                 int connectMs = (int)((Time.realtimeSinceStartupAsDouble - startedAt) * 1000);
-                int rtt = -1;
-                double settleUntil = 0;
-
-                while (layer.measuresRoundTripTime && layer.clientState == ConnectionState.Connected)
-                {
-                    int sample = layer.GetRoundTripTime(default, false);
-                    var now = Time.realtimeSinceStartupAsDouble;
-
-                    if (sample >= 0)
-                    {
-                        if (rtt < 0)
-                            settleUntil = now + RTT_SETTLE_SECONDS;
-
-                        if (rtt < 0 || sample < rtt)
-                            rtt = sample;
-
-                        if (now >= settleUntil)
-                            break;
-                    }
-
-                    if (token.IsCancellationRequested || now > deadline)
-                        break;
-
-                    await PumpAndYield(layer);
-                }
-
+                int rtt = await MeasureRoundTrip(layer, deadline, token);
                 return new PingResult(rtt, connectMs, layer.clientLinkDescription);
             }
             catch (System.Exception e)
@@ -329,9 +284,68 @@ namespace PurrNet.Transports
             }
             finally
             {
-                await StopProbe(layer);
-                isPinging = false;
+                try { await StopProbe(layer); }
+                finally { isPinging = false; }
             }
+        }
+
+        private async Task<string> WaitForConnection(ITransport layer, double startedAt, float timeoutSeconds,
+            CancellationToken token)
+        {
+            double deadline = startedAt + timeoutSeconds;
+            bool leftDisconnected = false;
+            var graceUntil = startedAt + CONNECT_GRACE_SECONDS;
+
+            while (layer.clientState != ConnectionState.Connected)
+            {
+                if (layer.clientState == ConnectionState.Disconnected)
+                {
+                    if (leftDisconnected)
+                        return "Transport disconnected while connecting.";
+
+                    if (Time.realtimeSinceStartupAsDouble > graceUntil)
+                        return "Transport never started connecting.";
+                }
+                else leftDisconnected = true;
+
+                if (token.IsCancellationRequested)
+                    return "Cancelled.";
+
+                if (Time.realtimeSinceStartupAsDouble > deadline)
+                    return $"Timed out after {timeoutSeconds:0.#}s while connecting.";
+
+                await PumpAndYield(layer);
+            }
+            return null;
+        }
+
+        private async Task<int> MeasureRoundTrip(ITransport layer, double deadline, CancellationToken token)
+        {
+            int rtt = -1;
+            double settleUntil = 0;
+
+            while (layer.measuresRoundTripTime && layer.clientState == ConnectionState.Connected)
+            {
+                int sample = layer.GetRoundTripTime(default, false);
+                var now = Time.realtimeSinceStartupAsDouble;
+
+                if (sample >= 0)
+                {
+                    if (rtt < 0)
+                        settleUntil = now + RTT_SETTLE_SECONDS;
+
+                    rtt = rtt < 0 ? sample : System.Math.Min(sample, rtt);
+
+                    if (now >= settleUntil)
+                        break;
+                }
+
+                if (token.IsCancellationRequested || now > deadline)
+                    break;
+
+                await PumpAndYield(layer);
+            }
+            return rtt;
         }
 
         private async Task StopProbe(ITransport layer)

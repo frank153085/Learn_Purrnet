@@ -14,6 +14,49 @@ namespace PurrNet.Tests
     public sealed class PurrTransportRelayChannelTests
     {
 #if UNITY_INCLUDE_TESTS && (!UNITY_WEBGL || UNITY_EDITOR)
+        [Test]
+        public void ListenFromDisconnectCallbackOwnsTheReplacementSocket()
+        {
+            var go = new GameObject("Relay listen replacement");
+            go.SetActive(false);
+            var transport = go.AddComponent<PurrTransport>();
+            typeof(PurrTransport).GetField("_hasHostingMode", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(transport, true);
+            JsonUtility.FromJsonOverwrite("{\"_hostingMode\":0}", transport);
+            transport.roomName = "game";
+            go.SetActive(true);
+            var pending = new TaskCompletionSource<IPAddress[]>();
+            var requests = new List<string>();
+            transport.resolveRelayHost = host =>
+            {
+                requests.Add(host);
+                return pending.Task;
+            };
+            bool replace = true;
+            transport.onConnectionState += (state, server) =>
+            {
+                if (!server || state != ConnectionState.Disconnected || !replace) return;
+                replace = false;
+                transport.PrepareHostMigration(new RelayServer { host = "nested" }, new HostJoinInfo());
+                transport.Listen(0);
+            };
+            try
+            {
+                transport.PrepareHostMigration(new RelayServer { host = "first" }, new HostJoinInfo());
+                transport.Listen(0);
+                transport.Listen(0);
+                CollectionAssert.AreEqual(new[] { "first", "nested" }, requests);
+                Assert.AreEqual(ConnectionState.Connecting, transport.listenerState);
+            }
+            finally
+            {
+                replace = false;
+                transport.StopListening();
+                pending.TrySetCanceled();
+                Object.DestroyImmediate(go);
+            }
+        }
+
         [UnityTest]
         public IEnumerator CancelledDnsCannotConnectOrDisconnectTheReplacementPipe() => CheckDns(pipe: true);
 
@@ -23,7 +66,13 @@ namespace PurrNet.Tests
         [UnityTest]
         public IEnumerator CancelledDnsCannotConnectOrDisconnectTheReplacementClient() => CheckDns();
 
-        private static IEnumerator CheckDns(bool server = false, bool pipe = false)
+        [UnityTest]
+        public IEnumerator AFailedRoomLookupCannotStopTheReplacementPipe() => CheckDns(pipe: true, switchMode: true);
+
+        [UnityTest]
+        public IEnumerator AFailedPipeLookupCannotStopTheReplacementRoom() => CheckDns(switchMode: true);
+
+        private static IEnumerator CheckDns(bool server = false, bool pipe = false, bool switchMode = false)
         {
             var go = new GameObject("Relay DNS cancellation");
             go.SetActive(false);
@@ -48,7 +97,8 @@ namespace PurrNet.Tests
             int port = ((IPEndPoint)relay.Client.LocalEndPoint).Port;
             void Start(string host)
             {
-                if (pipe)
+                bool usePipe = switchMode && host == "failed" ? !pipe : pipe;
+                if (usePipe)
                     transport.ConnectAsPipe(host, port, 0);
                 else if (server)
                 {
@@ -106,6 +156,77 @@ namespace PurrNet.Tests
         }
 #endif
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ClientAuthCallbackCannotPublishAnOldSessionAndPayloadIsNeverDecodedAsControl(bool close)
+        {
+            var go = new GameObject("Relay client frames");
+            go.SetActive(false);
+            var transport = go.AddComponent<PurrTransport>();
+            var channel = new PurrTransport.RelayChannel(false);
+            channel.Open(transport);
+            try
+            {
+                int joins = 0;
+                var payloads = new List<ByteData>();
+                transport.onConnected += (_, _) => ++joins;
+                transport.onDataReceived += (_, data, _) => payloads.Add(data);
+                transport.onConnectionState += (state, _) =>
+                {
+                    if (!close || state != ConnectionState.Connected) return;
+                    channel.Close();
+                    channel.FinishDisconnect(transport);
+                };
+                channel.SetState(transport, ConnectionState.Connecting);
+                channel.Receive(default);
+                channel.Receive(new System.ArraySegment<byte>(new byte[] { 99, 3, 99 }, 1, 1));
+                var payload = new byte[] { 90, 4, 1, 90 };
+                channel.Receive(new System.ArraySegment<byte>(payload, 1, 2));
+                Assert.AreEqual(close ? 0 : 1, joins);
+                Assert.AreEqual(joins, payloads.Count);
+                if (!close)
+                {
+                    Assert.AreSame(payload, payloads[0].data);
+                    Assert.AreEqual((1, 2), (payloads[0].offset, payloads[0].length));
+                    Assert.AreEqual(ConnectionState.Connected, channel.state);
+                }
+            }
+            finally
+            {
+                channel.Close();
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void RelayHostViewExpiresWithItsChannel()
+        {
+            var go = new GameObject("Relay host view");
+            go.SetActive(false);
+            var transport = go.AddComponent<PurrTransport>();
+            var host = new PurrTransport.RelayChannel(true);
+            try
+            {
+                host.Open(transport);
+                host.SetState(transport, ConnectionState.Connecting);
+                host.Receive(new byte[] { 8, 1 });
+                Assert.IsFalse(host.keepsHostView);
+                host.Receive(new byte[] { 3 });
+                Assert.IsTrue(host.keepsHostView);
+                host.Close();
+                host.FinishDisconnect(transport);
+                host.Open(transport);
+                host.SetState(transport, ConnectionState.Connecting);
+                host.Receive(new byte[] { 3 });
+                Assert.IsFalse(host.keepsHostView);
+            }
+            finally
+            {
+                host.Close();
+                Object.DestroyImmediate(go);
+            }
+        }
+
         [Test]
         public void ReentrantHostStopKeepsClientChannelAndSuppressesDuplicateNotifications()
         {
@@ -128,7 +249,7 @@ namespace PurrNet.Tests
                     changes.Add((asServer, channel.state));
                     if (asServer && state == ConnectionState.Connected)
                     {
-                        host.Close(transport);
+                        host.Close();
                         host.FinishDisconnect(transport);
                     }
                 };
@@ -147,7 +268,7 @@ namespace PurrNet.Tests
                     (true, ConnectionState.Disconnecting),
                     (true, ConnectionState.Disconnected)
                 }, changes);
-                client.Close(transport);
+                client.Close();
                 client.FinishDisconnect(transport);
             }
             finally

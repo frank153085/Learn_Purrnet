@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using PurrNet.Logging;
 
 namespace PurrNet.Transports
@@ -87,9 +88,82 @@ namespace PurrNet.Transports
             }
 
             public int BeginListen() => ++_listenAttempt;
+            public bool IsCurrentListen(int attempt) => attempt == _listenAttempt;
 
-            public void ReportListenFailure(Exception error)
+            public async Task PrepareHost(PurrTransport transport, int attempt, CancellationTokenSource request)
             {
+                if (TryUsePreparedHost(transport))
+                    return;
+
+                // Publish the discovery name before the first await so Listen exposes it immediately.
+                bool discover = transport.localDiscovery;
+                if (discover)
+                    transport.NewLocalRoom();
+
+                if (!transport.hasRegionAndHost)
+                {
+                    var server = await PurrTransportUtils.GetRelayServerAsync(transport._masterServer, request);
+                    if (request.IsCancellationRequested)
+                        return;
+                    transport.SetServer(server);
+                }
+
+                if (discover)
+                {
+                    await transport.AnnounceLocalRoom(request);
+                    if (request.IsCancellationRequested)
+                        return;
+                }
+
+                bool exists = CanReuse(transport.hostJoinKey) && await PurrTransportUtils.RoomExistsAsync(
+                    transport._masterServer, transport._roomName, transport.projectKey);
+                if (request.IsCancellationRequested)
+                    return;
+                if (!exists)
+                {
+                    var key = transport.hostJoinKey;
+                    var info = await PurrTransportUtils.Alloc(transport._masterServer, transport._region,
+                        transport._roomName, request, transport.projectKey);
+                    RememberAllocation(transport, attempt, key, info, request.IsCancellationRequested);
+                    if (request.IsCancellationRequested)
+                        return;
+                }
+                SetHostRoomName(transport._roomName);
+            }
+
+            public async Task Join(PurrTransport transport, CancellationTokenSource request)
+            {
+                // A host joins its own room. Transfers retain the room selected by the old host.
+                bool rejoining = transport.keepRoomForTransfer && !string.IsNullOrEmpty(transport._roomName);
+                if (transport.localDiscovery && transport.listenerState != ConnectionState.Connected && !rejoining)
+                {
+                    await transport.FindLocalRoom(() => !request.IsCancellationRequested);
+                    if (request.IsCancellationRequested)
+                        return;
+                }
+
+                var joined =
+#if UNITY_INCLUDE_TESTS
+                    transport.relayJoinForTests ??
+#endif
+                    await PurrTransportUtils.Join(transport._masterServer, transport._roomName, request, transport.projectKey);
+                if (request.IsCancellationRequested)
+                    return;
+
+                RememberJoin(joined, transport._roomName);
+                transport.NoteRelayUsage(joined.usage);
+            }
+
+            public void ReportListenFailure(PurrTransport transport, Exception error)
+            {
+                if (error is RelayRefusedException refused)
+                {
+                    if (refused.usage != null && refused.usage.isValid)
+                        transport.relayUsage = refused.usage;
+                    PurrLogger.LogError(refused.Message);
+                    return;
+                }
+
                 if (error.Message == _lastListenFailure)
                     return;
 
@@ -139,7 +213,7 @@ namespace PurrNet.Transports
             public void RememberAllocation(PurrTransport transport, int attempt, string key, HostJoinInfo info,
                 bool cancelled)
             {
-                if (cancelled && (attempt != _listenAttempt || key != transport.hostJoinKey))
+                if (!IsCurrentListen(attempt) || (cancelled && key != transport.hostJoinKey))
                     return;
 
                 _allocation = (key, info);

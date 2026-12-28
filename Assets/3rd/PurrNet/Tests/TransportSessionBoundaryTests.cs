@@ -99,6 +99,48 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void CancelledProbeRetiresTheClientOnceAndAcceptsAnotherPing()
+        {
+            var local = _go.AddComponent<LocalTransport>();
+            int closes = 0;
+            local.onConnectionState += (state, server) =>
+            {
+                if (!server && state == ConnectionState.Disconnected) ++closes;
+            };
+            var cancelled = local.Ping(new System.Threading.CancellationToken(true));
+            Assert.IsTrue(cancelled.IsCompleted);
+            Assert.AreEqual("Cancelled.", cancelled.Result.error);
+            Assert.AreEqual(1, closes);
+            Assert.IsFalse(local.isPinging);
+            local.Listen(0);
+            var retry = local.Ping();
+            Assert.IsTrue(retry.IsCompleted);
+            Assert.IsTrue(retry.Result.success);
+            Assert.AreEqual(2, closes);
+        }
+
+        [Test]
+        public void ProbeReleasesItsSlotEvenWhenDisconnectNotificationThrows()
+        {
+            var local = _go.AddComponent<LocalTransport>();
+            local.Listen(0);
+            int closes = 0;
+            local.onDisconnected += (_, _, server) =>
+            {
+                if (!server && ++closes == 1) throw new InvalidOperationException("disconnect");
+            };
+            var ping = local.Ping();
+            Assert.IsTrue(ping.IsCompleted);
+            Assert.Throws<InvalidOperationException>(() => ping.GetAwaiter().GetResult());
+            Assert.IsFalse(local.isPinging);
+            Assert.AreEqual(ConnectionState.Disconnected, local.clientState);
+            var retry = local.Ping();
+            Assert.IsTrue(retry.IsCompleted);
+            Assert.IsTrue(retry.Result.success);
+            Assert.AreEqual(2, closes);
+        }
+
+        [Test]
         public void ResetAndNestedSendRespectTheOuterFragmentLease()
         {
             using var layer = new FragmentationLayer();
@@ -113,6 +155,33 @@ namespace PurrNet.Tests
             });
             Assert.AreEqual(1, packets);
             Assert.IsFalse(layer.Receive(new ByteData(new byte[5], 4, 2), out _));
+        }
+
+        [Test]
+        public void ConflictingAndMalformedPartsCannotPoisonAPendingMessage()
+        {
+            using var layer = new FragmentationLayer();
+            var parts = new List<ByteData>();
+            var original = new ByteData(new byte[37]);
+            layer.Send(original, 20, packet => parts.Add(packet.Duplicate()));
+            Assert.IsFalse(layer.Receive(parts[1], out _));
+
+            var conflict = parts[0].Duplicate();
+            conflict.data[conflict.offset + 5] = 38; // Valid shape, different length for this message.
+            conflict.data[conflict.offset + 13] = 99;
+            Assert.IsFalse(layer.Receive(conflict, out _));
+            var invalid = parts[0].Duplicate();
+            invalid.data[invalid.offset + 11] = invalid.data[invalid.offset + 12];
+            Assert.IsFalse(layer.Receive(invalid, out _));
+            Assert.AreEqual(1, layer.pendingCount);
+            Assert.AreEqual(original.length, layer.pendingBytes);
+
+            for (int i = parts.Count - 1; i > 0; --i)
+                Assert.IsFalse(layer.Receive(parts[i], out _));
+            Assert.IsTrue(layer.Receive(parts[0], out var complete));
+            Assert.AreEqual(original, complete);
+            Assert.AreEqual(0, layer.pendingCount);
+            Assert.AreEqual(0, layer.pendingBytes);
         }
 
         [Test]
