@@ -272,16 +272,15 @@ namespace PurrNet
             if (!instance || ApplicationContext.isQuitting)
                 return;
 
-            var identities = ListPool<NetworkIdentity>.Instantiate();
+            using var lease = DisposableList<NetworkIdentity>.Create();
+            var identities = lease.list;
             instance.GetComponentsInChildren(true, identities);
 
-            if (identities.Count > 0)
+            for (int i = 0; i < identities.Count; i++)
             {
-                for (int i = 0; i < identities.Count; i++)
+                if (identities[i])
                     identities[i].Despawn();
             }
-
-            ListPool<NetworkIdentity>.Destroy(identities);
         }
 
         #endregion

@@ -13,8 +13,12 @@ namespace PurrNet.Profiler
         public readonly List<int> forwardedBytes = ListPool<int>.Instantiate();
         public readonly List<DroppedSample> droppedMessages = ListPool<DroppedSample>.Instantiate();
 
+        private bool _disposed;
+
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
             for (var i = 0; i < receivedRpcs.Count; i++) receivedRpcs[i].Dispose();
             for (var i = 0; i < sentRpcs.Count; i++) sentRpcs[i].Dispose();
             for (var i = 0; i < receivedBroadcasts.Count; i++) receivedBroadcasts[i].Dispose();

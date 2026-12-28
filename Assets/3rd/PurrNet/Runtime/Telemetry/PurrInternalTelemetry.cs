@@ -56,6 +56,9 @@ namespace PurrNet
             return _installationId;
         }
 
+#if PURRNET_NO_TELEMETRY
+        internal static void SendEvent(string eventType, Dictionary<string, object> metadata) { }
+#else
         internal static async void SendEvent(string eventType, Dictionary<string, object> metadata)
         {
             try
@@ -83,7 +86,7 @@ namespace PurrNet
                 var json = PurrJson.Serialize(payload);
                 var bodyRaw = Encoding.UTF8.GetBytes(json);
 
-                var request = new UnityWebRequest(ENDPOINT, "POST");
+                using var request = new UnityWebRequest(ENDPOINT, "POST");
                 request.uploadHandler = new UploadHandlerRaw(bodyRaw);
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.SetRequestHeader("Content-Type", "application/json");
@@ -92,14 +95,14 @@ namespace PurrNet
                 var op = request.SendWebRequest();
                 op.completed += _ => tcs.TrySetResult(true);
                 await tcs.Task;
-
-                request.Dispose();
             }
             catch
             {
                 // Silent failure, we don't want to disrupt Unity because of telemetry :-)
             }
         }
+
+#endif
 
         static void LoadProjectIdFromResources()
         {

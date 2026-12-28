@@ -28,6 +28,39 @@ namespace PurrNet.Tests
         [UnityTest]
         public IEnumerator ThreadedSocketsReconnectAndRelisten() => ExerciseLoopback(true);
 
+        [Test]
+        public void UnknownHostWithoutPeerFailsOnceAndAllowsAnotherAttempt()
+        {
+            // Inject LiteNetLib's null-peer event during startup without opening sockets or querying DNS.
+            _root = new GameObject("Offline UDP resolution");
+            _root.SetActive(false);
+            _client = AddEndpoint("Client");
+            var disconnect = typeof(UDPTransport).GetMethod("OnClientDisconnected", Private);
+            var infoType = disconnect.GetParameters()[1].ParameterType;
+            var reason = infoType.GetField("Reason");
+            var info = Activator.CreateInstance(infoType);
+            reason.SetValue(info, Enum.Parse(reason.FieldType, "UnknownHost"));
+            void Fail() => disconnect.Invoke(_client, new object[] { null, info });
+
+            var failures = new List<(bool valid, DisconnectReason reason, bool server, ConnectionState state)>();
+            _client.onDisconnected += (conn, why, server) =>
+                failures.Add((conn.isValid, why, server, _client.clientState));
+            _client.onConnectionState += (state, server) =>
+            {
+                if (!server && state == ConnectionState.Connecting)
+                    Fail();
+            };
+
+            for (int attempt = 1; attempt <= 2; ++attempt)
+            {
+                _client.Connect("127.0.0.1", 0);
+                Fail();
+                Assert.AreEqual(attempt, failures.Count);
+                Assert.AreEqual((false, DisconnectReason.ConnectionFailed, false, ConnectionState.Disconnected),
+                    failures[attempt - 1]);
+            }
+        }
+
         [TestCase(Channel.ReliableUnordered, 0)]
         [TestCase(Channel.UnreliableSequenced, 1)]
         [TestCase(Channel.ReliableOrdered, 2)]

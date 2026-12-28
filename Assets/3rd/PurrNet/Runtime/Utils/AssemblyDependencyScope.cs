@@ -15,6 +15,7 @@ namespace PurrNet.Utils
             for (int i = 0; i < loaded.Length; i++)
             {
                 var assembly = loaded[i];
+                if (assembly == null || names.ContainsKey(assembly)) continue;
                 string name;
                 try { name = assembly.GetName().Name; }
                 catch { continue; }
@@ -38,28 +39,52 @@ namespace PurrNet.Utils
                 catch { references[name] = null; }
             }
 
-            var targetName = target.GetName().Name;
-            var result = new HashSet<Assembly>();
-            for (int i = 0; i < loaded.Length; i++)
+            // Walk the reverse graph once, including unresolved and ambiguous names.
+            // A closed cycle with no path to the target remains ineligible.
+            var dependents = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var eligible = new HashSet<string>(StringComparer.Ordinal);
+            var pending = new Queue<string>();
+            void Include(string name)
             {
-                var assembly = loaded[i];
-                if (assembly == target || !names.TryGetValue(assembly, out var name) ||
-                    MayReference(name, targetName, references, new HashSet<string>(StringComparer.Ordinal)))
+                if (eligible.Add(name)) pending.Enqueue(name);
+            }
+
+            Include(target.GetName().Name);
+            foreach (var pair in references)
+            {
+                if (pair.Value == null)
+                {
+                    Include(pair.Key);
+                    continue;
+                }
+
+                foreach (var dependency in pair.Value)
+                {
+                    if (dependency == null || !references.ContainsKey(dependency))
+                    {
+                        Include(pair.Key);
+                        break;
+                    }
+                    if (!dependents.TryGetValue(dependency, out var list))
+                        dependents[dependency] = list = new List<string>();
+                    list.Add(pair.Key);
+                }
+            }
+
+            while (pending.Count > 0)
+            {
+                if (!dependents.TryGetValue(pending.Dequeue(), out var list)) continue;
+                foreach (var name in list) Include(name);
+            }
+
+            var result = new HashSet<Assembly>();
+            foreach (var assembly in loaded)
+            {
+                if (assembly == null) continue;
+                if (assembly == target || !names.TryGetValue(assembly, out var name) || eligible.Contains(name))
                     result.Add(assembly);
             }
             return result;
-        }
-
-        private static bool MayReference(string name, string target, Dictionary<string, string[]> references,
-            HashSet<string> visited)
-        {
-            if (name == target) return true;
-            if (name == null || !references.TryGetValue(name, out var dependencies) || dependencies == null)
-                return true;
-            if (!visited.Add(name)) return false;
-            for (int i = 0; i < dependencies.Length; i++)
-                if (MayReference(dependencies[i], target, references, visited)) return true;
-            return false;
         }
     }
 }

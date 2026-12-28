@@ -114,6 +114,45 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void EmptyArraysSharingStorageStillOwnIndependentLeases()
+        {
+            using var baseline = DisposableArray<int>.Create(Array.Empty<int>());
+            using var next = DisposableArray<int>.Create(new[] { 3 });
+            using var previous = DisposableArray<int>.Create(Array.Empty<int>());
+            using var output = Delta(baseline, next, previous);
+            Assert.IsTrue(previous.isDisposed);
+            Assert.IsFalse(baseline.isDisposed);
+            CollectionAssert.AreEqual(next, output);
+        }
+
+        [TestCase(0, false)]
+        [TestCase(1, false)]
+        [TestCase(0, true)]
+        [TestCase(1, true)]
+        public void ShorterArrayDeltaRetiresOnlyTheIndependentOutput(int length, bool aliasesBaseline)
+        {
+            using var baseline = DisposableArray<int>.Create(new[] { 4, 1, 7 });
+            using var target = DisposableArray<int>.Create(length == 0 ? Array.Empty<int>() : new[] { 1 });
+            var destination = aliasesBaseline ? baseline : DisposableArray<int>.Create(new[] { 9, 8, 7, 6 });
+            var previous = destination;
+            try
+            {
+                destination = Delta(baseline, target, destination);
+                Assert.IsFalse(destination.isDisposed);
+                Assert.AreEqual(length, destination.Count);
+                CollectionAssert.AreEqual(target, destination);
+                Assert.AreEqual(!aliasesBaseline, previous.isDisposed);
+                destination.Dispose();
+                CollectionAssert.AreEqual(new[] { 4, 1, 7 }, baseline);
+            }
+            finally
+            {
+                destination.Dispose();
+                if (!aliasesBaseline) previous.Dispose();
+            }
+        }
+
+        [Test]
         public void DictionaryOrderChangesBecomeTheBaselineForSubsequentValueEdits()
         {
             var first = DisposableDictionary<int, int>.Create();

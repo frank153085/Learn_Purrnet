@@ -1,6 +1,4 @@
 using System;
-using System.Text;
-using PurrNet.Logging;
 using PurrNet.Modules;
 using PurrNet.Packing;
 using UnityEngine;
@@ -16,11 +14,17 @@ namespace PurrNet
 
         public static implicit operator T(Reference<T> reference)
         {
-            return reference._reference;
+            return reference?._reference;
         }
 
         public void SetReference(T reference)
         {
+            // Late observers read this field even on a dedicated server, which
+            // does not receive its own ObserversRpc.
+            if (!isSpawned || isServer)
+                _reference = reference;
+            if (!isSpawned) return;
+
             var trs = reference ? reference.transform : null;
             var componentIdx = reference ? reference.GetComponentIndex() : -1;
             SetReferenceRpc(trs, componentIdx);

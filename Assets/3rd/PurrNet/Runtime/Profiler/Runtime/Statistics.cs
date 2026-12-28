@@ -27,6 +27,7 @@ namespace PurrNet.Profiler
         public static bool shouldTrack => !paused && (inspecting > 0 || aggregating > 0);
 
         private static bool shouldSample => !paused && inspecting > 0;
+        private static bool shouldAggregate => !paused && aggregating > 0;
 
         private struct Counter
         {
@@ -96,7 +97,7 @@ namespace PurrNet.Profiler
 
         public static void ReceivedBroadcast(Type type, ArraySegment<byte> data)
         {
-            if (aggregating > 0)
+            if (shouldAggregate)
                 AggregateBroadcast(type, data.Count, sent: false);
             if (!shouldSample) return;
             _currentSample.receivedBroadcasts.Add(new BroadcastSample(type, data));
@@ -104,7 +105,7 @@ namespace PurrNet.Profiler
 
         public static void SentBroadcast(Type type, ArraySegment<byte> data)
         {
-            if (aggregating > 0)
+            if (shouldAggregate)
                 AggregateBroadcast(type, data.Count, sent: true);
             if (!shouldSample) return;
             _currentSample.sentBroadcasts.Add(new BroadcastSample(type, data));
@@ -112,7 +113,7 @@ namespace PurrNet.Profiler
 
         public static void DroppedMessage(Type type, FragmentDropReason reason, int bytes)
         {
-            if (aggregating > 0)
+            if (shouldAggregate)
             {
                 var key = new DroppedKey(type, reason);
                 _droppedAgg.TryGetValue(key, out var c);
@@ -126,7 +127,7 @@ namespace PurrNet.Profiler
 
         public static void ForwardedBytes(int bytesSent)
         {
-            if (aggregating > 0)
+            if (shouldAggregate)
             {
                 _forwardedCount++;
                 _forwardedBytes += bytesSent;
@@ -137,7 +138,7 @@ namespace PurrNet.Profiler
 
         public static void ReceivedRPC(Type type, RPCType rpcType, string method, BitData data, UnityEngine.Object context)
         {
-            if (aggregating > 0)
+            if (shouldAggregate)
                 AggregateRpc(type, rpcType, method, data.byteLength, sent: false);
             if (!shouldSample) return;
             _currentSample.receivedRpcs.Add(new RpcsSample(type, rpcType, method, data, context));
@@ -145,7 +146,7 @@ namespace PurrNet.Profiler
 
         public static void SentRPC(Type type, RPCType rpcType, string method, BitData data, UnityEngine.Object context)
         {
-            if (aggregating > 0)
+            if (shouldAggregate)
                 AggregateRpc(type, rpcType, method, data.byteLength, sent: true);
             if (!shouldSample) return;
             _currentSample.sentRpcs.Add(new RpcsSample(type, rpcType, method, data, context));
@@ -188,20 +189,26 @@ namespace PurrNet.Profiler
             _broadcastAgg[type] = c;
         }
 
+        // Multiple inspectors share the current capture. Joining an active capture
+        // must not discard the counters of the first inspector.
         public static void BeginAggregation()
+        {
+            if (aggregating++ == 0) ClearAggregation();
+        }
+
+        private static void ClearAggregation()
         {
             _rpcAgg.Clear();
             _broadcastAgg.Clear();
             _droppedAgg.Clear();
             _forwardedCount = 0;
             _forwardedBytes = 0;
-            aggregating++;
         }
 
         public static List<BandwidthEntry> EndAggregation()
         {
-            if (aggregating > 0)
-                aggregating--;
+            if (aggregating <= 0) return new List<BandwidthEntry>();
+            aggregating--;
 
             var list = new List<BandwidthEntry>(_rpcAgg.Count + _broadcastAgg.Count + 1);
 
@@ -255,6 +262,7 @@ namespace PurrNet.Profiler
                 });
             }
 
+            if (aggregating == 0) ClearAggregation();
             list.Sort((a, b) => (b.sentBytes + b.recvBytes).CompareTo(a.sentBytes + a.recvBytes));
             return list;
         }

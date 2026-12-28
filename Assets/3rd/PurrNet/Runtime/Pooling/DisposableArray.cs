@@ -55,6 +55,10 @@ namespace PurrNet.Pooling
 
         public bool isDisposed => !_shouldDispose || !DisposableLeasePool.IsValid(_lease, _leaseVersion);
 
+        internal bool SharesLeaseWith(DisposableArray<T> other) =>
+            ReferenceEquals(_lease, other._lease) && _leaseVersion == other._leaseVersion &&
+            !isDisposed && !other.isDisposed;
+
         public int IndexOf(T item)
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
@@ -79,32 +83,21 @@ namespace PurrNet.Pooling
                 if (isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
                 if (index >= Count || index < 0)
                     throw new IndexOutOfRangeException($"Index {index} is out of range for list of size {Count}.");
-                return array[index];
+                return _array[index];
             }
             set
             {
                 if (isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
                 if (index >= Count || index < 0)
                     throw new IndexOutOfRangeException($"Index {index} is out of range for list of size {Count}.");
-                array[index] = value;
+                _array[index] = value;
             }
         }
 
         public static DisposableArray<T> Create(int size)
         {
-            var rented = ArrayPool<T>.Shared.Rent(size);
-#if UNITY_EDITOR && PURR_LEAKS_CHECK
-            AllocationTracker.Track(rented);
-#endif
-            Array.Clear(rented, 0, size);
-
-            var result = new DisposableArray<T>
-            {
-                array = rented,
-                Count = size,
-                _shouldDispose = true
-            };
-            result._lease = DisposableLeasePool.Rent(out result._leaseVersion);
+            var result = CreateUninitialized(size);
+            Array.Clear(result._array, 0, size);
             return result;
         }
 
@@ -130,82 +123,73 @@ namespace PurrNet.Pooling
 
         public static DisposableArray<T> Create(DisposableArray<T> copyFrom)
         {
-            var array = ArrayPool<T>.Shared.Rent(copyFrom.Count);
-#if UNITY_EDITOR && PURR_LEAKS_CHECK
-            AllocationTracker.Track(array);
-#endif
-            Array.Copy(copyFrom.array, array, copyFrom.Count);
-            var result = new DisposableArray<T>
-            {
-                array = array,
-                Count = copyFrom.Count,
-                _shouldDispose = true
-            };
-            result._lease = DisposableLeasePool.Rent(out result._leaseVersion);
+            if (copyFrom.isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
+            var result = CreateUninitialized(copyFrom.Count);
+            Array.Copy(copyFrom._array, result._array, copyFrom.Count);
             return result;
         }
 
         public static DisposableArray<T> Create(IList<T> copyFrom)
         {
-            var array = ArrayPool<T>.Shared.Rent(copyFrom.Count);
-#if UNITY_EDITOR && PURR_LEAKS_CHECK
-            AllocationTracker.Track(array);
-#endif
-            copyFrom.CopyTo(array, 0);
-            var result = new DisposableArray<T>
+            var result = CreateUninitialized(copyFrom.Count);
+            try
             {
-                array = array,
-                Count = copyFrom.Count,
-                _shouldDispose = true
-            };
-            result._lease = DisposableLeasePool.Rent(out result._leaseVersion);
-            return result;
+                copyFrom.CopyTo(result._array, 0);
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
         }
 
-        public static DisposableArray<T> Create(T[] copyFrom)
-        {
-            var array = ArrayPool<T>.Shared.Rent(copyFrom.Length);
-#if UNITY_EDITOR && PURR_LEAKS_CHECK
-            AllocationTracker.Track(array);
-#endif
-            if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
-            {
-                for (int i = 0; i < copyFrom.Length; i++)
-                    array[i] = PurrCopy<T>.Copy(copyFrom[i]);
-            }
-            else Array.Copy(copyFrom, array, copyFrom.Length);
+        public static DisposableArray<T> Create(T[] copyFrom) => CopyElements(copyFrom, copyFrom.Length);
 
-            var result = new DisposableArray<T>
+        private static DisposableArray<T> CopyElements(T[] source, int count, DisposableArray<T> owner = default)
+        {
+            var result = CreateUninitialized(count);
+            try
             {
-                array = array,
-                Count = copyFrom.Length,
-                _shouldDispose = true
-            };
-            result._lease = DisposableLeasePool.Rent(out result._leaseVersion);
-            return result;
+                if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        // A custom copier can return or resize the source during this call.
+                        // Never expose a ref into pooled storage across user code.
+                        var item = source[i];
+                        var copy = PurrCopy<T>.Copy(in item);
+                        if (owner._lease != null && owner.isDisposed)
+                            throw new ObjectDisposedException(nameof(DisposableArray<T>));
+                        result._array[i] = copy;
+                    }
+                }
+                else Array.Copy(source, result._array, count);
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            if (isDisposed) return;
+            if (!DisposableLeasePool.TryReturn(_lease, _leaseVersion)) return;
             var rented = _array;
+            this = default;
 #if UNITY_EDITOR && PURR_LEAKS_CHECK
             AllocationTracker.UnTrack(rented);
 #endif
             ArrayPool<T>.Shared.Return(rented, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
-            array = null;
-            _shouldDispose = false;
-            Count = 0;
-            DisposableLeasePool.Return(_lease, _leaseVersion);
-            _lease = null;
-            _leaseVersion = 0;
         }
 
         public Enumerator GetEnumerator()
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
             NotifyUsage();
-            return new Enumerator(array, Count);
+            return new Enumerator(this);
         }
 
         IEnumerator<T> IEnumerable<T>.GetEnumerator()
@@ -224,21 +208,20 @@ namespace PurrNet.Pooling
 
         public struct Enumerator : IEnumerator<T>
         {
-            private readonly T[] _array;
-            private readonly int _count;
+            private readonly DisposableArray<T> _source;
             private int _index;
 
-            internal Enumerator(T[] array, int count)
+            internal Enumerator(DisposableArray<T> source)
             {
-                _array = array;
-                _count = count;
+                _source = source;
                 _index = -1;
             }
 
             public bool MoveNext()
             {
+                if (_source.isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
                 int next = _index + 1;
-                if (next >= _count)
+                if (next >= _source.Count)
                     return false;
                 _index = next;
                 return true;
@@ -249,7 +232,7 @@ namespace PurrNet.Pooling
                 _index = -1;
             }
 
-            public T Current => _array[_index];
+            public T Current => _source[_index];
 
             object IEnumerator.Current => Current;
 
@@ -258,24 +241,27 @@ namespace PurrNet.Pooling
             }
         }
 
+        /// <summary>
+        /// Grows the logical count to at least <paramref name="valueCount"/> and clears new elements.
+        /// Requests at or below the current count leave the array and lease unchanged.
+        /// </summary>
+        /// <remarks>
+        /// Growth replaces this value and expires old copies and enumerators. Call on a writable
+        /// variable or ref parameter, then dispose that updated value in a finally block.
+        /// </remarks>
         public void Resize(int valueCount)
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableArray<T>));
             if (Count >= valueCount)
                 return;
 
-            var newArray = ArrayPool<T>.Shared.Rent(valueCount);
-            Array.Copy(array, newArray, Count);
-            Array.Clear(newArray, Count, valueCount - Count);
-            var oldArray = _array;
-#if UNITY_EDITOR && PURR_LEAKS_CHECK
-            AllocationTracker.UnTrack(oldArray);
-            AllocationTracker.Track(newArray);
-#endif
-            ArrayPool<T>.Shared.Return(oldArray, RuntimeHelpers.IsReferenceOrContainsReferences<T>());
-            array = newArray;
-            Count = valueCount;
-            NotifyUsage();
+            // The buffer is part of the lease. All struct copies and enumerators
+            // must expire before the previous array can be rented again.
+            var replacement = CreateUninitialized(valueCount);
+            Array.Copy(_array, replacement._array, Count);
+            Array.Clear(replacement._array, Count, valueCount - Count);
+            Dispose();
+            this = replacement;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -295,15 +281,7 @@ namespace PurrNet.Pooling
             if (isDisposed)
                 return default;
 
-            if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
-            {
-                var res = Create(Count);
-                for (var i = Count - 1; i >= 0; --i)
-                    res[i] = PurrCopy<T>.Copy(in array[i]);
-                return res;
-            }
-
-            return Create(this);
+            return CopyElements(_array, Count, this);
         }
 
         public bool Equals(DisposableArray<T> other)

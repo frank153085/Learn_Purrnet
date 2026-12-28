@@ -5,18 +5,16 @@ namespace PurrNet.Pooling
 {
     public class ListPool<T> : GenericPool<List<T>>
     {
-#if UNITY_EDITOR
         [ThreadStatic]
-#endif
         private static ListPool<T> _instance;
+        private static ListPool<T> instance => _instance ??= new ListPool<T>();
 
+        // Class zero contains only empty buffers. Positive capacities use their bit length.
         private const int CapacityClasses = 32;
 
         private readonly Stack<List<T>>[] _classes = new Stack<List<T>>[CapacityClasses];
         private int _count;
         private int _lastReturnedClass;
-
-        static ListPool() => _instance = new ListPool<T>();
 
         static List<T> Factory() => new List<T>();
 
@@ -28,12 +26,12 @@ namespace PurrNet.Pooling
 
         public override int count => _count;
 
-        public static int GetCount() => _instance.count;
+        public static int GetCount() => instance.count;
 
         static int ClassOf(int capacity)
         {
             int c = 0;
-            while (capacity > 1)
+            while (capacity > 0)
             {
                 capacity >>= 1;
                 c++;
@@ -41,7 +39,7 @@ namespace PurrNet.Pooling
             return c;
         }
 
-        static int FitClass(int minCapacity) => minCapacity <= 1 ? 0 : ClassOf(minCapacity - 1) + 1;
+        static int FitClass(int minCapacity) => ClassOf(minCapacity - 1) + 1;
 
         // Prefers the class of the last returned list, so a rent right after a return reuses it.
         public override List<T> Allocate()
@@ -87,7 +85,7 @@ namespace PurrNet.Pooling
                 }
             }
 
-            return new List<T>(fit < CapacityClasses - 1 ? 1 << fit : minCapacity);
+            return new List<T>(fit < CapacityClasses ? 1 << (fit - 1) : minCapacity);
         }
 
         public override void Delete(List<T> list)
@@ -101,10 +99,7 @@ namespace PurrNet.Pooling
 
         public static List<T> Instantiate()
         {
-#if UNITY_EDITOR
-            _instance ??= new ListPool<T>();
-#endif
-            var allocated =  _instance.Allocate();
+            var allocated = instance.Allocate();
 #if UNITY_EDITOR && PURR_LEAKS_CHECK
             AllocationTracker.Track(allocated);
 #endif
@@ -116,10 +111,7 @@ namespace PurrNet.Pooling
         /// </summary>
         public static List<T> Instantiate(int minCapacity)
         {
-#if UNITY_EDITOR
-            _instance ??= new ListPool<T>();
-#endif
-            var allocated = _instance.Allocate(minCapacity);
+            var allocated = instance.Allocate(minCapacity);
 #if UNITY_EDITOR && PURR_LEAKS_CHECK
             AllocationTracker.Track(allocated);
 #endif
@@ -131,7 +123,7 @@ namespace PurrNet.Pooling
 #if UNITY_EDITOR && PURR_LEAKS_CHECK
             AllocationTracker.UnTrack(list);
 #endif
-            _instance.Delete(list);
+            instance.Delete(list);
         }
     }
 }

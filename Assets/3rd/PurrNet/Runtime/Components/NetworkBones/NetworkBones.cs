@@ -63,8 +63,16 @@ namespace PurrNet
 
         protected override void OnSpawned()
         {
-            _sendDelta = 1f / _sendRatePerSecond;
+            _accumulateTime = 0f;
+            _sendDelta = 1f / Mathf.Max(1, _sendRatePerSecond);
             _rig.Rebuild(this, _sendDelta, _minBufferSize, _maxBufferSize);
+        }
+
+        protected override void OnDespawned()
+        {
+            _rig.Clear();
+            _clientDeltaModule = null;
+            _serverDeltaModule = null;
         }
 
         protected override void OnSpawned(bool asServer)
@@ -81,26 +89,25 @@ namespace PurrNet
         {
             networkManager.TryGetModule<DeltaModule>(out _serverDeltaModule, true);
             networkManager.TryGetModule<DeltaModule>(out _clientDeltaModule, false);
-            _cachedIsController = IsController(_ownerAuth);
+            RefreshController(hasConnectedOwner);
         }
 
-        protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
+        private void RefreshController(bool connected)
         {
-            _cachedConnectedOwner = hasConnectedOwner;
+            _cachedConnectedOwner = connected;
             _cachedIsController = IsController(_ownerAuth);
+            _accumulateTime = 0f;
+            // Buffered poses came from the previous controller.
+            if (_rig.initialized)
+                _rig.Teleport();
         }
 
-        protected override void OnOwnerDisconnected(PlayerID ownerId)
-        {
-            _cachedConnectedOwner = false;
-            _cachedIsController = IsController(_ownerAuth);
-        }
+        protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer) =>
+            RefreshController(hasConnectedOwner);
 
-        protected override void OnOwnerReconnected(PlayerID ownerId)
-        {
-            _cachedConnectedOwner = hasConnectedOwner;
-            _cachedIsController = IsController(_ownerAuth);
-        }
+        protected override void OnOwnerDisconnected(PlayerID ownerId) => RefreshController(false);
+
+        protected override void OnOwnerReconnected(PlayerID ownerId) => RefreshController(hasConnectedOwner);
 
         private void OnEnable()
         {
@@ -253,14 +260,15 @@ namespace PurrNet
 
         private bool ValidateBoneRange(PackedUInt startingIdx, PackedUInt count)
         {
-            if (startingIdx.value + count.value <= (uint)_rig.count)
+            ulong end = (ulong)startingIdx.value + count.value;
+            if (end <= (uint)_rig.count)
                 return true;
 
             if (!_loggedBoneMismatch)
             {
                 _loggedBoneMismatch = true;
                 PurrLogger.LogError(
-                    $"NetworkBones '{name}': bone set mismatch, peer synced bones {startingIdx.value}..{startingIdx.value + count.value} but only {_rig.count} were gathered locally. " +
+                    $"NetworkBones '{name}': bone set mismatch, peer synced bones {startingIdx.value}..{end} but only {_rig.count} were gathered locally. " +
                     "The rigs differ between peers (mesh import settings, stripped transforms or extraBones mismatch); ignoring their bone data.", this);
             }
 
@@ -279,10 +287,12 @@ namespace PurrNet
 
             for (uint b = 0; b < _rig.count; b++)
             {
-                if (writtenAny && packer.positionInBytes + MAX_BONE_ENTRY_SIZE > MTU)
+                if (b > lastIndex && packer.positionInBytes + MAX_BONE_ENTRY_SIZE > MTU)
                 {
-                    var count = b - lastIndex;
-                    forward(observer, lastIndex, count, packer);
+                    // Even unchanged entries write baseline metadata. Drop an all-unchanged
+                    // prefix at the same boundary where a changed chunk would be sent.
+                    if (writtenAny)
+                        forward(observer, lastIndex, b - lastIndex, packer);
 
                     cache = default;
                     lastIndex = b;

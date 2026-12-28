@@ -34,6 +34,21 @@ namespace PurrNet
         internal uint playbackCommandsSent { get; private set; }
         internal uint playbackCommandsApplied { get; private set; }
 
+        private bool CanControlSource() => _audioSource && IsController(_ownerAuth);
+
+        protected override void OnPoolReset()
+        {
+            _dirtyFlags = AudioDirtyFlags.None;
+            playbackCommandsSent = playbackCommandsApplied = 0;
+            if (_audioSource) _audioSource.Stop();
+        }
+
+        protected override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
+        {
+            if (_ownerAuth && oldOwner != newOwner)
+                _dirtyFlags = AudioDirtyFlags.None;
+        }
+
         private void Reset()
         {
             _audioSource = GetComponent<AudioSource>();
@@ -133,7 +148,8 @@ namespace PurrNet
         {
             if (!_audioSource) return;
 
-            _audioSource.clip = state.clip;
+            bool alreadyPlaying = state.clip && _audioSource.clip == state.clip && _audioSource.isPlaying;
+            if (_audioSource.clip != state.clip) _audioSource.clip = state.clip;
             _audioSource.volume = state.volume;
             _audioSource.pitch = state.pitch;
             _audioSource.loop = state.loop;
@@ -146,11 +162,11 @@ namespace PurrNet
             {
                 case AudioPlayState.Playing:
                     SetPlaybackTime(state.time);
-                    _audioSource.Play();
+                    if (!alreadyPlaying && state.clip) _audioSource.Play();
                     break;
                 case AudioPlayState.Paused:
                     SetPlaybackTime(state.time);
-                    _audioSource.Play();
+                    if (!alreadyPlaying && state.clip) _audioSource.Play();
                     _audioSource.Pause();
                     break;
                 case AudioPlayState.Stopped:
@@ -162,18 +178,18 @@ namespace PurrNet
 
         protected override void OnObserverAdded(PlayerID player)
         {
-            if (!IsController(_ownerAuth))
+            // The server already applied remote owner changes and can also seed late observers.
+            if (!_audioSource || player.isBot)
                 return;
-
-            var state = CaptureState();
 
             if (isServer)
             {
-                ReconcileState(player, state);
+                if (TryGetSendTarget(player, _ownerAuth && hasConnectedOwner, out var target))
+                    ReconcileState(target, CaptureState());
             }
-            else
+            else if (IsController(_ownerAuth))
             {
-                ForwardReconcileToServer(player, state);
+                ForwardReconcileToServer(player, CaptureState());
             }
         }
 
@@ -186,7 +202,7 @@ namespace PurrNet
         {
             if (_dirtyFlags == AudioDirtyFlags.None) return;
 
-            if (!IsController(_ownerAuth))
+            if (!CanControlSource())
             {
                 _dirtyFlags = AudioDirtyFlags.None;
                 return;
@@ -194,7 +210,9 @@ namespace PurrNet
 
             var state = CaptureState();
             var packet = new AudioSourceDelta { flags = _dirtyFlags, state = state };
-            bool needsReliable = forceReliable || (_dirtyFlags & AudioDirtyFlags.ReliableMask) != 0;
+            bool needsReliable = forceReliable || (packet.flags & AudioDirtyFlags.ReliableMask) != 0;
+            // The send callback may change the source again. Consume only the captured flags.
+            _dirtyFlags = AudioDirtyFlags.None;
 
             if (isServer)
             {
@@ -210,8 +228,6 @@ namespace PurrNet
                 else
                     ForwardDeltaToServer(packet);
             }
-
-            _dirtyFlags = AudioDirtyFlags.None;
         }
 
         void SendPlaybackCommand(AudioPlaybackCommandType type, float playbackTime)
@@ -219,6 +235,7 @@ namespace PurrNet
             // Configuration changes made immediately before a playback action must arrive first.
             // Using the reliable lane here also keeps them ordered with the playback command.
             FlushDirtyState(true);
+            if (!CanControlSource()) return;
 
             var command = new AudioPlaybackCommand
             {
@@ -273,7 +290,7 @@ namespace PurrNet
             get => _audioSource ? _audioSource.clip : null;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.clip = value;
                 _dirtyFlags |= AudioDirtyFlags.Clip;
             }
@@ -287,7 +304,7 @@ namespace PurrNet
             get => _audioSource ? _audioSource.volume : 0f;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.volume = value;
                 _dirtyFlags |= AudioDirtyFlags.Volume;
             }
@@ -301,7 +318,7 @@ namespace PurrNet
             get => _audioSource ? _audioSource.pitch : 1f;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.pitch = value;
                 _dirtyFlags |= AudioDirtyFlags.Pitch;
             }
@@ -315,7 +332,7 @@ namespace PurrNet
             get => _audioSource && _audioSource.loop;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.loop = value;
                 _dirtyFlags |= AudioDirtyFlags.Loop;
             }
@@ -329,7 +346,7 @@ namespace PurrNet
             get => _audioSource && _audioSource.mute;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.mute = value;
                 _dirtyFlags |= AudioDirtyFlags.Mute;
             }
@@ -343,7 +360,7 @@ namespace PurrNet
             get => _audioSource ? _audioSource.spatialBlend : 0f;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.spatialBlend = value;
                 _dirtyFlags |= AudioDirtyFlags.SpatialBlend;
             }
@@ -357,7 +374,7 @@ namespace PurrNet
             get => _audioSource ? _audioSource.minDistance : 1f;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.minDistance = value;
                 _dirtyFlags |= AudioDirtyFlags.MinDistance;
             }
@@ -371,7 +388,7 @@ namespace PurrNet
             get => _audioSource ? _audioSource.maxDistance : 500f;
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 _audioSource.maxDistance = value;
                 _dirtyFlags |= AudioDirtyFlags.MaxDistance;
             }
@@ -385,7 +402,7 @@ namespace PurrNet
             get => GetPlaybackTime();
             set
             {
-                if (!IsController(_ownerAuth)) return;
+                if (!CanControlSource()) return;
                 SetPlaybackTime(value);
                 _dirtyFlags |= AudioDirtyFlags.Time;
             }
@@ -398,7 +415,7 @@ namespace PurrNet
         /// </summary>
         public void Play()
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!CanControlSource()) return;
 
             // Play is a new playback event. Start from zero unless the networked time property
             // was explicitly assigned immediately before this call.
@@ -413,7 +430,7 @@ namespace PurrNet
         /// </summary>
         public void Play(AudioClip audioClip)
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!CanControlSource()) return;
             _audioSource.clip = audioClip;
             _dirtyFlags |= AudioDirtyFlags.Clip;
             _audioSource.Play();
@@ -425,7 +442,7 @@ namespace PurrNet
         /// </summary>
         public void Stop()
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!CanControlSource()) return;
             _audioSource.Stop();
             SendPlaybackCommand(AudioPlaybackCommandType.Stop, 0f);
         }
@@ -435,7 +452,7 @@ namespace PurrNet
         /// </summary>
         public void Pause()
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!CanControlSource()) return;
             _audioSource.Pause();
             SendPlaybackCommand(AudioPlaybackCommandType.Pause, GetPlaybackTime());
         }
@@ -445,7 +462,7 @@ namespace PurrNet
         /// </summary>
         public void UnPause()
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!CanControlSource()) return;
             _audioSource.UnPause();
             SendPlaybackCommand(AudioPlaybackCommandType.UnPause, GetPlaybackTime());
         }
@@ -459,7 +476,7 @@ namespace PurrNet
         /// <param name="volumeScale">Volume scale for this one-shot (default 1.0)</param>
         public void PlayOneShot(AudioClip audioClip, float volumeScale = 1f)
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!CanControlSource()) return;
 
             FlushDirtyState(true);
             _audioSource.PlayOneShot(audioClip, volumeScale);

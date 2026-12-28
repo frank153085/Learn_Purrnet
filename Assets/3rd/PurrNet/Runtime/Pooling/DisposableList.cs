@@ -43,17 +43,21 @@ namespace PurrNet.Pooling
             int targetCapacity = count + Math.Max(count >> 2, 8);
             var copy = Create(targetCapacity);
 
-            if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+            try
             {
-                for (var i = 0; i < count; ++i)
-                    copy.Add(PurrCopy<T>.Copy(_list[i]));
+                if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                {
+                    for (var i = 0; i < count; ++i)
+                        copy.Add(PurrCopy<T>.Copy(this[i]));
+                }
+                else copy._list.AddRange(_list);
+                return copy;
             }
-            else
+            catch
             {
-                copy._list.AddRange(_list);
+                copy.Dispose();
+                throw;
             }
-
-            return copy;
         }
 
         public bool Equals(DisposableList<T> other)
@@ -98,45 +102,41 @@ namespace PurrNet.Pooling
 
         public static DisposableList<T> Create(DisposableList<T> copyFrom)
         {
-            var val = new DisposableList<T>();
             int count = copyFrom.Count;
-            val._list = ListPool<T>.Instantiate(count + Math.Max(count >> 2, 8));
-
-            int c = copyFrom.Count;
-            for (var i = 0; i < c; ++i)
-                val._list.Add(copyFrom[i]);
-
-            val._isAllocated = true;
-            val._shouldDispose = true;
-            val._lease = DisposableLeasePool.Rent(out val._leaseVersion);
-            return val;
+            var result = Create(count + Math.Max(count >> 2, 8));
+            result._list.AddRange(copyFrom._list);
+            return result;
         }
 
         public static DisposableList<T> Create(IList<T> copyFrom)
         {
-            var val = new DisposableList<T>();
             int count = copyFrom.Count;
-            val._list = ListPool<T>.Instantiate(count + Math.Max(count >> 2, 8));
-
-            int c = copyFrom.Count;
-            for (var i = 0; i < c; ++i)
-                val._list.Add(copyFrom[i]);
-
-            val._isAllocated = true;
-            val._shouldDispose = true;
-            val._lease = DisposableLeasePool.Rent(out val._leaseVersion);
-            return val;
+            var result = Create(count + Math.Max(count >> 2, 8));
+            try
+            {
+                for (int i = 0; i < count; i++) result._list.Add(copyFrom[i]);
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
         }
 
         public static DisposableList<T> Create(IEnumerable<T> copyFrom)
         {
-            var val = new DisposableList<T>();
-            val._list = ListPool<T>.Instantiate();
-            val._list.AddRange(copyFrom);
-            val._isAllocated = true;
-            val._shouldDispose = true;
-            val._lease = DisposableLeasePool.Rent(out val._leaseVersion);
-            return val;
+            var result = Create();
+            try
+            {
+                result._list.AddRange(copyFrom);
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
         }
 
         public static DisposableList<T> Create()
@@ -183,16 +183,12 @@ namespace PurrNet.Pooling
 
         public void Dispose()
         {
-            if (isDisposed) return;
+            if (!DisposableLeasePool.TryReturn(_lease, _leaseVersion)) return;
 
-            if (_list != null && _shouldDispose)
-                ListPool<T>.Destroy(_list);
-
-            _isAllocated = false;
-            _list = null;
-            DisposableLeasePool.Return(_lease, _leaseVersion);
-            _lease = null;
-            _leaseVersion = 0;
+            var storage = _list;
+            bool owned = _shouldDispose;
+            this = default;
+            if (owned && storage != null) ListPool<T>.Destroy(storage);
         }
 
         public List<T>.Enumerator GetEnumerator()
@@ -365,7 +361,7 @@ namespace PurrNet.Pooling
                 return 17;
             int result = 17;
             for (var i = 0; i < _list.Count; i++)
-                result = result * 31 + _list[i].GetHashCode();
+                result = result * 31 + (_list[i]?.GetHashCode() ?? 0);
             return result;
         }
     }

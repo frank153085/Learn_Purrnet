@@ -179,7 +179,10 @@ namespace PurrNet.Transports
                     throw new OperationCanceledException(cts.Token);
 
                 if (i > 0)
+                {
                     await UnityLatestUpdate.WaitSeconds(1f);
+                    cts?.Token.ThrowIfCancellationRequested();
+                }
                 try
                 {
                     return await action();

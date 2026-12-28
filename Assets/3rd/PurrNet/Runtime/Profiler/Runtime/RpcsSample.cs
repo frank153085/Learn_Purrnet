@@ -18,7 +18,12 @@ namespace PurrNet.Profiler
             this.rpcType = rpcType;
             this.context = context;
             this.data = BitPackerPool.Get();
-            this.data.WriteBitDataWithoutConsumingIt(data);
+            try { this.data.WriteBitDataWithoutConsumingIt(data); }
+            catch
+            {
+                this.data.Dispose();
+                throw;
+            }
         }
 
         public void Dispose()

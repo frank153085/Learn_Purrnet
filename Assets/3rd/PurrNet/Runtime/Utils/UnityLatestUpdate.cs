@@ -161,7 +161,8 @@ namespace PurrNet
 
         internal static void RunNextUpdate()
         {
-            if (_nextUpdate.Count == 0)
+            // Re-entrant callers must not swap out the list being dispatched.
+            if (_nextUpdate.Count == 0 || _runningNextUpdate.Count != 0)
                 return;
 
             // Anything that waits again while this runs goes to the other list, so to the next update.
@@ -218,6 +219,7 @@ namespace PurrNet
         {
             _update.Clear();
             _nextUpdate.Clear();
+            _runningNextUpdate.Clear();
             _fixedUpdate.Clear();
             _latestUpdate.Clear();
             _postLatestUpdate.Clear();

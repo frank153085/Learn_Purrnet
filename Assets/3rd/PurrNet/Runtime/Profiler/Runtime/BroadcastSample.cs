@@ -12,7 +12,12 @@ namespace PurrNet.Profiler
         {
             this.type = type;
             this.data = BitPackerPool.Get();
-            this.data.WriteBytes(data);
+            try { this.data.WriteBytes(data); }
+            catch
+            {
+                this.data.Dispose();
+                throw;
+            }
         }
 
         public void Dispose()

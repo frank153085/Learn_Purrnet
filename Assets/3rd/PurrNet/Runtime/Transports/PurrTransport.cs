@@ -1002,17 +1002,23 @@ namespace PurrNet.Transports
 
         private void OnRelayClientsConnected(ArraySegment<byte> data)
         {
-            _packer.ResetPositionAndMode(false);
-            _packer.WriteBytes(new ByteData(data.Array, data.Offset + 1, data.Count - 1));
-            _packer.ResetPositionAndMode(true);
+            // Join callbacks can send via the shared writer or stop and restart the host.
+            if (data.Count <= 1 || (data.Count - 1) % sizeof(int) != 0)
+                return;
+
+            var source = _hostChannel.web;
+            using var reader = BitPackerPool.Get(new ByteData(data.Array, data.Offset + 1, data.Count - 1));
 
             int clientId = default;
-            int connectionCount = (data.Count - 1) / 4;
+            int connectionCount = (data.Count - 1) / sizeof(int);
 
             for (var i = 0; i < connectionCount; i++)
             {
-                Packer<int>.Read(_packer, ref clientId);
-                if (webRtc.IsRejected(clientId))
+                if (!ReferenceEquals(source, _hostChannel.web))
+                    return;
+
+                Packer<int>.Read(reader, ref clientId);
+                if (webRtc.IsRejected(clientId) || _connections.Contains(new Connection(clientId)))
                     continue;
 
                 if (serverNatEnabled && !webRtc.IsDirect(clientId) &&
@@ -1038,7 +1044,7 @@ namespace PurrNet.Transports
                     {
                         foreach (var packet in pending)
                         {
-                            if (!_connections.Contains(conn))
+                            if (!ReferenceEquals(source, _hostChannel.web) || !_connections.Contains(conn))
                                 break;
                             RaiseDataReceived(conn, new ByteData(packet), true);
                         }
@@ -1049,14 +1055,12 @@ namespace PurrNet.Transports
 
         private void OnRelayClientDisconnected(ArraySegment<byte> data)
         {
-            var subdata = new ByteData(data.Array, data.Offset + 1, data.Count - 1);
+            if (data.Count < 1 + sizeof(int))
+                return;
 
-            _packer.ResetPositionAndMode(false);
-            _packer.WriteBytes(subdata);
-            _packer.ResetPositionAndMode(true);
-
+            using var reader = BitPackerPool.Get(new ByteData(data.Array, data.Offset + 1, data.Count - 1));
             int clientId = default;
-            Packer<int>.Read(_packer, ref clientId);
+            Packer<int>.Read(reader, ref clientId);
 
             var conn = new Connection(clientId);
 
@@ -1339,7 +1343,11 @@ namespace PurrNet.Transports
                 if (listenerState != ConnectionState.Disconnected)
                     StopListening();
 
+                // State handlers may stop or replace this attempt synchronously.
+                _relay.Track(token, true);
                 listenerState = ConnectionState.Connecting;
+                if (token.IsCancellationRequested)
+                    return;
 
                 // Made up before anything is waited for, so roomName already says it when Listen returns.
                 bool discovered = localDiscovery && !_relay.hasPreparedMigration;
@@ -1350,8 +1358,6 @@ namespace PurrNet.Transports
 
                 try
                 {
-                    _relay.Track(token, true);
-
                     if (!_relay.TryUsePreparedHost(this))
                     {
                         if (!hasRegionAndHost)
@@ -1387,6 +1393,8 @@ namespace PurrNet.Transports
 
                             _relay.RememberAllocation(joinInfo);
                             NoteRelayUsage(_relay.host.usage);
+                            if (token.IsCancellationRequested)
+                                return;
                         }
 
                         _relay.SetHostRoomName(_roomName);
@@ -1430,6 +1438,9 @@ namespace PurrNet.Transports
                     _relay.ReportListenFailure(e);
                 }
             }
+            catch (Exception) when (token.IsCancellationRequested)
+            {
+            }
             catch (Exception e)
             {
                 StopListening();
@@ -1444,17 +1455,23 @@ namespace PurrNet.Transports
 
         public void StopListening()
         {
-            _webRtc?.Clear(true);
-            _connections.Clear();
-            _webRtc?.ClearRelayInbox();
             _relay.CancelRequests(true);
-
-            _hostChannel.Close(this);
-            _relayKeepsHostView = false;
-            _hostNat.Clear();
-
-            _hostChannel.FinishDisconnect(this);
+            try
+            {
+                _webRtc?.Clear(true);
+            }
+            finally
+            {
+                _connections.Clear();
+                _hostChannel.Close(this);
+                _relayKeepsHostView = false;
+                _hostNat.Clear();
+                _hostChannel.FinishDisconnect(this);
+            }
         }
+
+        private bool _closingClient;
+        private bool _reconnectClient;
 
         public void Disconnect()
         {
@@ -1463,16 +1480,46 @@ namespace PurrNet.Transports
                 stopSimulation?.Invoke();
                 return;
             }
-            _webRtc?.Clear(false);
-            if (clientState != ConnectionState.Disconnected)
-                onDisconnected?.Invoke(default, DisconnectReason.ClientRequest, false);
+            if (_closingClient)
+                return;
 
-            _relay.CancelRequests(false);
+            _closingClient = true;
+            try
+            {
+                try
+                {
+                    _relay.CancelRequests(false);
+                    _webRtc?.Clear(false);
+                }
+                finally
+                {
+                    CloseClientChannel();
+                }
+            }
+            finally
+            {
+                _closingClient = false;
+                if (_reconnectClient)
+                {
+                    _reconnectClient = false;
+                    Connect(null, 0);
+                }
+            }
+        }
 
-            _clientChannel.Close(this);
-            _clientNat = default;
-
-            _clientChannel.FinishDisconnect(this);
+        private void CloseClientChannel()
+        {
+            try
+            {
+                if (clientState != ConnectionState.Disconnected)
+                    onDisconnected?.Invoke(default, DisconnectReason.ClientRequest, false);
+            }
+            finally
+            {
+                _clientNat = default;
+                try { _clientChannel.Close(this); }
+                finally { _clientChannel.FinishDisconnect(this); }
+            }
         }
 
         public async void Connect(string ip, ushort port)
@@ -1483,17 +1530,29 @@ namespace PurrNet.Transports
                 return;
             }
 
+            // A callback can request another room join while the old sockets are still closing.
+            // Relay joins use the configured room, not the direct IP/port parameters.
+            if (_closingClient)
+            {
+                _reconnectClient = true;
+                return;
+            }
+
             // Disconnect cancels this: an attempt that finishes after that must not touch the one that replaced it.
             var token = new CancellationTokenSource();
             try
             {
                 if (clientState != ConnectionState.Disconnected)
+                {
                     Disconnect();
+                    if (clientState != ConnectionState.Disconnected)
+                        return;
+                }
 
                 _relay.Track(token, false);
                 clientState = ConnectionState.Connecting;
 
-                while (listenerState == ConnectionState.Connecting)
+                while (!token.IsCancellationRequested && listenerState == ConnectionState.Connecting)
                     await UnityLatestUpdate.Yield();
 
                 if (token.IsCancellationRequested)
@@ -1516,6 +1575,8 @@ namespace PurrNet.Transports
 
                 _relay.RememberJoin(joinInfo, _roomName);
                 NoteRelayUsage(_relay.client.usage);
+                if (token.IsCancellationRequested)
+                    return;
 
                 if (Application.platform != RuntimePlatform.WebGLPlayer)
                 {
@@ -1693,16 +1754,17 @@ namespace PurrNet.Transports
                 PurrLogger.LogError("A consensus room cannot use pipe mode. Use NetworkManager.StartClient() to join.");
                 return;
             }
+            var token = new CancellationTokenSource();
             try
             {
                 if (isPipeMode && clientState != ConnectionState.Disconnected)
                     DisconnectPipe();
 
                 _pipe.Begin();
-                clientState = ConnectionState.Connecting;
-
-                var token = new CancellationTokenSource();
                 _relay.Track(token, false);
+                clientState = ConnectionState.Connecting;
+                if (token.IsCancellationRequested)
+                    return;
 
                 _clientChannel.Open(this, pipe: true);
 
@@ -1724,6 +1786,9 @@ namespace PurrNet.Transports
                                   rtcUri.Scheme == Uri.UriSchemeHttps;
                     _clientChannel.ConnectWeb(relayHost, wsPort, secure, webRtcUrl);
                 }
+            }
+            catch (Exception) when (token.IsCancellationRequested)
+            {
             }
             catch (Exception e)
             {

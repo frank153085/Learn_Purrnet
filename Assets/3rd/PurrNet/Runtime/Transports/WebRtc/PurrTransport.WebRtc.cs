@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using UnityEngine;
 
@@ -80,6 +81,7 @@ namespace PurrNet.Transports
             private readonly Dictionary<int, Session> _clients = new();
             private readonly HashSet<int> _rejected = new();
             private readonly List<Session> _pollList = new();
+            private bool _polling;
             private readonly WebRtcHostInbox _peerInbox = new();
             private readonly WebRtcHostInbox _clientInbox = new();
             private readonly WebRtcHostInbox _relayInbox = new();
@@ -227,7 +229,7 @@ namespace PurrNet.Transports
                     _host = null;
                     _clientInbox.Clear();
                 }
-                session.peer?.Disconnect();
+                session.Close();
             }
 
             public void Reject(int clientId)
@@ -248,8 +250,6 @@ namespace PurrNet.Transports
             public bool TryQueueRelayData(int clientId, ArraySegment<byte> payload, byte delivery)
                 => _relayInbox.TryQueue(clientId, payload, delivery) != WebRtcHostInbox.QueueResult.Overflow;
 
-            public void ClearRelayInbox() => _relayInbox.Clear();
-
             private void RemoveClient(int clientId)
             {
                 if (_clients.TryGetValue(clientId, out var session))
@@ -264,15 +264,21 @@ namespace PurrNet.Transports
                     _clients.Clear();
                     _rejected.Clear();
                     _peerInbox.Clear();
+                    _relayInbox.Clear();
+                    ExceptionDispatchInfo failure = null;
                     foreach (var session in peers)
-                        session.peer?.Disconnect();
+                    {
+                        try { session.Close(); }
+                        catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+                    }
+                    failure?.Throw();
                 }
                 else
                 {
                     var session = _host;
                     _host = null;
                     _clientInbox.Clear();
-                    session?.peer?.Disconnect();
+                    session?.Close();
                 }
             }
 
@@ -295,24 +301,43 @@ namespace PurrNet.Transports
 
             public void DeliverPendingClientData()
             {
+                var host = _host;
                 var pending = _clientInbox.MarkConnected(0);
                 if (pending == null)
                     return;
                 foreach (var data in pending)
                 {
-                    if (_owner.clientState != ConnectionState.Connected || !clientDirect)
+                    if (!ReferenceEquals(host, _host) || _owner.clientState != ConnectionState.Connected || !clientDirect)
                         break;
                     _owner.RaiseDataReceived(new Connection(0), new ByteData(data), false);
                 }
             }
 
-            public List<ArraySegment<byte>> TakePendingHostData(int clientId) =>
-                IsDirect(clientId) ? _peerInbox.MarkConnected(clientId)
-                    : _owner.hostUsesWebRtc ? _relayInbox.MarkConnected(clientId) : null;
+            public List<ArraySegment<byte>> TakePendingHostData(int clientId)
+            {
+                if (!IsDirect(clientId))
+                    return _owner.hostUsesWebRtc ? _relayInbox.MarkConnected(clientId) : null;
+
+                _relayInbox.MarkDisconnected(clientId);
+                return _peerInbox.MarkConnected(clientId);
+            }
 
             public void Poll()
             {
-                _pollList.Clear();
+                if (_polling)
+                    return;
+
+                _polling = true;
+                try { PollSessions(); }
+                finally
+                {
+                    _pollList.Clear();
+                    _polling = false;
+                }
+            }
+
+            private void PollSessions()
+            {
                 _pollList.AddRange(_clients.Values);
                 if (_host != null)
                     _pollList.Add(_host);
@@ -320,7 +345,8 @@ namespace PurrNet.Transports
                 {
                     if (!IsCurrent(session))
                         continue;
-                    session.peer?.ProcessMessageQueue();
+                    if (!session.failed)
+                        session.peer?.ProcessMessageQueue();
                     if (!IsCurrent(session) || session.decision != Decision.Pending || Time.realtimeSinceStartup < session.deadline)
                         continue;
                     // A missing relay decision cannot safely become a unilateral route change.
@@ -384,6 +410,19 @@ namespace PurrNet.Transports
 
                 private bool canSignal => _sessions.IsCurrent(this) && decision == Decision.Pending && !failed;
 
+                public void Close()
+                {
+                    if (peer == null)
+                        return;
+
+                    peer.onSignal -= OnSignal;
+                    peer.onConnect -= OnConnect;
+                    peer.onDisconnect -= Fail;
+                    peer.onError -= OnError;
+                    peer.onData -= OnData;
+                    peer.Disconnect();
+                }
+
                 private void OnSignal(string signal)
                 {
                     if (canSignal)
@@ -441,8 +480,12 @@ namespace PurrNet.Transports
                     // A local failure still waits for the relay's decision. Set the
                     // flag before Disconnect because it can synchronously call Fail.
                     failed = true;
-                    peer?.Disconnect();
-                    SendControl("failed");
+                    try { Close(); }
+                    finally
+                    {
+                        if (_sessions.IsCurrent(this))
+                            SendControl("failed");
+                    }
                 }
             }
         }

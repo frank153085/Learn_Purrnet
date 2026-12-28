@@ -20,7 +20,7 @@ namespace PurrNet.Packing
             {
                 DeltaPacker<DisposableList<T>>.Read(packer, oldDisposableList, ref newDisposableList);
 
-                if (!value.isDisposed && ReferenceEquals(value.array, oldValue.array))
+                if (value.SharesLeaseWith(oldValue))
                     value = default;
                 if (newDisposableList.isDisposed)
                 {
@@ -28,15 +28,15 @@ namespace PurrNet.Packing
                     return;
                 }
 
-                if (value.isDisposed)
-                    value = DisposableArray<T>.Create(newDisposableList);
-                else
+                if (value.isDisposed || value.Count != newDisposableList.Count)
                 {
-                    if (value.Count != newDisposableList.Count)
-                        value.Resize(newDisposableList.Count);
-
-                    newDisposableList.CopyTo(value.array, 0);
+                    // Resize only grows. A shorter delta must retire the previous output
+                    // without exposing its tail or returning the baseline's lease.
+                    var replacement = DisposableArray<T>.Create(newDisposableList.rawList);
+                    value.Dispose();
+                    value = replacement;
                 }
+                else newDisposableList.CopyTo(value.array, 0);
             }
             finally { newDisposableList.Dispose(); }
         }

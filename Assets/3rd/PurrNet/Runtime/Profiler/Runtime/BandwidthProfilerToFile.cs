@@ -16,6 +16,7 @@ namespace PurrNet
 
         private void OnEnable()
         {
+            if (_writer != null) return;
             _writer = new BinaryWriter(File.Open(_fileName, FileMode.Create));
             Statistics.inspecting += 1;
             Statistics.onSample += OnSample;
@@ -23,10 +24,13 @@ namespace PurrNet
 
         private void OnDisable()
         {
-            _writer?.Flush();
-            _writer?.Dispose();
-            Statistics.inspecting -= 1;
+            var writer = _writer;
+            if (writer == null) return;
+            _writer = null;
             Statistics.onSample -= OnSample;
+            Statistics.inspecting -= 1;
+            // Dispose flushes the stream and may throw. No callbacks may reach it after this point.
+            writer.Dispose();
         }
 
         readonly Stream _copyStream = new MemoryStream();
@@ -79,6 +83,7 @@ namespace PurrNet
 
         private void OnSample(TickSample sample)
         {
+            if (_writer == null) return;
             using var packer = BitPackerPool.Get();
 
             Packer<int>.Write(packer, sample.receivedRpcs.Count);

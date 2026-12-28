@@ -1,4 +1,6 @@
+using System.Collections.Generic;
 using System.Text;
+using PurrNet.Pooling;
 using PurrNet.Utils;
 using UnityEngine;
 
@@ -10,11 +12,17 @@ namespace PurrNet
         {
             var sb = new StringBuilder();
 
-            // Use invariant culture for consistent string formatting
+            using var scratch = DisposableList<Component>.Create();
+            AppendHierarchy(obj, sb, scratch.list);
+            return sb;
+        }
+
+        private static void AppendHierarchy(GameObject obj, StringBuilder sb, List<Component> components)
+        {
             sb.Append(obj.name);
 
-            var components = obj.GetComponents<Component>();
-            sb.Append(components.Length);
+            obj.GetComponents(components);
+            sb.Append(components.Count);
 
             foreach (var component in components)
             {
@@ -27,10 +35,8 @@ namespace PurrNet
             for (var i = 0; i < childCount; i++)
             {
                 var child = obj.transform.GetChild(i);
-                sb.Append(ComputeStringRecursive(child.gameObject));
+                AppendHierarchy(child.gameObject, sb, components);
             }
-
-            return sb;
         }
 
         public static uint ComputeHashRecursive(GameObject obj)

@@ -4,6 +4,7 @@ using PurrNet.Modules;
 using PurrNet.Pooling;
 using PurrNet.Utils;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace PurrNet
 {
@@ -35,11 +36,12 @@ namespace PurrNet
         static void Reset()
         {
             _pending.Clear();
-            _subscribed = false;
+            Unsubscribe();
         }
 
         internal static bool IsPending(GameObject go)
         {
+            if (!go) return false;
             for (var i = 0; i < _pending.Count; i++)
             {
                 if (_pending[i].gameObject == go)
@@ -70,13 +72,13 @@ namespace PurrNet
                 return;
             }
 
-            if (!Application.isPlaying || ApplicationContext.isQuitting ||
-                !TryPrepare(go))
+            if (!Application.isPlaying || ApplicationContext.isQuitting)
             {
                 UnityProxy.DestroyDirectly(go);
                 return;
             }
 
+            // Reserve the hierarchy before SetActive / SetParent can re-enter Enqueue.
             using (_queuedMarker.Auto())
                 _pending.Add(new Entry
                 {
@@ -85,26 +87,63 @@ namespace PurrNet
                     frame = Time.frameCount
                 });
 
-            if (_subscribed)
+            bool prepared = false;
+            try
+            {
+                prepared = TryPrepare(go);
+            }
+            finally
+            {
+                if (!prepared) RemovePending(go);
+            }
+
+            if (!prepared)
+            {
+                if (go) UnityProxy.DestroyDirectly(go);
+                return;
+            }
+
+            if (_subscribed || _pending.Count == 0)
                 return;
 
             _subscribed = true;
             UnityLatestUpdate.onUpdate += Tick;
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
+        }
+
+        static void RemovePending(GameObject go)
+        {
+            for (int i = 0; i < _pending.Count; ++i)
+            {
+                if (!ReferenceEquals(go, _pending[i].gameObject)) continue;
+                _pending.RemoveAt(i);
+                break;
+            }
+            if (_pending.Count == 0) Unsubscribe();
+        }
+
+        static void OnSceneUnloaded(Scene scene)
+        {
+            for (int i = _pending.Count - 1; i >= 0; --i)
+            {
+                var root = _pending[i].gameObject;
+                if (!root || root.scene == scene)
+                    _pending.RemoveAt(i);
+            }
+            if (_pending.Count == 0) Unsubscribe();
         }
 
         static bool TryPrepare(GameObject go)
         {
-            var identities = ListPool<NetworkIdentity>.Instantiate();
+            using var lease = DisposableList<NetworkIdentity>.Create();
+            var identities = lease.list;
             using (_prepareWalkMarker.Auto())
                 go.GetComponentsInChildren(true, identities);
 
             for (var i = 0; i < identities.Count; i++)
             {
-                if (identities[i].isSpawned)
-                {
-                    ListPool<NetworkIdentity>.Destroy(identities);
+                if (identities[i] && identities[i].isSpawned)
                     return false;
-                }
             }
 
             var trs = go.transform;
@@ -117,20 +156,18 @@ namespace PurrNet
 
             using (_prepareUnparentMarker.Auto())
             {
-                if (trs.parent)
+                if (go && trs.parent)
                     trs.SetParent(null, false);
             }
 
-            if (go.activeSelf || trs.parent)
-            {
-                ListPool<NetworkIdentity>.Destroy(identities);
+            if (!go || go.activeSelf || trs.parent)
                 return false;
-            }
 
             for (var i = 0; i < identities.Count; i++)
-                identities[i].PrepareForAsyncDestroy();
-
-            ListPool<NetworkIdentity>.Destroy(identities);
+            {
+                if (identities[i])
+                    identities[i].PrepareForAsyncDestroy();
+            }
 
             if (!go.TryGetComponent<PurrNetPoolRoot>(out _))
                 go.AddComponent<PurrNetPoolRoot>();
@@ -170,7 +207,7 @@ namespace PurrNet
                     break;
 
                 using (_completedRootMarker.Auto())
-                    _pending.RemoveAt(0);
+                    RemovePending(entry.gameObject);
 
                 if (Stopwatch.GetTimestamp() - start >= budget)
                     break;
@@ -187,6 +224,7 @@ namespace PurrNet
 
             _subscribed = false;
             UnityLatestUpdate.onUpdate -= Tick;
+            SceneManager.sceneUnloaded -= OnSceneUnloaded;
         }
 
         static bool DestroySlice(GameObject root, long start, long budget)
@@ -214,7 +252,7 @@ namespace PurrNet
                     return true;
                 }
 
-                if (isRoot)
+                if (isRoot || !root)
                     return true;
             }
             while (Stopwatch.GetTimestamp() - start < budget);

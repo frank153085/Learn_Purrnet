@@ -5,12 +5,9 @@ namespace PurrNet.Pooling
 {
     public class HashSetPool<T> : GenericPool<HashSet<T>>
     {
-#if UNITY_EDITOR
         [ThreadStatic]
-#endif
         private static HashSetPool<T> _instance;
-
-        static HashSetPool() => _instance = new HashSetPool<T>();
+        private static HashSetPool<T> instance => _instance ??= new HashSetPool<T>();
 
         static HashSet<T> Factory() => new HashSet<T>();
 
@@ -20,16 +17,13 @@ namespace PurrNet.Pooling
         {
         }
 
-        public static int GetCount() => _instance.count;
+        public static int GetCount() => instance.count;
 
         public static HashSet<T> Instantiate()
         {
-#if UNITY_EDITOR
-            _instance ??= new HashSetPool<T>();
-#endif
-            return _instance.Allocate();
+            return instance.Allocate();
         }
 
-        public static void Destroy(HashSet<T> list) => _instance.Delete(list);
+        public static void Destroy(HashSet<T> list) => instance.Delete(list);
     }
 }

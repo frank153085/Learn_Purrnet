@@ -4,7 +4,7 @@ namespace PurrNet.Pooling
 {
     public class CollectionPool<T, I> : GenericPool<T> where T : ICollection<I>, new()
     {
-        private static readonly CollectionPool<T, I> _instance;
+        private static readonly CollectionPool<T, I> _instance = new();
 
         static T Factory()
         {

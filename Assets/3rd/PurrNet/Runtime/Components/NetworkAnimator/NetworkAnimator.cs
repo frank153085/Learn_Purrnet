@@ -58,6 +58,7 @@ namespace PurrNet
         /// <remarks>Use this when switching animators at runtime (e.g. after spawning, pooling, or model swap).</remarks>
         public void SetAnimator(Animator animator)
         {
+            if (_animator != animator) _ikActions.Clear();
             _animator = animator;
             _avatarRoot = null;
             _parameters.Rebind(animator, _dontSyncParameters);

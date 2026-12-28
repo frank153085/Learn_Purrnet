@@ -7,6 +7,13 @@ namespace PurrNet.Transports
     [DontPack]
     internal struct UDPServerConnections
     {
+        // NetPeer inherits endpoint equality. A reconnect to the same address is a new session.
+        private sealed class PeerComparer : IEqualityComparer<NetPeer>
+        {
+            public bool Equals(NetPeer x, NetPeer y) => ReferenceEquals(x, y);
+            public int GetHashCode(NetPeer peer) => RuntimeHelpers.GetHashCode(peer);
+        }
+
         private List<Connection> _connections;
         private Dictionary<Connection, PeerInfo> _peers;
         private Dictionary<NetPeer, Connection> _peerToConnection;
@@ -17,7 +24,7 @@ namespace PurrNet.Transports
         {
             _connections = new(),
             _peers = new(),
-            _peerToConnection = new(),
+            _peerToConnection = new(new PeerComparer()),
             _connectionToPeer = new(),
             _nextConnectionId = 1
         };

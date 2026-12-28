@@ -41,35 +41,31 @@ namespace PurrNet.Pooling
 
         public static DisposableDictionary<TKey, TValue> Create(IDictionary<TKey, TValue> copyFrom)
         {
-            var val = new DisposableDictionary<TKey, TValue>();
-            val._dictionary = DictionaryPool<TKey, TValue>.Instantiate();
-            val._keys = DisposableList<TKey>.Create();
-            val._isAllocated = true;
-            val._lease = DisposableLeasePool.Rent(out val._leaseVersion);
-            foreach (var kvp in copyFrom)
+            var result = Create();
+            try
             {
-                if (val._dictionary.TryAdd(kvp.Key, kvp.Value))
-                    val._keys.Add(kvp.Key);
+                foreach (var kvp in copyFrom)
+                {
+                    if (result._dictionary.TryAdd(kvp.Key, kvp.Value))
+                        result._keys.Add(kvp.Key);
+                }
+                return result;
             }
-            return val;
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            if (isDisposed) return;
-
-            if (_dictionary != null)
-            {
-                DictionaryPool<TKey, TValue>.Destroy(_dictionary);
-                _keys.Dispose();
-            }
-
-            _isAllocated = false;
-            _dictionary = null;
-            _keys = default;
-            DisposableLeasePool.Return(_lease, _leaseVersion);
-            _lease = null;
-            _leaseVersion = 0;
+            if (!DisposableLeasePool.TryReturn(_lease, _leaseVersion)) return;
+            var storage = _dictionary;
+            var keys = _keys;
+            this = default;
+            try { DictionaryPool<TKey, TValue>.Destroy(storage); }
+            finally { keys.Dispose(); }
         }
 
         public Enumerator GetEnumerator()
@@ -77,7 +73,7 @@ namespace PurrNet.Pooling
             if (isDisposed)
                 throw new ObjectDisposedException(nameof(DisposableDictionary<TKey, TValue>));
             NotifyUsage();
-            return new Enumerator(_keys.rawList, dictionary, _keys.Count);
+            return new Enumerator(_keys, _dictionary, _keys.Count);
         }
 
         IEnumerator<KeyValuePair<TKey, TValue>> IEnumerable<KeyValuePair<TKey, TValue>>.GetEnumerator()
@@ -98,12 +94,12 @@ namespace PurrNet.Pooling
 
         public struct Enumerator : IEnumerator<KeyValuePair<TKey, TValue>>
         {
-            private readonly List<TKey> _keys;
+            private readonly DisposableList<TKey> _keys;
             private readonly Dictionary<TKey, TValue> _dictionary;
             private readonly int _count;
             private int _index;
 
-            internal Enumerator(List<TKey> keys, Dictionary<TKey, TValue> dictionary, int count)
+            internal Enumerator(DisposableList<TKey> keys, Dictionary<TKey, TValue> dictionary, int count)
             {
                 _keys = keys;
                 _dictionary = dictionary;
@@ -113,6 +109,7 @@ namespace PurrNet.Pooling
 
             public bool MoveNext()
             {
+                if (_keys.isDisposed) throw new ObjectDisposedException(nameof(DisposableDictionary<TKey, TValue>));
                 int next = _index + 1;
                 if (next >= _count)
                     return false;
@@ -332,20 +329,26 @@ namespace PurrNet.Pooling
                 return default;
 
             var res = Create();
-
-            if (RuntimeHelpers.IsReferenceOrContainsReferences<TKey>() ||
-                RuntimeHelpers.IsReferenceOrContainsReferences<TValue>())
+            try
             {
-                foreach (var pair in this)
-                    res.Add(Packer.Copy(pair.Key), Packer.Copy(pair.Value));
+                if (RuntimeHelpers.IsReferenceOrContainsReferences<TKey>() ||
+                    RuntimeHelpers.IsReferenceOrContainsReferences<TValue>())
+                {
+                    foreach (var pair in this)
+                        res.Add(Packer.Copy(pair.Key), Packer.Copy(pair.Value));
+                }
+                else
+                {
+                    foreach (var kvp in this)
+                        res.Add(kvp.Key, kvp.Value);
+                }
+                return res;
             }
-            else
+            catch
             {
-                foreach (var kvp in this)
-                    res.Add(kvp.Key, kvp.Value);
+                res.Dispose();
+                throw;
             }
-
-            return res;
         }
 
         public bool Equals(DisposableDictionary<TKey, TValue> other)

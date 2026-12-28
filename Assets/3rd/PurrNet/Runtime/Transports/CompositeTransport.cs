@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using PurrNet.Logging;
 using UnityEngine;
 
@@ -166,7 +167,10 @@ namespace PurrNet.Transports
 
         readonly Dictionary<ConnectionPair, Connection> _router = new Dictionary<ConnectionPair, Connection>();
 
-        readonly List<RoutedConnection> _rawConnections = new List<RoutedConnection>();
+        // Child transports may reuse IDs. Retire the reverse route when the child disconnects.
+        private readonly Dictionary<Connection, RoutedConnection> _rawConnections = new();
+        private int _nextConnectionId;
+        private bool _stopping;
 
         private bool _internalIsListening;
         private float[] _relistenDelays;
@@ -176,6 +180,9 @@ namespace PurrNet.Transports
         {
             get
             {
+                if (_stopping)
+                    return ConnectionState.Disconnecting;
+
                 bool anyConnecting = false;
                 bool anyConnected = false;
                 bool anyDisconnecting = false;
@@ -216,6 +223,8 @@ namespace PurrNet.Transports
         private readonly List<CompositeTransportEvents> _events = new List<CompositeTransportEvents>();
 
         private readonly CompositeTransportEvents _clientEvent = new CompositeTransportEvents();
+        private int _clientStartDepth;
+        private int _clientSession;
 
         public override bool isSupported => true;
 
@@ -236,9 +245,9 @@ namespace PurrNet.Transports
 
         Connection GetNextConnection(int transportIdx, Connection original)
         {
-            var conn = new Connection(_rawConnections.Count);
+            var conn = new Connection(_nextConnectionId++);
             var routed = new RoutedConnection(transportIdx, original);
-            _rawConnections.Add(routed);
+            _rawConnections.Add(conn, routed);
             return conn;
         }
 
@@ -293,10 +302,9 @@ namespace PurrNet.Transports
         {
             if (asServer)
             {
-                if (target.connectionId < 0 || target.connectionId >= _rawConnections.Count)
+                if (!_rawConnections.TryGetValue(target, out var pair))
                     return -1;
 
-                var pair = _rawConnections[target.connectionId];
                 var protocol = _transports[pair.transportIdx];
                 return protocol ? protocol.transport.GetRoundTripTime(pair.originalConnection, true) : -1;
             }
@@ -308,7 +316,9 @@ namespace PurrNet.Transports
         {
             if (asServer)
             {
-                var pair = _rawConnections[target.connectionId];
+                if (!_rawConnections.TryGetValue(target, out var pair))
+                    return channel == Channel.ReliableOrdered ? 8192 : 1024;
+
                 var protocol = _transports[pair.transportIdx];
                 return protocol.transport.GetMTU(pair.originalConnection, channel, true);
             }
@@ -368,10 +378,9 @@ namespace PurrNet.Transports
         {
             if (asServer)
             {
-                if (!_internalIsListening || conn.connectionId < 0 || conn.connectionId >= _rawConnections.Count)
+                if (!_internalIsListening || !_rawConnections.TryGetValue(conn, out var pair))
                     return false;
 
-                var pair = _rawConnections[conn.connectionId];
                 var protocol = _transports[pair.transportIdx];
                 return protocol && protocol.transport.FlushConnection(pair.originalConnection, true);
             }
@@ -435,7 +444,6 @@ namespace PurrNet.Transports
 
                     if (_router.TryGetValue(pair, out var target))
                         onDataReceived?.Invoke(target, data, true);
-                    else Debug.LogError($"Connection {conn} coming from transport {transportidx} is not routed.");
                     break;
                 }
                 default:
@@ -453,22 +461,25 @@ namespace PurrNet.Transports
                     return;
             }
 
-            TriggerConnectionStateEvent(asServer);
-
             if (asServer)
             {
                 var pair = new ConnectionPair(transportidx, conn);
 
                 if (_router.Remove(pair, out var target))
                 {
+                    _rawConnections.Remove(target);
                     _connections.Remove(target);
+                    TriggerConnectionStateEvent(true);
                     onDisconnected?.Invoke(target, reason, true);
                 }
-                else Debug.LogError($"Connection {conn} coming from transport {transportidx} is not routed.");
             }
             else
             {
-                _clientEvent.Unsubscribe();
+                // A synchronous child may finish its old disconnect inside Connect.
+                // The active start owns the subscription until it returns.
+                if (_clientStartDepth == 0)
+                    _clientEvent.Unsubscribe();
+                TriggerConnectionStateEvent(false);
                 onDisconnected?.Invoke(conn, reason, false);
             }
         }
@@ -484,14 +495,15 @@ namespace PurrNet.Transports
             if (state != ConnectionState.Disconnected)
                 return;
 
-            for (int i = _connections.Count - 1; i >= 0; i--)
+            // Disconnect handlers can stop the composite or discard other routes.
+            var snapshot = _connections.ToArray();
+            for (int i = snapshot.Length - 1; i >= 0; i--)
             {
-                var routed = _rawConnections[_connections[i].connectionId];
-                if (routed.transportIdx == transportidx)
+                if (_rawConnections.TryGetValue(snapshot[i], out var routed) && routed.transportIdx == transportidx)
                     OnTransportDisconnected(transportidx, routed.originalConnection, DisconnectReason.ServerRequest, true);
             }
 
-            if (_relistenDelays[transportidx] < 0f)
+            if (!_internalIsListening || _relistenDelays[transportidx] < 0f)
                 return;
 
             _relistenDelays[transportidx] = Mathf.Clamp(_relistenDelays[transportidx] * 2f, 1f, 5f);
@@ -500,9 +512,6 @@ namespace PurrNet.Transports
 
         private void OnTransportConnected(int transportidx, Connection conn, bool asServer)
         {
-            /*if (!asServer && transportidx != -1)
-                return;*/
-
             switch (asServer)
             {
                 case false when transportidx != -1:
@@ -510,18 +519,22 @@ namespace PurrNet.Transports
                     return;
             }
 
+            int session = _clientSession;
             TriggerConnectionStateEvent(asServer);
 
             if (asServer)
             {
-                var fakedConnection = GetNextConnection(transportidx, conn);
                 var realConnectionPair = new ConnectionPair(transportidx, conn);
+                if (!_internalIsListening || _router.ContainsKey(realConnectionPair))
+                    return;
+
+                var fakedConnection = GetNextConnection(transportidx, conn);
                 _router[realConnectionPair] = fakedConnection;
                 _connections.Add(fakedConnection);
 
                 onConnected?.Invoke(fakedConnection, true);
             }
-            else
+            else if (session == _clientSession && clientState == ConnectionState.Connected)
             {
                 onConnected?.Invoke(conn, false);
             }
@@ -541,25 +554,35 @@ namespace PurrNet.Transports
                 SetClientTransport(t);
         }
 
-        protected override void StartClientInternal()
+        protected override void StartClientInternal() => StartChildClient(true, default, default);
+
+        public void Connect(string ip, ushort port) => StartChildClient(false, ip, port);
+
+        private void StartChildClient(bool useDefaults, string ip, ushort port)
         {
             Awake();
-
             if (!_clientTransport || !_clientTransport.isSupported)
                 throw new NotSupportedException("No supported transport found for client.");
 
-            _clientEvent.Subscribe(-1, _clientTransport.transport);
-            _clientTransport.StartClientInternalOnly();
+            // Some children publish onDisconnected before updating their public state.
+            if (_clientEvent.isSubscribed && clientState != ConnectionState.Disconnected)
+                return;
 
-            TriggerConnectionStateEvent(false);
-        }
-
-        public void Connect(string ip, ushort port)
-        {
-            if (!_clientTransport || !_clientTransport.isSupported)
-                throw new NotSupportedException("No supported transport found for client.");
-
-            _clientTransport.transport.Connect(ip, port);
+            ++_clientStartDepth;
+            ++_clientSession;
+            try
+            {
+                _clientEvent.Subscribe(-1, _clientTransport.transport);
+                if (useDefaults)
+                    _clientTransport.StartClientInternalOnly();
+                else
+                    _clientTransport.transport.Connect(ip, port);
+            }
+            finally
+            {
+                if (--_clientStartDepth == 0 && clientState == ConnectionState.Disconnected)
+                    _clientEvent.Unsubscribe();
+            }
             TriggerConnectionStateEvent(false);
         }
 
@@ -568,7 +591,7 @@ namespace PurrNet.Transports
         {
             Awake();
 
-            if (_internalIsListening)
+            if (_internalIsListening || _stopping)
                 return;
 
             _internalIsListening = true;
@@ -577,7 +600,7 @@ namespace PurrNet.Transports
 
             TriggerConnectionStateEvent(true);
 
-            for (int i = 0; i < _transports.Length; i++)
+            for (int i = 0; _internalIsListening && i < _transports.Length; i++)
             {
                 if (_transports[i] && ShouldStartServerTransport(_transports[i]))
                 {
@@ -622,29 +645,41 @@ namespace PurrNet.Transports
             if (!_internalIsListening)
                 return;
 
+            _stopping = true;
             _internalIsListening = false;
 
-            TriggerConnectionStateEvent(true);
-
-            for (int i = 0; i < _transports.Length; i++)
+            ExceptionDispatchInfo failure = null;
+            try
             {
-                if (_transports[i])
-                {
-                    _transports[i].transport.StopListening();
+                try { TriggerConnectionStateEvent(true); }
+                catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
 
-                    var e = _events[i];
-                    e.Unsubscribe();
+                for (int i = 0; i < _transports.Length; i++)
+                {
+                    var events = _events[i];
+                    if (!events.isSubscribed)
+                        continue;
+
+                    try
+                    {
+                        if (_transports[i])
+                            _transports[i].transport.StopListening();
+                    }
+                    catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+                    finally { events.Unsubscribe(); }
                 }
             }
-
-            _clientEvent.Unsubscribe();
-
-            TriggerConnectionStateEvent(true);
-
-            _connections.Clear();
-            _router.Clear();
-            _rawConnections.Clear();
-            ClearServerTransportFilter();
+            finally
+            {
+                _connections.Clear();
+                _router.Clear();
+                _rawConnections.Clear();
+                ClearServerTransportFilter();
+                _stopping = false;
+            }
+            try { TriggerConnectionStateEvent(true); }
+            catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+            failure?.Throw();
         }
 
         public void Disconnect()
@@ -653,7 +688,8 @@ namespace PurrNet.Transports
                 throw new NotSupportedException("No supported transport found for client.");
 
             _clientTransport.transport.Disconnect();
-            _clientEvent.Unsubscribe();
+            if (clientState == ConnectionState.Disconnected)
+                _clientEvent.Unsubscribe();
 
             TriggerConnectionStateEvent(false);
         }
@@ -670,13 +706,12 @@ namespace PurrNet.Transports
 
         public void SendToClient(Connection target, ByteData data, Channel method = Channel.Unreliable)
         {
-            if (!_internalIsListening)
+            if (!_internalIsListening || !_rawConnections.TryGetValue(target, out var pair))
                 return;
 
-            var pair = _rawConnections[target.connectionId];
             var protocol = _transports[pair.transportIdx];
             protocol.transport.SendToClient(pair.originalConnection, data, method);
-            RaiseDataSent(pair.originalConnection, data, true);
+            RaiseDataSent(target, data, true);
         }
 
         public void SendToServer(ByteData data, Channel method = Channel.Unreliable)
@@ -690,7 +725,9 @@ namespace PurrNet.Transports
 
         public void CloseConnection(Connection conn)
         {
-            var pair = _rawConnections[conn.connectionId];
+            if (!_rawConnections.TryGetValue(conn, out var pair))
+                return;
+
             var protocol = _transports[pair.transportIdx];
             protocol.transport.CloseConnection(pair.originalConnection);
         }
@@ -700,36 +737,28 @@ namespace PurrNet.Transports
 
         private void TriggerConnectionStateEvent(bool asServer)
         {
-            if (asServer)
+            ref var previous = ref (asServer ? ref _prevServerState : ref _prevClientState);
+            var state = asServer ? listenerState : clientState;
+            if (previous == state)
+                return;
+
+            // Synchronous children can complete both transitions in one call. Publish the
+            // intermediate state first, unless a callback already replaced this transition.
+            if (state is ConnectionState.Disconnected or ConnectionState.Connected)
             {
-                if (_prevServerState != listenerState)
+                var intermediate = state == ConnectionState.Connected
+                    ? ConnectionState.Connecting : ConnectionState.Disconnecting;
+                if (previous != intermediate)
                 {
-                    if (listenerState == ConnectionState.Disconnected &&
-                        _prevServerState != ConnectionState.Disconnecting)
-                        onConnectionState?.Invoke(ConnectionState.Disconnecting, true);
-
-                    if (listenerState == ConnectionState.Connected && _prevServerState != ConnectionState.Connecting)
-                        onConnectionState?.Invoke(ConnectionState.Connecting, true);
-
-                    onConnectionState?.Invoke(listenerState, true);
-                    _prevServerState = listenerState;
+                    previous = intermediate;
+                    onConnectionState?.Invoke(intermediate, asServer);
+                    if (previous != intermediate || state != (asServer ? listenerState : clientState))
+                        return;
                 }
             }
-            else
-            {
-                if (_prevClientState != clientState)
-                {
-                    if (clientState == ConnectionState.Disconnected &&
-                        _prevClientState != ConnectionState.Disconnecting)
-                        onConnectionState?.Invoke(ConnectionState.Disconnecting, false);
 
-                    if (clientState == ConnectionState.Connected && _prevClientState != ConnectionState.Connecting)
-                        onConnectionState?.Invoke(ConnectionState.Connecting, false);
-
-                    onConnectionState?.Invoke(clientState, false);
-                    _prevClientState = clientState;
-                }
-            }
+            previous = state;
+            onConnectionState?.Invoke(state, asServer);
         }
     }
 }

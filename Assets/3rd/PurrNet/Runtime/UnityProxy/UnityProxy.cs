@@ -120,14 +120,12 @@ namespace PurrNet
             if (AsyncDestroyer.IsPending(go))
                 return false;
 
-            var identities = ListPool<NetworkIdentity>.Instantiate();
+            using var lease = DisposableList<NetworkIdentity>.Create();
+            var identities = lease.list;
             using (_destroyCollectIdentitiesMarker.Auto())
             {
                 if (!go.GetComponentInChildren<NetworkIdentity>(destroyAsync))
-                {
-                    ListPool<NetworkIdentity>.Destroy(identities);
                     return true;
-                }
 
                 go.GetComponentsInChildren(true, identities);
             }
@@ -137,14 +135,12 @@ namespace PurrNet
                 for (var i = 0; i < identities.Count; i++)
                 {
                     var identity = identities[i];
-                    identity.Despawn(destroyAsync, msPerFrame);
+                    if (identity)
+                        identity.Despawn(destroyAsync, msPerFrame);
                 }
             }
 
-            ListPool<NetworkIdentity>.Destroy(identities);
-
-            bool shouldDestroy = !go.GetComponent<NetworkIdentity>();
-            return shouldDestroy;
+            return go && !go.GetComponent<NetworkIdentity>();
         }
 
         static readonly HashSet<string> _warnedUnresolvedPrefabs = new();

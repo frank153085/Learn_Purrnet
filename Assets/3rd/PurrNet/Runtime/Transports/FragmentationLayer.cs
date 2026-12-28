@@ -89,6 +89,9 @@ namespace PurrNet.Transports
         static readonly FragmentCallback<Action<ByteData>> _invokeAction = InvokeAction;
 
         uint _nextMessageId;
+        uint _resetVersion;
+        Queue<FragmentDropInfo> _drops;
+        bool _flushingDrops;
         int _pendingBytes;
         int _nextCleanupAt;
         bool _cleanupScheduled;
@@ -290,7 +293,7 @@ namespace PurrNet.Transports
             _buffersTouched = true;
 
             int singlePacketOverhead = sequenced ? SEQUENCED_OVERHEAD : UNFRAGMENTED_OVERHEAD;
-            if (data.length + reservedPrefix + singlePacketOverhead <= mtu)
+            if ((long)data.length + reservedPrefix + singlePacketOverhead <= mtu)
             {
                 int packetLength = reservedPrefix + singlePacketOverhead + data.length;
                 EnsureBuffer(ref _sendBuffer, packetLength);
@@ -299,17 +302,16 @@ namespace PurrNet.Transports
                     WriteUInt32(_sendBuffer.array, reservedPrefix + 1, NextMessageId());
                 Buffer.BlockCopy(data.data, data.offset, _sendBuffer.array,
                     reservedPrefix + singlePacketOverhead, data.length);
-                sendFragment(new ByteData(_sendBuffer.array, 0, packetLength), state);
+                DispatchFragment(packetLength, state, sendFragment);
                 return;
             }
 
-            int availablePayload = mtu - reservedPrefix - FRAGMENT_OVERHEAD;
-            if (availablePayload <= 0)
+            if ((long)mtu <= (long)reservedPrefix + FRAGMENT_OVERHEAD)
                 throw new ArgumentException(
                     $"MTU {mtu} is too small for {reservedPrefix} reserved bytes and the " +
                     $"{FRAGMENT_OVERHEAD}-byte fragmentation header.", nameof(mtu));
 
-            int fragmentStride = Math.Min(availablePayload, ushort.MaxValue);
+            int fragmentStride = Math.Min(mtu - reservedPrefix - FRAGMENT_OVERHEAD, ushort.MaxValue);
             int totalFragments = (data.length + fragmentStride - 1) / fragmentStride;
 
             if (data.length > MAX_MESSAGE_SIZE || totalFragments > MAX_FRAGMENTS)
@@ -318,8 +320,9 @@ namespace PurrNet.Transports
                     $"Max: {GetMaxMessageSize(mtu, reservedPrefix)} bytes.", nameof(data));
 
             uint messageId = NextMessageId();
+            uint version = _resetVersion;
 
-            for (int i = 0; i < totalFragments; i++)
+            for (int i = 0; i < totalFragments && version == _resetVersion; i++)
             {
                 int payloadOffset = i * fragmentStride;
                 int payloadLength = Math.Min(fragmentStride, data.length - payloadOffset);
@@ -337,7 +340,26 @@ namespace PurrNet.Transports
 
                 Buffer.BlockCopy(data.data, data.offset + payloadOffset, packet,
                     reservedPrefix + FRAGMENT_OVERHEAD, payloadLength);
-                sendFragment(new ByteData(packet, 0, packetLength), state);
+                DispatchFragment(packetLength, state, sendFragment);
+            }
+        }
+
+        // A synchronous nested send or reset must not reuse the callback's borrowed bytes.
+        void DispatchFragment<TState>(int length, TState state, FragmentCallback<TState> callback)
+        {
+            uint version = _resetVersion;
+            var buffer = _sendBuffer;
+            _sendBuffer = default;
+            try
+            {
+                callback(new ByteData(buffer.array, 0, length), state);
+            }
+            finally
+            {
+                if (version == _resetVersion && _sendBuffer.isDisposed)
+                    _sendBuffer = buffer;
+                else
+                    buffer.Dispose();
             }
         }
 
@@ -355,9 +377,17 @@ namespace PurrNet.Transports
         /// </summary>
         public bool Receive(int senderId, byte streamId, bool sequenced, ByteData data, out ByteData assembled)
         {
+            bool complete = ReceiveCore(senderId, streamId, sequenced, data, out assembled);
+            FlushDrops();
+            return complete;
+        }
+
+        bool ReceiveCore(int senderId, byte streamId, bool sequenced, ByteData data, out ByteData assembled)
+        {
             assembled = default;
 
-            if (data.length < UNFRAGMENTED_OVERHEAD)
+            if (data.length < UNFRAGMENTED_OVERHEAD || data.data == null ||
+                data.offset < 0 || data.offset > data.data.Length - data.length)
                 return false;
 
             int header = data.offset;
@@ -488,16 +518,21 @@ namespace PurrNet.Transports
                 _completedBuffer.Dispose();
                 _completedBuffer = default;
             }
+            FlushDrops();
         }
 
         /// <summary>Removes incomplete messages at least <paramref name="maxAgeMs"/> old.</summary>
         public void CleanupStale(int maxAgeMs)
         {
             CleanupStale(maxAgeMs, Environment.TickCount);
+            FlushDrops();
         }
 
         public void RemoveSender(int senderId)
         {
+            if (_hasLastRejectedKey && _lastRejectedKey.senderId == senderId)
+                _hasLastRejectedKey = false;
+
             _removeBuffer.Clear();
             foreach (var pair in _pending)
             {
@@ -530,6 +565,8 @@ namespace PurrNet.Transports
 
         public void Reset()
         {
+            _resetVersion++;
+            _drops?.Clear();
             foreach (var pair in _pending)
             {
                 var entry = pair.Value;
@@ -752,14 +789,13 @@ namespace PurrNet.Transports
 
         void ReportDrop(int senderId, FragmentDropReason reason, in ReassemblyEntry entry)
         {
-            var callback = onMessageDropped;
-            if (callback == null)
+            if (onMessageDropped == null)
                 return;
 
             bool hasFirstWord = entry.receivedFirstFragment && entry.totalLength >= sizeof(uint) &&
                                 entry.fragmentStride >= sizeof(uint) && !entry.buffer.isDisposed;
             uint firstWord = hasFirstWord ? ReadUInt32(entry.buffer.array, 0) : 0u;
-            callback(new FragmentDropInfo(senderId, reason, entry.totalLength, hasFirstWord, firstWord));
+            QueueDrop(new FragmentDropInfo(senderId, reason, entry.totalLength, hasFirstWord, firstWord));
         }
 
         void ReportRejected(ReassemblyKey key, int totalLength, byte fragmentIndex, int payloadLength,
@@ -772,14 +808,37 @@ namespace PurrNet.Transports
             _hasLastRejectedKey = true;
             _lastRejectedKey = key;
 
-            var callback = onMessageDropped;
-            if (callback == null)
+            if (onMessageDropped == null)
                 return;
 
             bool hasFirstWord = fragmentIndex == 0 && payloadLength >= sizeof(uint);
             uint firstWord = hasFirstWord ? ReadUInt32(data.data, header + FRAGMENT_OVERHEAD) : 0u;
-            callback(new FragmentDropInfo(key.senderId, FragmentDropReason.BudgetExceeded, totalLength,
+            QueueDrop(new FragmentDropInfo(key.senderId, FragmentDropReason.BudgetExceeded, totalLength,
                 hasFirstWord, firstWord));
+        }
+
+        // Finish budget and buffer mutations before observers can reset or re-enter this layer.
+        void QueueDrop(FragmentDropInfo drop) => (_drops ??= new Queue<FragmentDropInfo>()).Enqueue(drop);
+
+        void FlushDrops()
+        {
+            if (_drops == null || _drops.Count == 0 || _flushingDrops)
+                return;
+
+            _flushingDrops = true;
+            try
+            {
+                while (_drops.Count > 0)
+                {
+                    var info = _drops.Dequeue();
+                    onMessageDropped?.Invoke(info);
+                }
+            }
+            finally
+            {
+                _drops.Clear();
+                _flushingDrops = false;
+            }
         }
 
         void Release(int senderId, int byteCount)

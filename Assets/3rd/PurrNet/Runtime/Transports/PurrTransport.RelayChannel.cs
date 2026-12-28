@@ -32,9 +32,16 @@ namespace PurrNet.Transports
 
             public void FinishDisconnect(PurrTransport owner)
             {
-                if (state is ConnectionState.Connecting or ConnectionState.Connected)
-                    SetState(owner, ConnectionState.Disconnecting);
-                SetState(owner, ConnectionState.Disconnected);
+                try
+                {
+                    if (state is ConnectionState.Connecting or ConnectionState.Connected)
+                        SetState(owner, ConnectionState.Disconnecting);
+                }
+                finally
+                {
+                    if (state == ConnectionState.Disconnecting)
+                        SetState(owner, ConnectionState.Disconnected);
+                }
             }
 
             public void CreateUdp(EventBasedNetListener listener, float timeout)

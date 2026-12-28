@@ -320,6 +320,12 @@ namespace PurrNet.Transports
             if (!ReferenceEquals(peer, _clientPeer))
                 return;
 
+            // LiteNetLib reports failed name resolution without creating a peer.
+            if (peer == null && (clientState != ConnectionState.Connecting ||
+                                 disconnectinfo.Reason != LiteNetLib.DisconnectReason.UnknownHost))
+                return;
+
+            var connection = peer == null ? default : new Connection(peer.Id);
             _clientPeer = null;
             _clientConnection = null;
             clientState = ConnectionState.Disconnected;
@@ -336,7 +342,7 @@ namespace PurrNet.Transports
                 _ => DisconnectReason.ClientRequest
             };
 
-            onDisconnected?.Invoke(new Connection(peer.Id), reason, false);
+            onDisconnected?.Invoke(connection, reason, false);
         }
 
         private void OnClientConnected(NetPeer peer)
@@ -348,7 +354,8 @@ namespace PurrNet.Transports
             _clientConnection = conn;
             clientState = ConnectionState.Connected;
             TriggerConnectionStateEvent(false);
-            onConnected?.Invoke(conn, false);
+            if (ReferenceEquals(peer, _clientPeer))
+                onConnected?.Invoke(conn, false);
         }
 
         private void OnServerDisconnected(NetPeer peer, DisconnectInfo disconnectinfo)
@@ -368,6 +375,9 @@ namespace PurrNet.Transports
 
         private void OnServerConnected(NetPeer peer)
         {
+            if (listenerState != ConnectionState.Connected || _serverConnections.TryGetConnection(peer, out _))
+                return;
+
             var conn = _serverConnections.Add(peer);
             onConnected?.Invoke(conn, true);
         }
@@ -407,19 +417,24 @@ namespace PurrNet.Transports
 
         public void Connect(string ip, ushort port)
         {
-            if (clientState == ConnectionState.Connected)
+            if (clientState != ConnectionState.Disconnected)
                 return;
 
             clientState = ConnectionState.Connecting;
 
             TriggerConnectionStateEvent(false);
+            if (clientState != ConnectionState.Connecting)
+                return;
 
             _client.ManualLogic = _threadedSockets;
             if (_threadedSockets)
                 _client.Start(0);
             else
                 _client.StartInManualMode(0);
-            _clientPeer = _client.Connect(ip, port, "PurrNet");
+            var peer = _client.Connect(ip, port, "PurrNet");
+            // A synchronous UnknownHost callback may already have started a new connection.
+            if (peer != null)
+                _clientPeer = peer;
             TriggerConnectionStateEvent(false);
         }
 
@@ -431,19 +446,18 @@ namespace PurrNet.Transports
             clientState = ConnectionState.Disconnecting;
             TriggerConnectionStateEvent(false);
 
+            var previous = _clientConnection;
+            _clientConnection = null;
+            _clientPeer = null;
             _client.DisconnectAll();
             _client.Stop();
-            _clientPeer = null;
 
             clientState = ConnectionState.Disconnected;
             TriggerConnectionStateEvent(false);
 
             // With threaded sockets LiteNetLib queues its own disconnect event, and stopping drops that queue.
-            if (_clientConnection is { } conn)
-            {
-                _clientConnection = null;
+            if (previous is { } conn)
                 onDisconnected?.Invoke(conn, DisconnectReason.ClientRequest, false);
-            }
         }
 
         [StripInClientOnlyBuild]
@@ -451,10 +465,14 @@ namespace PurrNet.Transports
         {
             NetDebug.Logger = this;
 
-            if (listenerState is ConnectionState.Disconnected or ConnectionState.Disconnecting)
+            if (listenerState == ConnectionState.Disconnected)
             {
+                // Listen may run inside the previous stop notification, before its finally block.
+                _serverConnections.Clear();
                 listenerState = ConnectionState.Connecting;
                 TriggerConnectionStateEvent(true);
+                if (listenerState != ConnectionState.Connecting)
+                    return;
 
                 if (_threadedSockets ? _server.Start(port) : _server.StartInManualMode(port))
                 {
@@ -479,11 +497,17 @@ namespace PurrNet.Transports
                 TriggerConnectionStateEvent(true);
 
                 _server.Stop();
-
                 listenerState = ConnectionState.Disconnected;
-                TriggerConnectionStateEvent(true);
-
-                _serverConnections.Clear();
+                try
+                {
+                    // Migration observers still need the old endpoints during this notification.
+                    TriggerConnectionStateEvent(true);
+                }
+                finally
+                {
+                    if (listenerState == ConnectionState.Disconnected)
+                        _serverConnections.Clear();
+                }
             }
         }
 
@@ -503,12 +527,11 @@ namespace PurrNet.Transports
             if (listenerState is not ConnectionState.Connected)
                 return;
 
-            if (!target.isValid)
+            if (!target.isValid || !_serverConnections.TryGetPeer(target, out var peer))
                 return;
 
             var deliveryMethod = ToDeliveryMethod(method);
-            _serverConnections.TryGetPeer(target, out var peer);
-            peer?.Send(data.data, data.offset, data.length, deliveryMethod);
+            peer.Send(data.data, data.offset, data.length, deliveryMethod);
             RaiseDataSent(target, data, true);
         }
 
@@ -529,8 +552,10 @@ namespace PurrNet.Transports
                 if (listenerState is not ConnectionState.Connected)
                     return false;
 
-                if (_serverConnections.TryGetPeer(conn, out var peer))
-                    peer.FlushSends();
+                if (!_serverConnections.TryGetPeer(conn, out var peer))
+                    return false;
+
+                peer.FlushSends();
                 return true;
             }
 
@@ -559,16 +584,17 @@ namespace PurrNet.Transports
 
         private void Cleanup()
         {
+            _clientConnection = null;
+            _clientPeer = null;
             _client?.Stop();
             _server?.Stop();
+            _serverConnections.Clear();
 
             listenerState = ConnectionState.Disconnected;
             clientState = ConnectionState.Disconnected;
 
             TriggerConnectionStateEvent(true);
             TriggerConnectionStateEvent(false);
-
-            _serverConnections.Clear();
         }
 
         public void WriteNet(NetLogLevel level, string str, params object[] args)
@@ -597,16 +623,16 @@ namespace PurrNet.Transports
             {
                 if (_prevServerState != listenerState)
                 {
-                    onConnectionState?.Invoke(listenerState, true);
                     _prevServerState = listenerState;
+                    onConnectionState?.Invoke(listenerState, true);
                 }
             }
             else
             {
                 if (_prevClientState != clientState)
                 {
-                    onConnectionState?.Invoke(clientState, false);
                     _prevClientState = clientState;
+                    onConnectionState?.Invoke(clientState, false);
                 }
             }
         }

@@ -1,5 +1,6 @@
 #if !UNITY_WEBGL || UNITY_EDITOR
 using System;
+using System.Reflection;
 using System.Text;
 using NUnit.Framework;
 using PurrNet.Transports;
@@ -50,6 +51,52 @@ namespace PurrNet.Tests
 
         private static ArraySegment<byte> Signal(string type, string token) =>
             Encoding.UTF8.GetBytes($"\u0007{{\"type\":\"{type}\",\"token\":\"{token}\",\"clientId\":7,\"direct\":true}}");
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ClientCloseRetiresResourcesAfterPeerOrObserverFailure(bool failPeer)
+        {
+            var previous = PurrWebRtcPeerProvider.nativeFactory;
+            var go = new GameObject("WebRTC client cleanup");
+            go.SetActive(false);
+            try
+            {
+                var transport = go.AddComponent<PurrTransport>();
+                const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                typeof(PurrTransport).GetField("_hasHostingMode", flags).SetValue(transport, true);
+                JsonUtility.FromJsonOverwrite("{\"_hostingMode\":0}", transport);
+                transport.attemptDirectConnection = true;
+                var peer = new Peer();
+                PurrWebRtcPeerProvider.nativeFactory = () => peer;
+                var sessions = (PurrTransport.WebRtcSessions)typeof(PurrTransport).GetProperty("webRtc", flags).GetValue(transport);
+                var channel = (PurrTransport.RelayChannel)typeof(PurrTransport).GetField("_clientChannel", flags).GetValue(transport);
+                channel.Open(transport);
+                channel.SetState(transport, ConnectionState.Connected);
+                sessions.HandleSignal(Signal("introduce", "client"), false);
+                if (failPeer) peer.onDisconnect += () => throw new InvalidOperationException("peer");
+                int notified = 0;
+                transport.onDisconnected += (_, _, _) =>
+                {
+                    notified++;
+                    transport.Disconnect();
+                    if (!failPeer) throw new InvalidOperationException("observer");
+                };
+
+                var error = Assert.Throws<InvalidOperationException>(() => transport.Disconnect());
+                Assert.AreEqual(failPeer ? "peer" : "observer", error.Message);
+                Assert.AreEqual(ConnectionState.Disconnected, transport.clientState);
+                Assert.IsNull(channel.web);
+                Assert.IsFalse(sessions.hasHost);
+                transport.Disconnect();
+                Assert.AreEqual(1, notified);
+                Assert.AreEqual(1, peer.disconnects);
+            }
+            finally
+            {
+                PurrWebRtcPeerProvider.nativeFactory = previous;
+                Object.Destroy(go);
+            }
+        }
 
         [Test]
         public void FailedClientNegotiationWaitsForRelayDecisionAndIgnoresFurtherSignals()

@@ -21,14 +21,8 @@ namespace PurrNet.Pooling
             {
                 var leases = pool;
                 var lease = leases.Count > 0 ? leases.Pop() : new DisposableLease();
-                unchecked
-                {
-                    lease.version++;
-                    if (lease.version == 0)
-                        lease.version = 1;
-                }
-
-                lease.isAllocated = true;
+                ++lease.version;
+                System.Threading.Volatile.Write(ref lease.isAllocated, true);
                 version = lease.version;
                 return lease;
             }
@@ -36,18 +30,26 @@ namespace PurrNet.Pooling
 
         public static bool IsValid(DisposableLease lease, int version)
         {
-            return lease != null && lease.isAllocated && lease.version == version;
+            return lease != null && System.Threading.Volatile.Read(ref lease.isAllocated) && lease.version == version;
         }
 
-        public static void Return(DisposableLease lease, int version)
+        public static void Return(DisposableLease lease, int version) => TryReturn(lease, version);
+
+        // Claim the right to release the backing storage before invoking any pool reset.
+        // Aliases must fail even if a reset callback re-enters or a stale copy races disposal.
+        public static bool TryReturn(DisposableLease lease, int version)
         {
+            if (lease == null) return false;
             lock (_lock)
             {
                 if (!IsValid(lease, version))
-                    return;
+                    return false;
 
-                lease.isAllocated = false;
-                pool.Push(lease);
+                System.Threading.Volatile.Write(ref lease.isAllocated, false);
+                // Never make a stale (lease, version) pair valid again after wraparound.
+                if (version < int.MaxValue)
+                    pool.Push(lease);
+                return true;
             }
         }
     }

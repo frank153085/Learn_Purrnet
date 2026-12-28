@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using PurrNet.Packing;
 using UnityEngine;
 
@@ -42,20 +44,17 @@ namespace PurrNet.Transports
         [StripInClientOnlyBuild]
         public void Listen(ushort port)
         {
+            if (listenerState != ConnectionState.Disconnected)
+                return;
+
             listenerState = ConnectionState.Connecting;
             TriggerConnectionStateEvent(true);
+            if (listenerState != ConnectionState.Connecting)
+                return;
 
             listenerState = ConnectionState.Connected;
             TriggerConnectionStateEvent(true);
-
-            if (clientState == ConnectionState.Connecting)
-            {
-                clientState = ConnectionState.Connected;
-                TriggerConnectionStateEvent(false);
-
-                onConnected?.Invoke(new Connection(1), true);
-                onConnected?.Invoke(new Connection(1), false);
-            }
+            TryCompleteConnection();
         }
 
         [StripInClientOnlyBuild]
@@ -81,12 +80,17 @@ namespace PurrNet.Transports
 
         private void QueuePacket(ByteData data, bool asServer)
         {
-            var datac = BitPackerPool.Get();
-            datac.WriteBytes(data);
-
-            if (asServer)
-                _serverQueue.Enqueue(datac);
-            else _clientQueue.Enqueue(datac);
+            var packet = BitPackerPool.Get();
+            try
+            {
+                packet.WriteBytes(data);
+                (asServer ? _serverQueue : _clientQueue).Enqueue(packet);
+            }
+            catch
+            {
+                packet.Dispose();
+                throw;
+            }
         }
 
         public void RaiseDataReceived(Connection conn, ByteData data, bool asServer)
@@ -101,34 +105,60 @@ namespace PurrNet.Transports
 
         public void StopListening()
         {
+            if (listenerState is ConnectionState.Disconnected or ConnectionState.Disconnecting)
+                return;
+
             ReleaseQueuedPackets();
             listenerState = ConnectionState.Disconnecting;
-            TriggerConnectionStateEvent(true);
-
+            ExceptionDispatchInfo failure = null;
+            NotifyClosing(true, ref failure);
+            try
+            {
+                if (clientState == ConnectionState.Connected)
+                    Disconnect();
+            }
+            catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
             listenerState = ConnectionState.Disconnected;
-            TriggerConnectionStateEvent(true);
-
-            if (listenerState == ConnectionState.Disconnected && clientState == ConnectionState.Connected)
-                Disconnect();
+            NotifyClosing(true, ref failure);
+            failure?.Throw();
         }
 
+        private void NotifyClosing(bool asServer, ref ExceptionDispatchInfo failure)
+        {
+            try { TriggerConnectionStateEvent(asServer); }
+            catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+        }
+
+        private enum DisconnectNotification { None, Server, Client }
+        private DisconnectNotification _pendingDisconnect;
+        private int _session;
 
         public void Connect(string ip, ushort port)
         {
-            if (clientState == ConnectionState.Connected)
+            // A state or server callback can reconnect before the old client is notified.
+            // Finish retiring the old connection before reusing its local ID.
+            FinishDisconnect();
+            if (clientState != ConnectionState.Disconnected)
                 return;
 
+            ++_session;
             clientState = ConnectionState.Connecting;
             TriggerConnectionStateEvent(false);
+            TryCompleteConnection();
+        }
 
-            if (listenerState == ConnectionState.Connected)
-            {
-                clientState = ConnectionState.Connected;
-                TriggerConnectionStateEvent(false);
+        private void TryCompleteConnection()
+        {
+            if (clientState != ConnectionState.Connecting || listenerState != ConnectionState.Connected)
+                return;
 
+            int session = _session;
+            clientState = ConnectionState.Connected;
+            TriggerConnectionStateEvent(false);
+            if (_session == session && clientState == ConnectionState.Connected)
                 onConnected?.Invoke(new Connection(1), true);
+            if (_session == session && clientState == ConnectionState.Connected)
                 onConnected?.Invoke(new Connection(1), false);
-            }
         }
 
         protected override void StartClientInternal()
@@ -151,13 +181,30 @@ namespace PurrNet.Transports
             }
 
             clientState = ConnectionState.Disconnecting;
-            TriggerConnectionStateEvent(false);
+            ExceptionDispatchInfo failure = null;
+            NotifyClosing(false, ref failure);
 
             clientState = ConnectionState.Disconnected;
-            TriggerConnectionStateEvent(false);
+            _pendingDisconnect = DisconnectNotification.Server;
+            NotifyClosing(false, ref failure);
+            FinishDisconnect(failure);
+        }
 
-            onDisconnected?.Invoke(new Connection(1), DisconnectReason.ServerRequest, true);
-            onDisconnected?.Invoke(new Connection(1), DisconnectReason.ClientRequest, false);
+        private void FinishDisconnect(ExceptionDispatchInfo failure = null)
+        {
+            if (_pendingDisconnect == DisconnectNotification.Server)
+            {
+                _pendingDisconnect = DisconnectNotification.Client;
+                try { onDisconnected?.Invoke(new Connection(1), DisconnectReason.ServerRequest, true); }
+                catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+            }
+            if (_pendingDisconnect == DisconnectNotification.Client)
+            {
+                _pendingDisconnect = DisconnectNotification.None;
+                try { onDisconnected?.Invoke(new Connection(1), DisconnectReason.ClientRequest, false); }
+                catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+            }
+            failure?.Throw();
         }
 
         public void SendToClient(Connection target, ByteData data, Channel method = Channel.Unreliable)
@@ -167,7 +214,6 @@ namespace PurrNet.Transports
                 return;
 
             QueuePacket(data, false);
-            // onDataReceived?.Invoke(default, data, false);
             RaiseDataSent(target, data, true);
         }
 
@@ -178,7 +224,6 @@ namespace PurrNet.Transports
                 return;
 
             QueuePacket(data, true);
-            //onDataReceived?.Invoke(conn, data, true);
             RaiseDataSent(default, data, false);
         }
 
@@ -218,16 +263,16 @@ namespace PurrNet.Transports
             {
                 if (_prevServerState != listenerState)
                 {
-                    onConnectionState?.Invoke(listenerState, true);
                     _prevServerState = listenerState;
+                    onConnectionState?.Invoke(listenerState, true);
                 }
             }
             else
             {
                 if (_prevClientState != clientState)
                 {
-                    onConnectionState?.Invoke(clientState, false);
                     _prevClientState = clientState;
+                    onConnectionState?.Invoke(clientState, false);
                 }
             }
         }

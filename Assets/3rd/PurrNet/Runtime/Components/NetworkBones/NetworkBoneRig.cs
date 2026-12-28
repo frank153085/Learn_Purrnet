@@ -16,6 +16,15 @@ namespace PurrNet
         public static NetworkBoneRig Create() => new() { _bones = DisposableList<Transform>.Create(512) };
         public void Dispose() => _bones.Dispose();
 
+        public void Clear()
+        {
+            _bones.Clear();
+            _bonesInfo = null;
+            _positions = null;
+            _rotations = null;
+            _scales = null;
+        }
+
         public int count => _bones.Count;
         public bool initialized => _bonesInfo != null;
         public ref readonly BoneInfo this[uint index] => ref _bonesInfo[index];
@@ -34,7 +43,7 @@ namespace PurrNet
 
                 for (int bIdx = 0; bIdx < bones.Length; bIdx++)
                 {
-                    if (!_bones.Contains(bones[bIdx]))
+                    if (bones[bIdx] && !_bones.Contains(bones[bIdx]))
                         _bones.Add(bones[bIdx]);
                 }
             }
@@ -92,6 +101,8 @@ namespace PurrNet
             for (var i = 0; i < _bones.Count; i++)
             {
                 var bone = _bones[i];
+                // Never renumber the following bones if a transform disappears mid-session.
+                if (!bone) continue;
                 ref var boneInfo = ref _bonesInfo[i];
                 boneInfo.localScale = bone.localScale;
                 bone.GetLocalPositionAndRotation(out boneInfo.localPosition, out boneInfo.localRotation);
@@ -102,6 +113,7 @@ namespace PurrNet
         {
             for (var bIdx = 0; bIdx < _bones.Count; bIdx++)
             {
+                if (!_bones[bIdx]) continue;
                 _positions[bIdx].Teleport(_bones[bIdx].localPosition);
                 _rotations[bIdx].Teleport(_bones[bIdx].localRotation);
                 _scales[bIdx].Teleport(_bones[bIdx].localScale);
@@ -117,6 +129,7 @@ namespace PurrNet
             for (var i = 0; i < _bones.Count; i++)
             {
                 var bone = _bones[i];
+                if (!bone) continue;
                 ref var boneInfo = ref _bonesInfo[i];
 
                 var locPos = _positions[i].Advance(dt);

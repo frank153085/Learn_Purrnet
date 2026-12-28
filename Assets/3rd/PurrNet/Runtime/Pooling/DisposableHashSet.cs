@@ -21,13 +21,7 @@ namespace PurrNet.Pooling
         [Obsolete( "Use DisposableHashSet<T>.Create() instead")]
         public DisposableHashSet(int capacity)
         {
-            var newSet = HashSetPool<T>.Instantiate();
-            newSet.EnsureCapacity(capacity);
-
-            _set = newSet;
-            _items = DisposableList<T>.Create(capacity);
-            _isAllocated = true;
-            _lease = DisposableLeasePool.Rent(out _leaseVersion);
+            this = Create(capacity);
         }
 
         public static DisposableHashSet<T> Create()
@@ -42,6 +36,7 @@ namespace PurrNet.Pooling
 
         public static DisposableHashSet<T> Create(int capacity)
         {
+            if (capacity < 0) throw new ArgumentOutOfRangeException(nameof(capacity));
             var val = new DisposableHashSet<T>();
             val._set = HashSetPool<T>.Instantiate();
             val._set.EnsureCapacity(capacity);
@@ -53,41 +48,33 @@ namespace PurrNet.Pooling
 
         public static DisposableHashSet<T> Create(IEnumerable<T> copyFrom)
         {
-            var val = new DisposableHashSet<T>();
-            val._set = HashSetPool<T>.Instantiate();
-            val._items = DisposableList<T>.Create();
-            foreach (var item in copyFrom)
+            var result = Create();
+            try
             {
-                if (val._set.Add(item))
-                    val._items.Add(item);
+                result.UnionWith(copyFrom);
+                return result;
             }
-            val._isAllocated = true;
-            val._lease = DisposableLeasePool.Rent(out val._leaseVersion);
-            return val;
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            if (isDisposed) return;
-
-            if (_set != null)
-            {
-                HashSetPool<T>.Destroy(_set);
-                _items.Dispose();
-            }
-
-            _isAllocated = false;
-            _set = null;
-            _items = default;
-            DisposableLeasePool.Return(_lease, _leaseVersion);
-            _lease = null;
-            _leaseVersion = 0;
+            if (!DisposableLeasePool.TryReturn(_lease, _leaseVersion)) return;
+            var storage = _set;
+            var items = _items;
+            this = default;
+            try { HashSetPool<T>.Destroy(storage); }
+            finally { items.Dispose(); }
         }
 
         public Enumerator GetEnumerator()
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableHashSet<T>));
-            return new Enumerator(_items.rawList, _items.Count);
+            return new Enumerator(_items, _items.Count);
         }
 
         IEnumerator<T> IEnumerable<T>.GetEnumerator()
@@ -104,11 +91,11 @@ namespace PurrNet.Pooling
 
         public struct Enumerator : IEnumerator<T>
         {
-            private readonly List<T> _items;
+            private readonly DisposableList<T> _items;
             private readonly int _count;
             private int _index;
 
-            internal Enumerator(List<T> items, int count)
+            internal Enumerator(DisposableList<T> items, int count)
             {
                 _items = items;
                 _count = count;
@@ -117,6 +104,7 @@ namespace PurrNet.Pooling
 
             public bool MoveNext()
             {
+                if (_items.isDisposed) throw new ObjectDisposedException(nameof(DisposableHashSet<T>));
                 int next = _index + 1;
                 if (next >= _count)
                     return false;
@@ -160,12 +148,15 @@ namespace PurrNet.Pooling
         public void IntersectWith(IEnumerable<T> other)
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableHashSet<T>));
-            _set.IntersectWith(other);
+            try { _set.IntersectWith(other); }
+            finally { RemoveMissingItems(); }
+        }
+
+        private void RemoveMissingItems()
+        {
             for (int i = _items.Count - 1; i >= 0; i--)
-            {
                 if (!_set.Contains(_items[i]))
                     _items.RemoveAt(i);
-            }
         }
 
         bool ISet<T>.Add(T item)
@@ -182,24 +173,19 @@ namespace PurrNet.Pooling
         public void ExceptWith(IEnumerable<T> other)
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableHashSet<T>));
-            _set.ExceptWith(other);
-            for (int i = _items.Count - 1; i >= 0; i--)
-            {
-                if (!_set.Contains(_items[i]))
-                    _items.RemoveAt(i);
-            }
+            try { _set.ExceptWith(other); }
+            finally { RemoveMissingItems(); }
         }
 
         public void SymmetricExceptWith(IEnumerable<T> other)
         {
             if (isDisposed) throw new ObjectDisposedException(nameof(DisposableHashSet<T>));
-            _set.SymmetricExceptWith(other);
-            for (int i = _items.Count - 1; i >= 0; i--)
-            {
-                if (!_set.Contains(_items[i]))
-                    _items.RemoveAt(i);
-            }
-            foreach (var item in other)
+            // The input may only support one enumeration. Preserve its insertion order
+            // for the new members without enumerating the underlying set.
+            using var snapshot = DisposableList<T>.Create(other);
+            _set.SymmetricExceptWith(snapshot.rawList);
+            RemoveMissingItems();
+            foreach (var item in snapshot)
             {
                 if (_set.Contains(item) && !_items.Contains(item))
                     _items.Add(item);
@@ -297,9 +283,17 @@ namespace PurrNet.Pooling
             if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
             {
                 var res = Create();
-                foreach (var value in this)
-                    res.Add(Packer.Copy(value));
-                return res;
+                try
+                {
+                    foreach (var value in this)
+                        res.Add(Packer.Copy(value));
+                    return res;
+                }
+                catch
+                {
+                    res.Dispose();
+                    throw;
+                }
             }
             return Create(this);
         }

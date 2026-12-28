@@ -261,12 +261,14 @@ namespace PurrNet.Transports
 
         private void OnClientConnected()
         {
+            var client = _client;
             _heartbeat.ClientConnected();
 
             clientState = ConnectionState.Connected;
             TriggerConnectionStateEvent(false);
 
-            onConnected?.Invoke(new Connection(0), false);
+            if (ReferenceEquals(client, _client))
+                onConnected?.Invoke(new Connection(0), false);
         }
 
         public void SendMessages(float delta) { }
@@ -310,18 +312,22 @@ namespace PurrNet.Transports
 
             // WebSocket.close() starts a handshake; an unreachable peer may not
             // finish it promptly. Complete the transport disconnect now.
-            _client.Disconnect();
-            OnClientDisconnected();
+            var client = _client;
+            client.Disconnect();
+            if (ReferenceEquals(client, _client))
+                OnClientDisconnected();
         }
 
         [StripInClientOnlyBuild]
         public void Listen(ushort port)
         {
-            if (listenerState is ConnectionState.Connected or ConnectionState.Connecting)
+            if (listenerState != ConnectionState.Disconnected)
                 return;
 
             listenerState = ConnectionState.Connecting;
             TriggerConnectionStateEvent(true);
+            if (listenerState != ConnectionState.Connecting)
+                return;
 
             ConstructServer();
             _server.Start(port, _forceIpv4);
@@ -360,17 +366,9 @@ namespace PurrNet.Transports
         {
             var conn = new Connection(clientId);
 
-            for (int i = 0; i < _connections.Count; i++)
-            {
-                if (_connections[i] == conn)
-                {
-                    _connections.RemoveAt(i);
-                    break;
-                }
-            }
-
             var reason = _timedOutConnections.Remove(clientId) ? DisconnectReason.Timeout : DisconnectReason.ClientRequest;
-            onDisconnected?.Invoke(conn, reason, true);
+            if (_connections.Remove(conn))
+                onDisconnected?.Invoke(conn, reason, true);
         }
 
         private void OnClientConnectedToServer(int clientId)
@@ -395,12 +393,10 @@ namespace PurrNet.Transports
             listenerState = ConnectionState.Disconnecting;
             TriggerConnectionStateEvent(true);
 
-            _server.Stop();
+            CleanupServer();
 
             listenerState = ConnectionState.Disconnected;
             TriggerConnectionStateEvent(true);
-
-            CleanupServer();
         }
 
         public void Connect(string ip, ushort port)
@@ -418,10 +414,15 @@ namespace PurrNet.Transports
             };
 
             ConstructClient();
+            var client = _client;
             clientState = ConnectionState.Connecting;
             TriggerConnectionStateEvent(false);
+            if (!ReferenceEquals(client, _client))
+                return;
 
-            _client.Connect(builder.Uri);
+            client.Connect(builder.Uri);
+            if (!ReferenceEquals(client, _client))
+                return;
 
             clientState = _client.ConnectionState switch
             {
@@ -468,6 +469,12 @@ namespace PurrNet.Transports
                 return;
 
             _heartbeat.RequestClientDisconnect();
+            if (clientState == ConnectionState.Connecting && _client.ConnectionState == ClientState.NotConnected)
+            {
+                OnClientDisconnected();
+                return;
+            }
+
             _client.Disconnect();
             TriggerConnectionStateEvent(false);
         }

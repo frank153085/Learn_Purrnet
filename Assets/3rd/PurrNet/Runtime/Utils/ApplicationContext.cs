@@ -8,6 +8,7 @@ namespace PurrNet.Utils
         public static void Init()
         {
             isQuitting = false;
+            Application.quitting -= OnQuitting;
             Application.quitting += OnQuitting;
         }
 

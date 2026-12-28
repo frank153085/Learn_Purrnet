@@ -1,7 +1,6 @@
 #if UNITY_WEB
 using System;
 using System.Runtime.CompilerServices;
-using System.Reflection;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -9,22 +8,6 @@ namespace PurrNet
 {
     public static class UnityWebRequestExtensions
     {
-        private static bool? _hasNativeAwaiter = null;
-
-        private static bool HasNativeAwaiter
-        {
-            get
-            {
-                if (!_hasNativeAwaiter.HasValue)
-                {
-                    _hasNativeAwaiter = typeof(UnityWebRequestAsyncOperation)
-                        .GetMethod("GetAwaiter", BindingFlags.Public | BindingFlags.Instance) != null;
-                }
-
-                return _hasNativeAwaiter.Value;
-            }
-        }
-
         public interface IAwaiter : INotifyCompletion
         {
             bool IsCompleted { get; }
@@ -60,13 +43,7 @@ namespace PurrNet
 
         public static IAwaiter GetAwaiter(this UnityWebRequestAsyncOperation asyncOp)
         {
-            if (HasNativeAwaiter)
-            {
-                return (IAwaiter)typeof(UnityWebRequestAsyncOperation)
-                    .GetMethod("GetAwaiter")
-                    ?.Invoke(asyncOp, null);
-            }
-
+            // C# resolves a native instance method before considering this extension.
             return new UnityWebRequestAwaiter(asyncOp);
         }
     }

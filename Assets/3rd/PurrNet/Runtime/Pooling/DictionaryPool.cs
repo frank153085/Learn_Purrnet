@@ -5,12 +5,9 @@ namespace PurrNet.Pooling
 {
     public class DictionaryPool<TKey, TValue> : GenericPool<Dictionary<TKey, TValue>>
     {
-#if UNITY_EDITOR
         [ThreadStatic]
-#endif
         private static DictionaryPool<TKey, TValue> _instance;
-
-        static DictionaryPool() => _instance = new DictionaryPool<TKey, TValue>();
+        private static DictionaryPool<TKey, TValue> instance => _instance ??= new DictionaryPool<TKey, TValue>();
 
         static Dictionary<TKey, TValue> Factory() => new ();
 
@@ -20,10 +17,7 @@ namespace PurrNet.Pooling
 
         public static Dictionary<TKey, TValue> Instantiate()
         {
-#if UNITY_EDITOR
-            _instance ??= new DictionaryPool<TKey, TValue>();
-#endif
-            var allocated = _instance.Allocate();
+            var allocated = instance.Allocate();
 #if UNITY_EDITOR && PURR_LEAKS_CHECK
             AllocationTracker.Track(allocated);
 #endif
@@ -35,8 +29,7 @@ namespace PurrNet.Pooling
 #if UNITY_EDITOR && PURR_LEAKS_CHECK
             AllocationTracker.UnTrack(list);
 #endif
-            _instance ??= new DictionaryPool<TKey, TValue>();
-            _instance.Delete(list);
+            instance.Delete(list);
         }
     }
 }
