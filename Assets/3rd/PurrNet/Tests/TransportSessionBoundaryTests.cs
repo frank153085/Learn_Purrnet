@@ -115,6 +115,29 @@ namespace PurrNet.Tests
             Assert.IsFalse(layer.Receive(new ByteData(new byte[5], 4, 2), out _));
         }
 
+        [Test]
+        public void CompletedSequenceSupersedesFragmentsOnItsStreamOnly()
+        {
+            using var layer = new FragmentationLayer();
+            var pieces = new List<ByteData>();
+            var large = new ByteData(new byte[37]);
+            layer.SendSequenced(large, 20, packet => pieces.Add(packet.Duplicate()));
+            Assert.IsFalse(layer.Receive(1, 0, true, pieces[0], out _));
+            Assert.IsFalse(layer.Receive(1, 1, true, pieces[0], out _));
+            Assert.AreEqual(large.length * 2, layer.pendingBytes);
+
+            ByteData latest = default;
+            layer.SendSequenced(new ByteData(new byte[] { 9 }), 20, packet => latest = packet.Duplicate());
+            Assert.IsTrue(layer.Receive(1, 0, true, latest, out _));
+            Assert.IsFalse(layer.Receive(1, 0, true, latest, out _));
+            Assert.IsFalse(layer.Receive(1, 0, true, pieces[1], out _));
+            Assert.AreEqual(large.length, layer.pendingBytes);
+            for (var i = 1; i < pieces.Count; i++)
+                Assert.AreEqual(i == pieces.Count - 1, layer.Receive(1, 1, true, pieces[i], out _));
+            Assert.AreEqual(0, layer.pendingBytes);
+            Assert.AreEqual(0, layer.pendingCount);
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void ExpiryReleasesBudgetBeforeCallbackAndAcceptsReentrantFragments(bool throws)

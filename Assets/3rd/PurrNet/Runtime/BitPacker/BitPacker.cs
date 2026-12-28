@@ -484,7 +484,10 @@ namespace PurrNet.Packing
 
             if ((bitOrigin & 7) == 0 && bits >= 80 && !_isReading && !ReferenceEquals(_buffer, other._buffer))
             {
-                CopyByteAlignedSourceToUnalignedDestination(other, bitOrigin >> 3, bits);
+                fixed (byte* source = &other._buffer[bitOrigin >> 3])
+                fixed (byte* destination = &_buffer[_positionInBits >> 3])
+                    CopyByteAlignedSourceToUnalignedDestination(source, destination, _positionInBits & 7, bits);
+                _positionInBits += bits;
                 return;
             }
 
@@ -513,80 +516,71 @@ namespace PurrNet.Packing
             _positionInBits += bits;
         }
 
-        private unsafe void CopyByteAlignedSourceToUnalignedDestination(BitPacker other, int sourceByteOrigin,
-            int bits)
+        // Both callers pin at least one full word of input and reserve the writer's eight padding bytes.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static unsafe void CopyByteAlignedSourceToUnalignedDestination(byte* source, byte* destination,
+            int destinationBitOffset, int bits)
         {
-            int chunks = bits >> 6;
-            byte excess = (byte)(bits & 63);
-            int destinationBitOffset = _positionInBits & 7;
-            ulong preservedLowBits = (1UL << destinationBitOffset) - 1;
+            int excess = bits & 63;
             byte overflowMask = (byte)((1 << destinationBitOffset) - 1);
+            int invOffset = 64 - destinationBitOffset;
 
-            fixed (byte* source = &other._buffer[sourceByteOrigin])
-            fixed (byte* destination = &_buffer[_positionInBits >> 3])
+            // Keep overflow in a register instead of storing a byte that the
+            // next iteration immediately reloads as part of a larger word.
+            ulong carry = (ulong)(*destination & overflowMask);
+            byte* end = source + ((bits >> 6) << 3);
+            do
             {
-                // Keep overflow in a register instead of storing a byte that the
-                // next iteration immediately reloads as part of a larger word.
-                ulong carry = (ulong)(*destination & overflowMask);
-                for (int i = 0; i < chunks; i++)
+                ulong value = *(ulong*)source;
+#if PURR_ENDIAN
+                if (!BitConverter.IsLittleEndian)
+                    value = BinaryPrimitives.ReverseEndianness(value);
+#endif
+                ulong result = carry | (value << destinationBitOffset);
+#if PURR_ENDIAN
+                if (!BitConverter.IsLittleEndian)
+                    result = BinaryPrimitives.ReverseEndianness(result);
+#endif
+                *(ulong*)destination = result;
+                carry = value >> invOffset;
+                source += 8;
+                destination += 8;
+            } while (source < end);
+
+            if (excess != 0)
+            {
+                ulong value = 0;
+                for (int i = (excess - 1) >> 3; i >= 0; --i)
+                    value = (value << 8) | source[i];
+
+                ulong dataMask = (1UL << excess) - 1;
+                ulong writeMask = dataMask << destinationBitOffset;
+                ulong existing = *(ulong*)destination;
+#if PURR_ENDIAN
+                if (!BitConverter.IsLittleEndian)
+                    existing = BinaryPrimitives.ReverseEndianness(existing);
+#endif
+                ulong result = (existing & ~(writeMask | overflowMask)) |
+                               carry | ((value & dataMask) << destinationBitOffset);
+#if PURR_ENDIAN
+                if (!BitConverter.IsLittleEndian)
+                    result = BinaryPrimitives.ReverseEndianness(result);
+#endif
+                *(ulong*)destination = result;
+
+                int overflow = excess + destinationBitOffset - 64;
+                if (overflow > 0)
                 {
-                    byte* destinationChunk = destination + (i << 3);
-                    ulong value = *(ulong*)(source + (i << 3));
-#if PURR_ENDIAN
-                    if (!BitConverter.IsLittleEndian)
-                        value = BinaryPrimitives.ReverseEndianness(value);
-#endif
-                    ulong result = carry | (value << destinationBitOffset);
-#if PURR_ENDIAN
-                    if (!BitConverter.IsLittleEndian)
-                        result = BinaryPrimitives.ReverseEndianness(result);
-#endif
-                    *(ulong*)destinationChunk = result;
-
-                    carry = value >> (64 - destinationBitOffset);
-                }
-
-                if (excess != 0)
-                {
-                    ulong value = 0;
-                    byte* remainingSource = source + (chunks << 3);
-                    int bytesToRead = (excess + 7) >> 3;
-                    for (int i = 0; i < bytesToRead; i++)
-                        value |= (ulong)remainingSource[i] << (i << 3);
-
-                    byte* destinationChunk = destination + (chunks << 3);
-                    ulong dataMask = (1UL << excess) - 1;
-                    ulong writeMask = dataMask << destinationBitOffset;
-                    ulong existing = *(ulong*)destinationChunk;
-#if PURR_ENDIAN
-                    if (!BitConverter.IsLittleEndian)
-                        existing = BinaryPrimitives.ReverseEndianness(existing);
-#endif
-                    ulong result = (existing & ~(writeMask | preservedLowBits)) |
-                                   carry | ((value & dataMask) << destinationBitOffset);
-#if PURR_ENDIAN
-                    if (!BitConverter.IsLittleEndian)
-                        result = BinaryPrimitives.ReverseEndianness(result);
-#endif
-                    *(ulong*)destinationChunk = result;
-
-                    int overflow = excess + destinationBitOffset - 64;
-                    if (overflow > 0)
-                    {
-                        byte highMask = (byte)((1 << overflow) - 1);
-                        byte highData = (byte)(value >> (64 - destinationBitOffset));
-                        byte* overflowByte = destinationChunk + 8;
-                        *overflowByte = (byte)((*overflowByte & ~highMask) | (highData & highMask));
-                    }
-                }
-                else
-                {
-                    byte* overflowByte = destination + (chunks << 3);
-                    *overflowByte = (byte)((*overflowByte & ~overflowMask) | (byte)carry);
+                    byte highMask = (byte)((1 << overflow) - 1);
+                    byte highData = (byte)(value >> invOffset);
+                    byte* overflowByte = destination + 8;
+                    *overflowByte = (byte)((*overflowByte & ~highMask) | (highData & highMask));
                 }
             }
-
-            _positionInBits += bits;
+            else
+            {
+                *destination = (byte)((*destination & ~overflowMask) | (byte)carry);
+            }
         }
 
         public void WriteBits(BitPacker packer, int bits)
@@ -920,70 +914,9 @@ namespace PurrNet.Packing
 
             if (fullChunks > 0 && !_isReading)
             {
-                ulong preservedLowBits = (1UL << bitOffset) - 1;
-                byte overflowMask = (byte)((1 << bitOffset) - 1);
-                int invOffset = 64 - bitOffset;
-
                 fixed (byte* source = bytes)
                 fixed (byte* destination = &_buffer[_positionInBits >> 3])
-                {
-                    ulong carry = (ulong)(*destination & overflowMask);
-                    for (int i = 0; i < fullChunks; i++)
-                    {
-                        byte* destinationChunk = destination + (i << 3);
-                        ulong value = *(ulong*)(source + (i << 3));
-#if PURR_ENDIAN
-                        if (!BitConverter.IsLittleEndian)
-                            value = BinaryPrimitives.ReverseEndianness(value);
-#endif
-                        ulong result = carry | (value << bitOffset);
-#if PURR_ENDIAN
-                        if (!BitConverter.IsLittleEndian)
-                            result = BinaryPrimitives.ReverseEndianness(result);
-#endif
-                        *(ulong*)destinationChunk = result;
-                        carry = value >> invOffset;
-                    }
-
-                    if (excess != 0)
-                    {
-                        ulong value = 0;
-                        byte* remainingSource = source + (fullChunks << 3);
-                        for (int i = 0; i < excess; i++)
-                            value |= (ulong)remainingSource[i] << (i << 3);
-
-                        byte* destinationChunk = destination + (fullChunks << 3);
-                        int excessBits = excess << 3;
-                        ulong dataMask = (1UL << excessBits) - 1;
-                        ulong writeMask = dataMask << bitOffset;
-                        ulong existing = *(ulong*)destinationChunk;
-#if PURR_ENDIAN
-                        if (!BitConverter.IsLittleEndian)
-                            existing = BinaryPrimitives.ReverseEndianness(existing);
-#endif
-                        ulong result = (existing & ~(writeMask | preservedLowBits)) |
-                                       carry | ((value & dataMask) << bitOffset);
-#if PURR_ENDIAN
-                        if (!BitConverter.IsLittleEndian)
-                            result = BinaryPrimitives.ReverseEndianness(result);
-#endif
-                        *(ulong*)destinationChunk = result;
-
-                        int overflow = excessBits + bitOffset - 64;
-                        if (overflow > 0)
-                        {
-                            byte highMask = (byte)((1 << overflow) - 1);
-                            byte highData = (byte)(value >> invOffset);
-                            byte* overflowByte = destinationChunk + 8;
-                            *overflowByte = (byte)((*overflowByte & ~highMask) | (highData & highMask));
-                        }
-                    }
-                    else
-                    {
-                        byte* overflowByte = destination + (fullChunks << 3);
-                        *overflowByte = (byte)((*overflowByte & ~overflowMask) | (byte)carry);
-                    }
-                }
+                    CopyByteAlignedSourceToUnalignedDestination(source, destination, bitOffset, bits);
 
                 _positionInBits += bits;
                 return;

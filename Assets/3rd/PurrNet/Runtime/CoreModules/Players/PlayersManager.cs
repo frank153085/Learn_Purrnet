@@ -385,6 +385,16 @@ namespace PurrNet.Modules
             SendUserLeftToAllClients(playerId);
         }
 
+        private bool IsKickPending(Connection conn)
+        {
+            for (int i = 0; i < _pendingKicks.Count; i++)
+            {
+                if (_pendingKicks[i].conn == conn)
+                    return true;
+            }
+            return false;
+        }
+
         private void CloseKickedConnection(Connection conn)
         {
             // Closing at once would drop the packet: the transport stops sending once it starts disconnecting.
@@ -399,11 +409,8 @@ namespace PurrNet.Modules
                 return;
             }
 
-            for (int i = 0; i < _pendingKicks.Count; i++)
-            {
-                if (_pendingKicks[i].conn == conn)
-                    return;
-            }
+            if (IsKickPending(conn))
+                return;
 
             _pendingKicks.Add(new PendingKick
             {
@@ -565,39 +572,35 @@ namespace PurrNet.Modules
 
         private void OnClientAuthed(Connection conn, AuthenticationResponse data)
         {
-            for (int i = 0; i < _pendingKicks.Count; i++)
-            {
-                if (_pendingKicks[i].conn == conn)
-                    return;
-            }
-
-            if (!_isPromotingToServer && _roster.TryGetPlayer(conn, out var registered) &&
-                (!_reconnect.TryResolveCookie(data.cookie, out var claimed) || claimed != registered))
+            if (IsKickPending(conn))
                 return;
 
-            if (!_reconnect.TryResolveCookie(data.cookie, out var playerId))
+            bool known = _reconnect.TryResolveCookie(data.cookie, out var playerId);
+            if (!_isPromotingToServer && _roster.TryGetPlayer(conn, out var registered) &&
+                (!known || playerId != registered))
+                return;
+
+            if (!known)
             {
                 playerId = new PlayerID(++_playerIdCounter, false);
                 _reconnect.RegisterCookie(playerId, data.cookie);
             }
 
-            if (_roster.Contains(playerId))
+            if (_roster.Contains(playerId) && _roster.TryGetConnection(playerId, out var oldConn))
             {
-                if (_roster.TryGetConnection(playerId, out var oldConn) && oldConn != conn)
-                {
-                    PurrLogger.LogWarning(
-                        "Client reconnected with the cookie of a still-connected player; closing their previous connection.");
-                    UnregisterPlayer(playerId);
-                    SendUserLeftToAllClients(playerId);
-                    _transport.CloseConnection(oldConn);
-                }
-                else if (_roster.HasConnection(playerId))
+                if (oldConn == conn)
                 {
                     _transport.CloseConnection(conn);
                     PurrLogger.LogError(
                         "Client connected using a cookie from an already connected player; closing their connection.");
                     return;
                 }
+
+                PurrLogger.LogWarning(
+                    "Client reconnected with the cookie of a still-connected player; closing their previous connection.");
+                UnregisterPlayer(playerId);
+                SendUserLeftToAllClients(playerId);
+                _transport.CloseConnection(oldConn);
             }
 
             var lastNidId = new NetworkID(0, playerId);
@@ -607,16 +610,12 @@ namespace PurrNet.Modules
             _broadcastModule.Send(conn, new ServerLoginResponse(playerId, lastNidId, data.cookie));
 
             SendSnapshotToClient(conn);
-            if (_roster.Matches(conn, playerId))
-            {
-                SendNewUserToAllClients(conn, playerId);
-                TriggerOnJoinedEvent(playerId, true);
-            }
-            else if (_roster.Register(conn, playerId, out var isReconnect))
-            {
-                SendNewUserToAllClients(conn, playerId);
-                TriggerOnJoinedEvent(playerId, isReconnect);
-            }
+            bool isReconnect = _roster.Matches(conn, playerId);
+            if (!isReconnect && !_roster.Register(conn, playerId, out isReconnect))
+                return;
+
+            SendNewUserToAllClients(conn, playerId);
+            TriggerOnJoinedEvent(playerId, isReconnect);
         }
 
         private void OnPlayerJoinedEvent(Connection conn, PlayerJoinedEvent data, bool asServer)

@@ -200,6 +200,28 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator OwnershipQueriesAppendToExistingListsAndKeepSnapshotsIndependent()
+        {
+            manager.StartHost();
+            yield return WaitForHost("ownership queries");
+            using var session = new OwnershipObjects(manager);
+            var owner = new PlayerID(745, false);
+            var first = session.Spawn<NetworkIdentityOwnershipProbe>(new NetworkID(9231));
+            var second = session.Spawn<NetworkIdentityOwnershipProbe>(new NetworkID(9232));
+            session.hierarchy.ManualSetOwner(first, owner);
+            var snapshot = session.ownership.GetAllPlayerOwnedIds(owner);
+            var live = session.ownership.EnumerateAllPlayerOwnedIds(owner);
+            session.hierarchy.ManualSetOwner(second, owner);
+            var appended = new List<NetworkIdentity> { null };
+            session.ownership.GetAllPlayerOwnedIds(owner, appended);
+            CollectionAssert.AreEqual(new[] { first }, snapshot);
+            Assert.IsNull(appended[0]);
+            appended.RemoveAt(0);
+            CollectionAssert.AreEquivalent(new[] { first, second }, appended);
+            CollectionAssert.AreEqual(live, appended);
+        }
+
+        [UnityTest]
         public IEnumerator OwnershipSceneIndexDropsPreviousOwnerWhenIdentityWasAlreadyRebound()
         {
             manager.StartHost();

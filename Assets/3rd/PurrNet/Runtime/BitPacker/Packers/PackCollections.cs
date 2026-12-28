@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using PurrNet.Modules;
 using PurrNet.Pooling;
 using UnityEngine;
@@ -225,6 +226,18 @@ namespace PurrNet.Packing
             }
         }
 
+        // Null only consumes the presence bit. Present collections add a 31-bit element count.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WritePresentLength(int length, BitPacker packer)
+        {
+            packer.WriteBit(true);
+            packer.WriteInteger(length, 31);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int ReadLength<T>(BitPacker packer) =>
+            DeserializationLimits.ValidateCollectionLength<T>((long)packer.ReadBits(31));
+
         [UsedByIL]
         public static void WriteDisposableHashSet<T>(this BitPacker packer, DisposableHashSet<T> value)
         {
@@ -234,10 +247,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             foreach (var v in value)
                 Packer<T>.Write(packer, v);
@@ -248,17 +259,11 @@ namespace PurrNet.Packing
         {
             value.Dispose();
 
-            bool hasValue = default;
-            packer.Read(ref hasValue);
-
-            if (!hasValue)
+            if (!packer.ReadBit())
                 return;
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-            DeserializationLimits.ValidateCollectionLength<T>(length);
-            value = DisposableHashSet<T>.Create(DeserializationLimits.ClampCapacity(packer, (int)length));
+            int length = ReadLength<T>(packer);
+            value = DisposableHashSet<T>.Create(DeserializationLimits.ClampCapacity(packer, length));
 
             try
             {
@@ -285,10 +290,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             foreach (var v in value)
                 Packer<T>.Write(packer, v);
@@ -296,22 +299,15 @@ namespace PurrNet.Packing
 
         private static void ReadQueue<T>(BitPacker packer, ref Queue<T> value)
         {
-            bool hasValue = default;
-            packer.Read(ref hasValue);
-
-            if (!hasValue)
+            if (!packer.ReadBit())
             {
                 value = null;
                 return;
             }
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-
-            DeserializationLimits.ValidateCollectionLength<T>(length);
+            int length = ReadLength<T>(packer);
             if (value == null)
-                value = new Queue<T>(DeserializationLimits.ClampCapacity(packer, (int)length));
+                value = new Queue<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
 
             for (int i = 0; i < length; i++)
@@ -330,10 +326,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             foreach (var v in value)
                 Packer<T>.Write(packer, v);
@@ -341,27 +335,20 @@ namespace PurrNet.Packing
 
         private static void ReadStack<T>(BitPacker packer, ref Stack<T> value)
         {
-            bool hasValue = default;
-            packer.Read(ref hasValue);
-
-            if (!hasValue)
+            if (!packer.ReadBit())
             {
                 value = null;
                 return;
             }
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-
-            DeserializationLimits.ValidateCollectionLength<T>(length);
+            int length = ReadLength<T>(packer);
             if (value == null)
-                value = new Stack<T>(DeserializationLimits.ClampCapacity(packer, (int)length));
+                value = new Stack<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
 
             // Stack enumeration writes the top first. Push in reverse without
             // changing the order seen on the wire by existing peers.
-            using var topFirst = DisposableList<T>.Create(DeserializationLimits.ClampCapacity(packer, (int)length));
+            using var topFirst = DisposableList<T>.Create(DeserializationLimits.ClampCapacity(packer, length));
             for (int i = 0; i < length; i++)
             {
                 T item = default;
@@ -380,10 +367,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             foreach (var pair in value)
             {
@@ -394,22 +379,15 @@ namespace PurrNet.Packing
 
         private static void ReadDictionary<K, V>(BitPacker packer, ref Dictionary<K, V> value)
         {
-            bool hasValue = default;
-            packer.Read(ref hasValue);
-
-            if (!hasValue)
+            if (!packer.ReadBit())
             {
                 value = null;
                 return;
             }
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-
-            DeserializationLimits.ValidateCollectionLength<KeyValuePair<K, V>>(length);
+            int length = ReadLength<KeyValuePair<K, V>>(packer);
             if (value == null)
-                value = new Dictionary<K, V>(DeserializationLimits.ClampCapacity(packer, (int)length));
+                value = new Dictionary<K, V>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
 
             for (int i = 0; i < length; i++)
@@ -487,10 +465,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             var write = Packer<T>.WriteFunc;
             foreach (var v in value)
@@ -506,10 +482,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             var write = Packer<T>.WriteFunc;
             foreach (var v in value)
@@ -519,21 +493,15 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadHashSet<T>(this BitPacker packer, ref HashSet<T> value)
         {
-            bool hasValue = packer.ReadBit();
-
-            if (!hasValue)
+            if (!packer.ReadBit())
             {
                 value = null;
                 return;
             }
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-
-            DeserializationLimits.ValidateCollectionLength<T>(length);
+            int length = ReadLength<T>(packer);
             if (value == null)
-                value = new HashSet<T>(DeserializationLimits.ClampCapacity(packer, (int)length));
+                value = new HashSet<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
 
             var read = Packer<T>.ReadFunc;
@@ -561,10 +529,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             var write = Packer<T>.WriteFunc;
             for (int i = 0; i < length; i++)
@@ -580,10 +546,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Length;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             if (typeof(T) == typeof(byte) && length > 0)
             {
@@ -605,10 +569,8 @@ namespace PurrNet.Packing
                 return;
             }
 
-            packer.WriteBit(true);
-
             int length = value.Count;
-            packer.WriteInteger(length, 31);
+            WritePresentLength(length, packer);
 
             var write = Packer<T>.WriteFunc;
             for (int i = 0; i < length; i++)
@@ -618,21 +580,15 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadList<T>(this BitPacker packer, ref List<T> value)
         {
-            bool hasValue = packer.ReadBit();
-
-            if (!hasValue)
+            if (!packer.ReadBit())
             {
                 value = null;
                 return;
             }
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-
-            DeserializationLimits.ValidateCollectionLength<T>(length);
+            int length = ReadLength<T>(packer);
             if (value == null)
-                value = new List<T>(DeserializationLimits.ClampCapacity(packer, (int)length));
+                value = new List<T>(DeserializationLimits.ClampCapacity(packer, length));
             else value.Clear();
 
             var read = Packer<T>.ReadFunc;
@@ -647,33 +603,26 @@ namespace PurrNet.Packing
         [UsedByIL]
         public static void ReadArray<T>(this BitPacker packer, ref T[] value)
         {
-            bool hasValue = packer.ReadBit();
-
-            if (!hasValue)
+            if (!packer.ReadBit())
             {
                 value = null;
                 return;
             }
 
-            long length = default;
-
-            packer.ReadInteger(ref length, 31);
-
-            DeserializationLimits.ValidateCollectionLength<T>(length);
-            int intLength = (int)length;
+            int length = ReadLength<T>(packer);
             if (value == null)
-                value = new T[intLength];
-            else if (value.Length != intLength)
-                Array.Resize(ref value, intLength);
+                value = new T[length];
+            else if (value.Length != length)
+                Array.Resize(ref value, length);
 
-            if (typeof(T) == typeof(byte) && intLength > 0)
+            if (typeof(T) == typeof(byte) && length > 0)
             {
                 packer.ReadBytes((byte[])(object)value);
                 return;
             }
 
             var read = Packer<T>.ReadFunc;
-            for (int i = 0; i < intLength; i++)
+            for (int i = 0; i < length; i++)
                 read(packer, ref value[i]);
         }
     }

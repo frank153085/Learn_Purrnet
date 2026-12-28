@@ -104,10 +104,8 @@ namespace PurrNet.Packing
                     {
                         DeserializationLimits.ValidateCollectionLength<DiffOpNative<T>>((long)changes.Length + 1);
                         int added = operation.values.IsCreated ? operation.values.Length : 0;
-                        decodedValues += added;
-                        DeserializationLimits.ValidateCollectionLength<T>(decodedValues);
                         DeserializationLimits.ValidateDeltaOperation<T>(operation.type, operation.index,
-                            operation.length, added, ref length, ref offset);
+                            operation.length, added, ref length, ref offset, ref decodedValues);
                         changes.Add(operation);
                     }
                     catch

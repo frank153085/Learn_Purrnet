@@ -123,6 +123,29 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void LoginCannotSwitchPlayersOnAnAlreadyRegisteredConnection()
+        {
+            Promote();
+            var first = Login(First, "first");
+            var second = Login(Second, "second");
+            int authenticated = 0;
+            int joins = 0;
+            _auth.onConnection += (_, _) => ++authenticated;
+            _players.onPlayerJoined += (_, _, _) => ++joins;
+            foreach (var cookie in new[] { "unknown", "second" })
+            {
+                _auth.OnConnected(First, true);
+                Receive(new AuthenticationRequest { cookie = cookie, version = NetworkManager.version ?? "v?" }, First);
+                Assert.IsTrue(_players.TryGetConnection(first, out var a));
+                Assert.IsTrue(_players.TryGetConnection(second, out var b));
+                Assert.AreEqual(First, a);
+                Assert.AreEqual(Second, b);
+                Assert.AreEqual(0, joins);
+            }
+            Assert.AreEqual(2, authenticated);
+        }
+
+        [Test]
         public void PromotedLocalPlayerReclaimsItsSeatWithoutSharedPeerCookies()
         {
             Receive(new ServerLoginResponse(Local, new NetworkID(5, Local), "local-session"));

@@ -10,6 +10,45 @@ namespace PurrNet.Tests
     public sealed class BitPackerSliceTests
     {
         [Test]
+        public void UnalignedBulkWritesPreserveSurroundingBitsAndSourceCursor()
+        {
+            var bytes = new byte[26];
+            for (int i = 0; i < bytes.Length; ++i) bytes[i] = (byte)(0xd7 + i * 37);
+            using var reader = BitPackerPool.Get(new ByteData(bytes, 1, bytes.Length - 1));
+            using var writer = BitPackerPool.Get();
+            var expected = new byte[32];
+            writer.EnsureBitsExist(expected.Length * 8);
+            for (int offset = 1; offset <= 7; ++offset)
+            foreach (int bits in new[] { 56, 63, 64, 65, 72, 80, 120, 127, 128, 129, 136, 191, 192, 193 })
+            {
+                int start = 8 + offset;
+                Array.Fill(expected, (byte)0xa5);
+                for (int i = 0; i < bits; ++i)
+                {
+                    int target = start + i;
+                    int mask = 1 << (target & 7);
+                    int bit = (bytes[1 + (i >> 3)] >> (i & 7)) & 1;
+                    expected[target >> 3] = (byte)((expected[target >> 3] & ~mask) | (bit * mask));
+                }
+
+                void Check(bool span)
+                {
+                    Array.Fill(writer.buffer, (byte)0xa5, 0, expected.Length);
+                    writer.SetBitPosition(start);
+                    if (span) writer.WriteBytes(bytes.AsSpan(1, bits >> 3));
+                    else writer.WriteBitDataWithoutConsumingIt(new BitData(reader, 8, bits));
+                    Assert.AreEqual(8, reader.positionInBits);
+                    Assert.AreEqual(start + bits, writer.positionInBits);
+                    CollectionAssert.AreEqual(expected, new ArraySegment<byte>(writer.buffer, 0, expected.Length),
+                        $"offset {offset}, bits {bits}, span {span}");
+                }
+
+                Check(false);
+                if ((bits & 7) == 0) Check(true);
+            }
+        }
+
+        [Test]
         public void IncompleteStringHeaderPreservesTheSliceCursor()
         {
             using var reader = BitPackerPool.Get(new ByteData(new byte[] { 0xff, 0x08, 0 }, 1, 1));

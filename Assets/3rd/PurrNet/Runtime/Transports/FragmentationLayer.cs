@@ -406,7 +406,7 @@ namespace PurrNet.Transports
                     return false;
 
                 uint completedMessageId = ReadUInt32(data.data, header + 1);
-                if (!AcceptCompletedSequenced(senderId, streamId, completedMessageId))
+                if (!AcceptSequenced(new ReassemblyKey(senderId, streamId, completedMessageId), hasEntry: false))
                     return false;
 
                 assembled = new ByteData(data.data, header + SEQUENCED_OVERHEAD,
@@ -479,7 +479,6 @@ namespace PurrNet.Transports
             _completedBuffer.Dispose();
             _completedBuffer = entry.buffer;
             _buffersTouched = true;
-            entry.buffer = default;
             _pending.Remove(key);
             Release(senderId, totalLength);
 
@@ -624,24 +623,6 @@ namespace PurrNet.Transports
             return true;
         }
 
-        bool AcceptCompletedSequenced(int senderId, byte streamId, uint messageId)
-        {
-            var stream = new StreamKey(senderId, streamId);
-            if (!_latestSequencedMessages.TryGetValue(stream, out uint latest))
-            {
-                _latestSequencedMessages.Add(stream, messageId);
-                return true;
-            }
-
-            int relative = unchecked((int)(messageId - latest));
-            if (relative <= 0)
-                return false;
-
-            DiscardStream(stream);
-            _latestSequencedMessages[stream] = messageId;
-            return true;
-        }
-
         void DiscardStream(StreamKey stream)
         {
             _removeBuffer.Clear();
@@ -698,7 +679,7 @@ namespace PurrNet.Transports
             try
             {
                 for (; evictedCount < victimCount; evictedCount++)
-                    Evict(evictions[evictedCount]);
+                    Discard(evictions[evictedCount], FragmentDropReason.Evicted);
             }
             finally
             {
@@ -727,7 +708,7 @@ namespace PurrNet.Transports
             {
                 if (!TryFindOldest(null, out var key))
                     return false;
-                Evict(key);
+                Discard(key, FragmentDropReason.Evicted);
             }
 
             _senderBudgets.TryGetValue(senderId, out budget);
@@ -778,12 +759,14 @@ namespace PurrNet.Transports
             return false;
         }
 
-        void Evict(ReassemblyKey key)
+        void Discard(ReassemblyKey key, FragmentDropReason? reason)
         {
-            var entry = _pending[key];
-            ReportDrop(key.senderId, FragmentDropReason.Evicted, in entry);
+            if (!_pending.Remove(key, out var entry))
+                return;
+
+            if (reason.HasValue)
+                ReportDrop(key.senderId, reason.Value, in entry);
             entry.buffer.Dispose();
-            _pending.Remove(key);
             Release(key.senderId, entry.totalLength);
         }
 
@@ -881,18 +864,7 @@ namespace PurrNet.Transports
         void RemoveBufferedEntries(FragmentDropReason? reason)
         {
             for (int i = 0; i < _removeBuffer.Count; i++)
-            {
-                var key = _removeBuffer[i];
-                if (!_pending.TryGetValue(key, out var entry))
-                    continue;
-
-                if (reason.HasValue)
-                    ReportDrop(key.senderId, reason.Value, in entry);
-
-                entry.buffer.Dispose();
-                _pending.Remove(key);
-                Release(key.senderId, entry.totalLength);
-            }
+                Discard(_removeBuffer[i], reason);
         }
 
         static bool ValidateFragment(int totalLength, ushort stride, byte index, byte count, int payloadLength)

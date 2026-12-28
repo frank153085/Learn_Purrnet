@@ -183,21 +183,8 @@ namespace PurrNet.Modules
         /// </summary>
         public List<NetworkIdentity> GetAllPlayerOwnedIds(PlayerID player)
         {
-            List<NetworkIdentity> ids = new List<NetworkIdentity>();
-
-            foreach (var (scene, owned) in _sceneOwnerships)
-            {
-                if (!_hierarchy.TryGetHierarchy(scene, out var hierarchy))
-                    continue;
-
-                var ownedIds = owned.TryGetOwnedObjects(player);
-                foreach (var id in ownedIds)
-                {
-                    if (hierarchy.TryGetIdentity(id, out var identity))
-                        ids.Add(identity);
-                }
-            }
-
+            var ids = new List<NetworkIdentity>();
+            GetAllPlayerOwnedIds(player, ids);
             return ids;
         }
 

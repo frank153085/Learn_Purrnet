@@ -463,31 +463,9 @@ namespace PurrNet.Modules
             }
 
             var history = _history.GetFullHistory();
-
-            _playerFilteredActions.Clear();
-
-            for (var i = 0; i < history.actions.Count; i++)
-            {
-                var action = history.actions[i];
-
-                var target = TargetOf(action);
-
-                if (ShouldSendSceneActionOnJoin(player, target, isReconnect))
-                    _playerFilteredActions.Add(action);
-            }
-
+            FilterActionsForPlayer(player, history.actions, _playerFilteredActions, isReconnect: isReconnect);
+            // Even an empty first batch finishes scene reconciliation on the joining client.
             _players.Send(player, new FirstSceneActionsBatch { actions = _playerFilteredActions });
-        }
-
-        private bool ShouldSendSceneActionOnJoin(PlayerID player, SceneID target, bool isReconnect)
-        {
-            if (_scenePlayers.IsPlayerInScene(player, target))
-                return true;
-
-            if (!isReconnect)
-                return false;
-
-            return _registry.TryGetState(target, out var state) && state.settings.isPublic;
         }
 
         private void OnPlayerLeftScene(PlayerID player, SceneID scene, bool asServer)
@@ -520,11 +498,7 @@ namespace PurrNet.Modules
                 return;
 
             var history = _history.GetFullHistory();
-
-            _playerFilteredActions.Clear();
-
-            // send all actions for the scene
-            FilterActionsForPlayerBySceneID(player, scene, history.actions, _playerFilteredActions);
+            FilterActionsForPlayer(player, history.actions, _playerFilteredActions, onlyScene: scene);
 
             if (_playerFilteredActions.Count > 0)
                 _players.Send(player, new SceneActionsBatch { actions = _playerFilteredActions });
@@ -1033,33 +1007,20 @@ namespace PurrNet.Modules
 
         static readonly List<SceneAction> _playerFilteredActions = new List<SceneAction>();
 
-        private void FilterActionsForPlayer(PlayerID player, IReadOnlyList<SceneAction> actions,
-            ICollection<SceneAction> destination)
+        internal void FilterActionsForPlayer(PlayerID player, List<SceneAction> actions,
+            List<SceneAction> destination, SceneID? onlyScene = null, bool isReconnect = false)
         {
+            destination.Clear();
             for (var i = 0; i < actions.Count; i++)
             {
                 var action = actions[i];
-
                 var target = TargetOf(action);
-
-                if (_scenePlayers.IsPlayerInScene(player, target))
-                    destination.Add(action);
-            }
-        }
-
-        private void FilterActionsForPlayerBySceneID(PlayerID player, SceneID id, IReadOnlyList<SceneAction> actions,
-            ICollection<SceneAction> destination)
-        {
-            for (var i = 0; i < actions.Count; i++)
-            {
-                var action = actions[i];
-
-                var target = TargetOf(action);
-
-                if (target != id)
+                if (onlyScene.HasValue && target != onlyScene.Value)
                     continue;
 
-                if (_scenePlayers.IsPlayerInScene(player, target))
+                // Reconnecting players may receive the first batch before public membership is restored.
+                if (_scenePlayers.IsPlayerInScene(player, target) ||
+                    (isReconnect && _registry.TryGetState(target, out var state) && state.settings.isPublic))
                     destination.Add(action);
             }
         }
@@ -1085,8 +1046,6 @@ namespace PurrNet.Modules
             for (var i = 0; i < _players.players.Count; i++)
             {
                 var player = _players.players[i];
-
-                _playerFilteredActions.Clear();
 
                 FilterActionsForPlayer(player, delta.actions, _playerFilteredActions);
 

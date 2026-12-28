@@ -21,7 +21,7 @@ namespace PurrNet.Modules
     }
 
     [PackerDependencies]
-    public partial class DeltaModule : INetworkModule, IPostFixedUpdate, IPromoteToServerModule
+    public partial class DeltaModule : INetworkModule, IPostFixedUpdate, IPromoteToServerModule, ITransferToNewServer
     {
         static readonly ProfilerMarker _writeMarker = new ProfilerMarker("DeltaModule.Write");
         static readonly ProfilerMarker _writeReliableMarker = new ProfilerMarker("DeltaModule.WriteReliable");
@@ -335,6 +335,9 @@ namespace PurrNet.Modules
         }
 
         public void PostPromoteToServerModule() { }
+
+        // The server is not in the player roster. Its baselines expire when the new login succeeds.
+        void ITransferToNewServer.TransferToNewServer() => ClearTrackers();
 
         public void Enable(bool asServer)
         {

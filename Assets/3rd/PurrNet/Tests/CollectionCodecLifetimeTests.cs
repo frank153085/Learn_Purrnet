@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.Serialization;
 using NUnit.Framework;
 using PurrNet.Packing;
 using PurrNet.Pooling;
+using PurrNet.Transports;
 using Unity.Collections;
 
 namespace PurrNet.Tests
@@ -209,6 +211,47 @@ namespace PurrNet.Tests
             var list = new NativeList<int>(items.Length, Allocator.Temp);
             foreach (var item in items) list.Add(item);
             return list;
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void InvalidMyersEditsLeaveBothBaselinesIntact(bool truncate)
+        {
+            using var source = DisposableList<int>.Create(new[] { 7 });
+            using var input = Native(7);
+            using var additions = DisposableList<int>.Create(new[] { 2, 4, 6 });
+            using var bits = BitPackerPool.Get();
+            bits.WriteBit(true);
+            bits.WriteBit(true);
+            // Lengths 1 -> 4 -> 3 -> 2 -> 5 fit the limit, but six values were decoded.
+            var add = new DiffOp<int>(OperationType.Add, 0, additions.Count, additions);
+            bits.WriteOperation(add);
+            bits.WriteOperation(new DiffOp<int>(OperationType.Delete, 0, 1));
+            bits.WriteOperation(new DiffOp<int>(OperationType.Delete, 0, 1));
+            bits.WriteOperation(add);
+            bits.WriteOperation(DiffOp<int>.FinalOperation());
+            using var reader = BitPackerPool.Get(new ByteData(bits.buffer, 0, bits.positionInBytes - (truncate ? 1 : 0)));
+            var copy = source;
+            var decoded = input;
+            int previous = DeserializationLimits.maxCollectionLength;
+            try
+            {
+                DeserializationLimits.maxCollectionLength = truncate ? 6 : 5;
+                var error = truncate ? typeof(IndexOutOfRangeException) : typeof(SerializationException);
+                Assert.Throws(error, () => MyersPackDisposableLists.ReadDisposableDeltaList(reader, source, ref copy));
+                reader.ResetPosition();
+                Assert.Throws(error, () => MyersPackNativeLists.ReadNativeListDelta(reader, input, ref decoded));
+                Assert.IsTrue(copy.isDisposed);
+                Assert.IsFalse(decoded.IsCreated);
+                CollectionAssert.AreEqual(new[] { 7 }, source);
+                CollectionAssert.AreEqual(new[] { 7 }, input.AsArray().ToArray());
+            }
+            finally
+            {
+                DeserializationLimits.maxCollectionLength = previous;
+                if (decoded.IsCreated && !PackNativeCollections.SharesStorage(decoded, input)) decoded.Dispose();
+                if (!copy.isDisposed && copy.rawList != source.rawList) copy.Dispose();
+            }
         }
 
         [Test]

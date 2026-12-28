@@ -66,8 +66,11 @@ namespace PurrNet.Packing
         }
 
         internal static void ValidateDeltaOperation<T>(OperationType type, int index, int deleted,
-            int added, ref long length, ref long offset)
+            int added, ref long length, ref long offset, ref long decodedValues)
         {
+            // Deletions reduce the result length, but not the storage already held by pending edits.
+            decodedValues += added;
+            ValidateCollectionLength<T>(decodedValues);
             long effectiveIndex = (long)index + offset;
             switch (type)
             {

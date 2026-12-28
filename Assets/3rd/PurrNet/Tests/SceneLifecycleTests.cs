@@ -210,6 +210,40 @@ namespace PurrNet.Tests
     public sealed partial class NetworkManagerHostSmokeTests
     {
         [UnityTest]
+        public IEnumerator SceneLifecycleOnlyReconnectIncludesPublicScenesBeforeMembership()
+        {
+            manager.StartHost();
+            yield return WaitForHost("scene history visibility");
+            var scenes = manager.GetModule<ScenesModule>(true);
+            Assert.IsTrue(manager.TryGetSceneID(_host.scene, out var id));
+            var unknown = new SceneID(ushort.MaxValue);
+            var visitor = new PlayerID(409, false);
+            var load = new SceneAction
+            {
+                type = SceneActionType.Load, loadSceneAction = new LoadSceneAction { sceneID = id }
+            };
+            var active = new SceneAction
+            {
+                type = SceneActionType.SetActive, setActiveSceneAction = new SetActiveSceneAction { sceneID = id }
+            };
+            var actions = new List<SceneAction>
+            {
+                load,
+                new() { type = SceneActionType.Unload, unloadSceneAction = new UnloadSceneAction { sceneID = unknown } },
+                active
+            };
+            var filtered = new List<SceneAction>();
+            scenes.FilterActionsForPlayer(visitor, actions, filtered, isReconnect: true);
+            CollectionAssert.AreEqual(new[] { load, active }, filtered);
+            scenes.FilterActionsForPlayer(visitor, actions, filtered);
+            Assert.IsEmpty(filtered);
+            scenes.FilterActionsForPlayer(manager.localPlayer, actions, filtered, onlyScene: id);
+            CollectionAssert.AreEqual(new[] { load, active }, filtered);
+            scenes.FilterActionsForPlayer(manager.localPlayer, actions, filtered, onlyScene: unknown);
+            Assert.IsEmpty(filtered);
+        }
+
+        [UnityTest]
         public IEnumerator SceneLifecycleJoinCallbackCanRemoveBotWithoutLeavingLoadedMembership()
         {
             manager.StartHost();

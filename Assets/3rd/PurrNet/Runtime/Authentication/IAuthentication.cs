@@ -233,7 +233,8 @@ namespace PurrNet.Authentication
         }
     }
 
-    public abstract class AuthenticationBehaviour<T> : AuthenticationLayer
+    /// <summary>Owns the login subscription, request envelope and lifetime of one validation attempt.</summary>
+    public abstract class AuthenticationLayer<T, TResponse> : AuthenticationLayer
     {
         private PlayersManager _players;
         private INetworkManager _networkManager;
@@ -293,9 +294,8 @@ namespace PurrNet.Authentication
                 using var packer = BitPackerPool.Get(data.payload);
                 var payload = ReadPayload<T>(packer, _networkManager);
                 var result = await ValidateClientPayload(conn, payload);
-                if (result.cookie == null && data.cookie != null)
-                    result.cookie = data.cookie;
-                ReportValidation(attempt, result);
+                if (attempt.active)
+                    CompleteValidation(attempt, result, data.cookie);
             }
             catch (Exception e)
             {
@@ -318,7 +318,19 @@ namespace PurrNet.Authentication
         /// <param name="conn">The connection of the client.</param>
         /// <param name="payload">The client payload to be validated.</param>
         /// <returns>The result of the validation.</returns>
-        protected abstract Task<AuthenticationResponse> ValidateClientPayload(Connection conn, T payload);
+        protected abstract Task<TResponse> ValidateClientPayload(Connection conn, T payload);
+
+        private protected abstract void CompleteValidation(WaitingConnectionAuth attempt, TResponse result, string cookie);
+    }
+
+    public abstract class AuthenticationBehaviour<T> : AuthenticationLayer<T, AuthenticationResponse>
+    {
+        private protected sealed override void CompleteValidation(WaitingConnectionAuth attempt,
+            AuthenticationResponse result, string cookie)
+        {
+            result.cookie ??= cookie;
+            ReportValidation(attempt, result);
+        }
     }
 
     /// <summary>
@@ -333,12 +345,9 @@ namespace PurrNet.Authentication
     /// existing contract; pick this overload when you need to surface a structured rejection
     /// reason to the client UI.
     /// </remarks>
-    public abstract class AuthenticationBehaviour<TRequest, TDenial> : AuthenticationLayer
+    public abstract class AuthenticationBehaviour<TRequest, TDenial> : AuthenticationLayer<TRequest, AuthenticationResponse<TDenial>>
         where TDenial : struct
     {
-        private PlayersManager _players;
-        private INetworkManager _networkManager;
-
         /// <summary>
         /// Client-side event fired when the server has rejected the connection. The kind tells you
         /// which built-in or user denier triggered; reason is <c>null</c> for
@@ -347,83 +356,19 @@ namespace PurrNet.Authentication
         /// </summary>
         public event Action<DenialKind, TDenial?> onDeniedByServer;
 
-        public override void Subscribe(INetworkManager manager, BroadcastModule broadcastModule, PlayersManager players)
+        private protected sealed override void CompleteValidation(WaitingConnectionAuth attempt,
+            AuthenticationResponse<TDenial> result, string cookie)
         {
-            _players = players;
-            _networkManager = manager;
-
-            broadcastModule.Subscribe<AuthenticationRequestData>(OnPayload);
-            players.onPrePlayerLeft += UnAuthenticatePlayer;
-        }
-
-        public override void Unsubscribe(INetworkManager manager, BroadcastModule broadcastModule, PlayersManager players)
-        {
-            broadcastModule.Unsubscribe<AuthenticationRequestData>(OnPayload);
-            players.onPrePlayerLeft -= UnAuthenticatePlayer;
-            _networkManager = null;
-        }
-
-        private void UnAuthenticatePlayer(PlayerID player, bool asserver)
-        {
-            if (_players.TryGetConnection(player, out var conn))
-                UnAuthenticateClient(conn);
-        }
-
-        public override async void SendClientPayload(BroadcastModule broadcastModule, CookiesModule cookies)
-        {
-            try
+            var response = new AuthenticationResponse { success = result.success, cookie = result.cookie ?? cookie };
+            if (result.success)
             {
-                var payload = await GetClientPayload();
-                payload.cookie ??= cookies.GetOrSet(AuthModule.CONNECTION_COOKIE_KEY, Guid.NewGuid().ToString());
-                using var packer = BitPackerPool.Get();
-                Packer<string>.Write(packer, NetworkManager.version);
-                Packer<TRequest>.Write(packer, payload.payload);
-                var data = new AuthenticationRequestData
-                {
-                    cookie = payload.cookie,
-                    payload = packer.ToByteData(),
-                    connectionData = AuthModule.CollectConnectionData()
-                };
-                broadcastModule.SendToServer(data);
+                ReportValidation(attempt, response);
+                return;
             }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-            }
-        }
 
-        private async void OnPayload(Connection conn, AuthenticationRequestData data, bool asServer)
-        {
-            var attempt = asServer ? _players.BeginValidation(conn) : null;
-            if (attempt == null) return;
-
-            try
-            {
-                using var packer = BitPackerPool.Get(data.payload);
-                var payload = ReadPayload<TRequest>(packer, _networkManager);
-                var result = await ValidateClientPayload(conn, payload);
-                if (!attempt.active) return;
-
-                var response = new AuthenticationResponse
-                {
-                    success = result.success,
-                    cookie = result.cookie ?? data.cookie
-                };
-                if (result.success)
-                {
-                    ReportValidation(attempt, response);
-                    return;
-                }
-
-                using var dpacker = BitPackerPool.Get();
-                Packer<TDenial>.Write(dpacker, result.denialReason);
-                ReportValidation(attempt, response, dpacker.ToByteData());
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-                ReportValidation(attempt, false);
-            }
+            using var packer = BitPackerPool.Get();
+            Packer<TDenial>.Write(packer, result.denialReason);
+            ReportValidation(attempt, response, packer.ToByteData());
         }
 
         public override void OnDenialReceived(DenialKind kind, ByteData? reason)
@@ -474,22 +419,5 @@ namespace PurrNet.Authentication
         protected virtual void OnDeniedByServer(DenialKind kind, TDenial? reason)
         {
         }
-
-        /// <summary>
-        /// Get the client payload to be validated.
-        /// This gets called when a new client connects and is then sent to the server for validation.
-        /// </summary>
-        /// <returns>The client payload to be validated.</returns>
-        protected abstract Task<AuthenticationRequest<TRequest>> GetClientPayload();
-
-        /// <summary>
-        /// Once the client payload is received, this method is called to validate the payload.
-        /// This only runs on the server. Return <c>success = false</c> with a populated
-        /// <c>denialReason</c> to ship a typed rejection to the client.
-        /// </summary>
-        /// <param name="conn">The connection of the client.</param>
-        /// <param name="payload">The client payload to be validated.</param>
-        /// <returns>The result of the validation.</returns>
-        protected abstract Task<AuthenticationResponse<TDenial>> ValidateClientPayload(Connection conn, TRequest payload);
     }
 }
