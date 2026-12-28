@@ -127,6 +127,45 @@ namespace PurrNet.Tests
     public sealed partial class NetworkLifecycleIntegrationTests
     {
         [UnityTest]
+        public IEnumerator NetworkTransformHostObserverCannotStandInForAHiddenRemotePeer()
+        {
+            yield return StartServer(30);
+            var host = Connect(new Connection(93), "host");
+            var visible = Connect(new Connection(94), "visible");
+            var hidden = Connect(new Connection(95), "hidden");
+            // Model the local role while PeerTransport supplies the three server-side connections.
+            _manager.InternalRegisterClientModules();
+            var local = _manager.GetModule<PlayersManager>(false);
+            typeof(PlayersManager).GetProperty(nameof(PlayersManager.localPlayerId)).SetValue(local, host);
+            Assert.AreEqual(host, _manager.localPlayer);
+            Assert.IsFalse(_manager.keepsHostView);
+
+            var go = new GameObject("Host observer");
+            go.SetActive(false);
+            _subject = go.AddComponent<NetworkTransform>();
+            _subject.enabled = false;
+            _subject.adaptiveSync = false;
+            _subject.PreparePrefabInfo(Prefab, 0, true, false);
+            Spawn(new NetworkID(7915));
+            _subject.TryAddObserver(host);
+            _subject.TryAddObserver(visible);
+            _subject.TryRemoveObserver(hidden);
+            CollectionAssert.AreEquivalent(new[] { host, visible }, _subject.observers);
+
+            var module = _subject.registration.server;
+            var left = module.GetSendStream(visible);
+            var right = module.GetSendStream(hidden);
+            var before = right.delivery.nextSeq;
+            typeof(TickManager).GetProperty(nameof(TickManager.localTick)).SetValue(_manager.tickModule, 4u);
+            go.transform.position = Vector3.right;
+            ((Action)Delegate.CreateDelegate(typeof(Action), _subject, "RefreshLatestData"))();
+            module.PostFixedUpdate();
+            Assert.IsNotEmpty(left.delivery.deferredAnchors);
+            Assert.AreEqual(before, right.delivery.nextSeq, "The hidden peer received the shared pose.");
+            Assert.IsEmpty(right.delivery.deferredAnchors);
+        }
+
+        [UnityTest]
         public IEnumerator NetworkTransformOnlyRepairsThePeerMissingTheSharedAnchor()
         {
             yield return StartServer(30);

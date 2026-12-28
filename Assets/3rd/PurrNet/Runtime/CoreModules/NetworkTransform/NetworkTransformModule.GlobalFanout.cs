@@ -239,31 +239,25 @@ namespace PurrNet.Modules
 
                 var observers = nt.observers;
                 int count = observers?.Count ?? 0;
+                // A local observer can make the raw count equal the peer count even when a
+                // remote peer is missing. A separately rendered host view has its own peer slot.
+                int visible = count;
+                if (localPlayer != PlayerID.Server && nt.IsObserver(localPlayer))
+                    visible--;
+
                 if (_botCount > 0)
                 {
-                    if (count == peerCount + _botCount + (localPlayer != PlayerID.Server ? 1 : 0))
+                    if (visible == peerCount + _botCount)
                         return true;
 
                     for (int i = count; i-- > 0;)
                     {
                         if (observers[i].isBot)
-                            count--;
+                            visible--;
                     }
                 }
 
-                if (count != peerCount && localPlayer != PlayerID.Server)
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        if (observers[i] == localPlayer)
-                        {
-                            count--;
-                            break;
-                        }
-                    }
-                }
-
-                return count == peerCount;
+                return visible == peerCount;
             }
 
             // The shared stream carries the transforms no peer controls and at least one observes.

@@ -438,14 +438,9 @@ namespace PurrNet.StateMachine
             }
 
             ClearPendingStateChange();
-            if (!snapshot && currentStateNode)
-                UpdateStateId(currentStateNode);
-            state.stateId = index;
-            _currentState = state;
-            _currentState.data = data;
-
-            if (!TryUpdateCurrentStateNode())
+            if (!TrySelectState(_syncedStates[index], index, snapshot))
                 return;
+            _currentState.data = data;
 
             // A late observer snapshot only updates the view. It must not replay
             // transition callbacks when the node becomes available later.
@@ -513,61 +508,39 @@ namespace PurrNet.StateMachine
             pending();
         }
 
-        private bool TryUpdateCurrentStateNode()
+        private bool TrySelectState(StateNode next, int index, bool snapshot)
         {
-            if (_currentState.stateId >= 0 && _currentState.stateId < _syncedStates.Count)
+            var previous = currentStateNode;
+            if (!snapshot && previous)
             {
-                _currentStateNode = _syncedStates[_currentState.stateId];
-                return true;
-            }
-
-            if (_currentStateNode)
-            {
-                var remappedStateId = _syncedStates.IndexOf(_currentStateNode);
-
-                if (remappedStateId >= 0)
+                try
                 {
-                    _currentState.stateId = remappedStateId;
-                    return true;
+                    if (isServer) previous.Exit(true);
+                    if (isClient) previous.Exit(false);
+                    previous.Exit();
                 }
-            }
-
-            _currentState.stateId = -1;
-            _currentStateNode = null;
-            return false;
-        }
-
-        private void UpdateStateId(StateNode node)
-        {
-            var idx = node == null ? -2 : _syncedStates.IndexOf(node);
-
-            if (idx == -1)
-                PurrLogger.LogException($"State '{node.name}' of type {node.GetType().Name} not in states list");
-
-            var newStateId = idx < 0 ? -1 : idx;
-
-            var oldState = currentStateNode;
-
-            try
-            {
-                if (oldState)
+                catch (Exception e)
                 {
-                    if(isServer)
-                        oldState.Exit(true);
-                    if (isClient)
-                        oldState.Exit(false);
-                    oldState.Exit();
+                    PurrLogger.LogException(e);
                 }
-            }
-            catch (Exception e)
-            {
-                PurrLogger.LogException(e);
+
+                // Exit can edit the list or reset this machine. Commit only if the same
+                // transition is still possible, using the destination's current slot.
+                if (!next || currentStateNode != previous)
+                    return false;
+                if (index >= _syncedStates.Count || _syncedStates[index] != next)
+                {
+                    index = _syncedStates.IndexOf(next);
+                    if (index < 0) return false;
+                }
+
+                _previousStateId = _currentState.stateId;
+                _previousStateNode = previous;
             }
 
-            _previousStateId = _currentState.stateId;
-            _previousStateNode = oldState;
-            _currentState.stateId = newStateId;
-            _currentStateNode = newStateId < 0 ? null : node;
+            _currentState.stateId = index;
+            _currentStateNode = next;
+            return true;
         }
 
         /// <summary>
@@ -626,7 +599,8 @@ namespace PurrNet.StateMachine
         private void SetStateInternal<T>(StateNode state, bool hasData, T data)
         {
             // A command may outlive its destination until LateUpdate.
-            if (!state || !_syncedStates.Contains(state))
+            int index = state ? _syncedStates.IndexOf(state) : -1;
+            if (index < 0)
                 return;
             if (!IsController(_ownerAuth))
             {
@@ -636,7 +610,8 @@ namespace PurrNet.StateMachine
                 return;
             }
 
-            UpdateStateId(state);
+            if (!TrySelectState(state, index, snapshot: false))
+                return;
             _currentState.data = hasData ? (object)data : null;
             var previous = previousStateNode;
             if (isServer)

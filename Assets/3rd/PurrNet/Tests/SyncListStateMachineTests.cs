@@ -83,13 +83,20 @@ namespace PurrNet.Tests
             internal Machine boundTo => machine;
             internal int entries, exits, serverExits;
             internal int lastData;
+            internal Action onExit;
             public override void Enter() => entries++;
             public override void Enter(int data)
             {
                 lastData = data;
                 entries++;
             }
-            public override void Exit() => exits++;
+            public override void Exit()
+            {
+                exits++;
+                var callback = onExit;
+                onExit = null;
+                callback?.Invoke();
+            }
             public override void Exit(bool asServer)
             {
                 if (asServer) serverExits++;
@@ -103,7 +110,7 @@ namespace PurrNet.Tests
         private HierarchyV2 _server;
         private Machine _machine;
         private List<StateNode> _configured;
-        private Node _initial, _extra;
+        private Node _initial, _extra, _middle;
 
         [UnitySetUp]
         public IEnumerator StartServer()
@@ -169,6 +176,7 @@ namespace PurrNet.Tests
                 if (_machine) Object.DestroyImmediate(_machine.gameObject);
                 ReleaseNode(_initial);
                 ReleaseNode(_extra);
+                ReleaseNode(_middle);
                 if (_manager && _manager.isServer) _manager.StopServer();
                 yield return null;
             }
@@ -240,6 +248,50 @@ namespace PurrNet.Tests
             _machine.SendMessage("LateUpdate");
             Assert.IsTrue(_initial.isCurrentState);
             Assert.IsNull(_machine.currentState.data);
+        }
+
+        [Test]
+        public void ExitRemovingAnEarlierNodeRemapsTheDestinationBeforeEnteringIt()
+        {
+            _middle = CreateNode("Middle");
+            CreateMachine(_initial, _middle, _extra);
+            Spawn();
+            _initial.onExit = () => _machine.RemoveState(_middle);
+            var events = new List<(StateNode from, StateNode to, int index, int entries)>();
+            _machine.onStateChanged += (from, to) =>
+                events.Add((from, to, _machine.currentState.stateId, _extra.entries));
+
+            Assert.IsTrue(_machine.SetState(_extra, 37));
+            _machine.SendMessage("LateUpdate");
+
+            Assert.AreEqual(1, _initial.serverExits);
+            Assert.AreEqual(1, _initial.exits);
+            Assert.AreSame(_extra, _machine.currentStateNode);
+            Assert.AreSame(_initial, _machine.previousStateNode);
+            Assert.AreEqual(37, _extra.lastData);
+            Assert.AreEqual(1, events.Count);
+            Assert.AreEqual(((StateNode)_initial, (StateNode)_extra, 1, 1), events[0]);
+        }
+
+        [Test]
+        public void ExitRemovingTheDestinationCancelsTheCommandWithoutPublishingIt()
+        {
+            CreateMachine(_initial, _extra);
+            Spawn();
+            _initial.onExit = () => _machine.RemoveState(_extra);
+            int changes = 0;
+            _machine.onStateChanged += (_, _) => ++changes;
+
+            Assert.IsTrue(_machine.SetState(_extra, 49));
+            _machine.SendMessage("LateUpdate");
+
+            Assert.AreEqual(1, _initial.exits);
+            Assert.IsNull(_extra.boundTo);
+            Assert.AreEqual(0, _extra.entries);
+            Assert.AreEqual(0, changes);
+            Assert.AreSame(_initial, _machine.currentStateNode);
+            Assert.IsNull(_machine.currentState.data);
+            Assert.IsNull(_machine.previousStateNode);
         }
 
         [Test]
