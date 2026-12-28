@@ -6,16 +6,34 @@ namespace PurrNet
     [Serializable]
     public class SyncSpriteFile : SyncFile<Sprite>
     {
-        private Texture2D _cache;
-
         public SyncSpriteFile(bool ownerAuth = false, int maxKBPerSec = 15, bool ownerOnly = false) : base(ownerAuth, maxKBPerSec, ownerOnly) { }
 
         public override void FromBytes(ArraySegment<byte> bytes, ref Sprite content)
         {
-            if (!_cache)
-                _cache = new Texture2D(1, 1);
-            _cache.LoadImage(bytes.Array);
-            content = Sprite.Create(_cache, new Rect(0, 0, _cache.width, _cache.height), new Vector2(0.5f, 0.5f));
+            var texture = SyncTextureFile.Decode(bytes);
+            if (!texture)
+            {
+                content = null;
+                return;
+            }
+            try
+            {
+                content = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), new Vector2(0.5f, 0.5f));
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(texture);
+                throw;
+            }
+            if (!content) UnityEngine.Object.Destroy(texture);
+        }
+
+        protected override void ReleaseContent(Sprite content)
+        {
+            if (!content) return;
+            var texture = content.texture;
+            UnityEngine.Object.Destroy(content);
+            if (texture) UnityEngine.Object.Destroy(texture);
         }
     }
 }

@@ -2,7 +2,11 @@
 $PurrRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 
 function New-PurrProject {
-    param([Parameter(Mandatory)][string]$Destination, [switch]$Full, [switch]$WorkingTree)
+    param([Parameter(Mandatory)][string]$Destination, [switch]$Full, [switch]$WorkingTree,
+          [string]$Checkpoint)
+    if ($Checkpoint -and ($WorkingTree -or $Checkpoint -notmatch '^[0-9a-fA-F]{7,40}$')) {
+        throw 'Specify either -WorkingTree or a hexadecimal -Checkpoint commit or tree ID.'
+    }
     $root = $PurrRoot
     $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
     $inside = [IO.Path]::GetRelativePath($root, $destination)
@@ -15,7 +19,13 @@ function New-PurrProject {
     $gitArgs = @('-c', "safe.directory=$($root.Replace('\','/'))", '-C', $root)
     $base = git @gitArgs rev-parse --verify 'eadd859^{commit}'
     if ($LASTEXITCODE -or !$base.StartsWith('eadd85982737')) { throw 'Expected PurrNet revision eadd85982737.' }
-    $source = if ($WorkingTree) { 'working-tree' } else { $base }
+    $source = if ($WorkingTree) { 'working-tree' } elseif ($Checkpoint) {
+        $object = git @gitArgs rev-parse --verify "${Checkpoint}^{object}"
+        if ($LASTEXITCODE -or (git @gitArgs cat-file -t $object) -notin 'commit','tree') {
+            throw "Expected a commit or an exact staged tree: $Checkpoint"
+        }
+        $object
+    } else { $base }
     Set-Content "$destination/source.txt" $source
     if ($Full) { $paths = @('Assets') }
     else {
@@ -43,8 +53,8 @@ function New-PurrProject {
         }
     } else {
         $zip = "$destination/source.zip"
-        git @gitArgs archive --format=zip "--output=$zip" $base -- @paths
-        if ($LASTEXITCODE) { throw 'Could not export baseline.' }
+        git @gitArgs archive --format=zip "--output=$zip" $source -- @paths
+        if ($LASTEXITCODE) { throw "Could not export $source." }
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $project)
         # Some binary assets are ignored by Git but have versioned Unity metadata.
         foreach ($metaFile in Get-ChildItem "$project/Assets" -Filter '*.meta' -File -Recurse) {
@@ -102,10 +112,10 @@ function New-PurrProject {
     $delta = @(Compare-Object -ReferenceObject $scope.RuntimeFile -DifferenceObject $runtime -CaseSensitive)
     if ($delta.Count) {
         $delta | Export-Csv "$destination/scope-changes.csv" -Encoding utf8
-        if (!$WorkingTree) { throw 'Runtime baseline mismatch. See scope-changes.csv.' }
+        if ($source -eq $base) { throw 'Runtime baseline mismatch. See scope-changes.csv.' }
         Write-Warning 'Runtime paths have changed. Review scope-changes.csv for additions and removals.'
     }
-    if (!$WorkingTree) {
+    if ($source -eq $base) {
         foreach ($pair in @{Runtime=503;Tests=78;Codegen=25}.GetEnumerator()) {
             $actual = @($manifest | Where-Object Path -like "$($pair.Key)/*").Count
             if ($actual -ne $pair.Value) { throw "$($pair.Key) file count changed: $actual" }

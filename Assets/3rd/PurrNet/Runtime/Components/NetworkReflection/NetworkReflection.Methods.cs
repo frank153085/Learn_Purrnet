@@ -7,7 +7,7 @@ namespace PurrNet
     public partial class NetworkReflection
     {
         [EditorBrowsable(EditorBrowsableState.Never)]
-        public static bool __bypassMethodDispatch;
+        [System.ThreadStatic] public static bool __bypassMethodDispatch;
 
         [System.NonSerialized] private ReflectedMethod[] _reflectedMethods;
         private FieldInfo _backReferenceField;
@@ -22,25 +22,29 @@ namespace PurrNet
             for (var i = 0; i < _trackedMethods.Count; i++)
                 _reflectedMethods[i] = new ReflectedMethod(_trackedBehaviour, _trackedMethods[i]);
 
-            SetReflectionBackReference(this);
+            _backReferenceField = _boundTarget.GetType().GetField("__purrnet_reflection",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (_backReferenceField?.FieldType == typeof(NetworkReflection))
+                _backReferenceField.SetValue(_boundTarget, this);
+            else
+                PurrLogger.LogError($"Missing reflection RPC injection for {_boundTarget.GetType().Name}", this);
         }
 
-        void SetReflectionBackReference(NetworkReflection value)
+        private void ClearMethodTracking()
         {
-            if (_trackedBehaviour == null)
-                return;
+            // A newer tracker may have claimed the same target before this one was destroyed.
+            if (_backReferenceField != null && !ReferenceEquals(_boundTarget, null) &&
+                ReferenceEquals(_backReferenceField.GetValue(_boundTarget), this))
+                _backReferenceField.SetValue(_boundTarget, null);
 
-            var type = _trackedBehaviour.GetType();
-            _backReferenceField ??= type.GetField("__purrnet_reflection",
-                BindingFlags.Public | BindingFlags.Instance);
-
-            _backReferenceField?.SetValue(_trackedBehaviour, value);
+            _backReferenceField = null;
+            _reflectedMethods = null;
         }
 
         protected override void OnDestroy()
         {
-            base.OnDestroy();
-            SetReflectionBackReference(null);
+            try { base.OnDestroy(); }
+            finally { ReleaseTracking(); }
         }
 
         /// <summary>
@@ -51,7 +55,7 @@ namespace PurrNet
         [EditorBrowsable(EditorBrowsableState.Never)]
         public bool TryDispatchMethod(string methodName, object[] args)
         {
-            if (!isSpawned || _reflectedMethods == null)
+            if (!isSpawned || !_boundTarget || !ReferenceEquals(_boundTarget, _trackedBehaviour) || _reflectedMethods == null)
                 return false;
 
             for (int i = 0; i < _reflectedMethods.Length; i++)
@@ -60,6 +64,12 @@ namespace PurrNet
                     continue;
 
                 var method = _reflectedMethods[i];
+
+                if (method.Resolve(args) == null)
+                {
+                    PurrLogger.LogError($"Cannot uniquely resolve {methodName} at slot {i} on {name}", this);
+                    return false;
+                }
 
                 switch (method.rpcType)
                 {
@@ -89,39 +99,48 @@ namespace PurrNet
         [ServerRpc(requireOwnership: false)]
         private void MethodForwardToServer(int methodIndex, object[] args)
         {
-            ExecuteMethodLocally(methodIndex, args);
+            ExecuteMethodLocally(methodIndex, args, ReflectionRPCType.ServerRpc);
         }
 
         [ServerRpc(requireOwnership: false)]
         private void MethodForwardToServerThenBroadcast(int methodIndex, object[] args)
         {
-            MethodBroadcastToObservers(methodIndex, args);
+            if (ResolveInbound(methodIndex, args, ReflectionRPCType.ObserversRpc) != null)
+                MethodBroadcastToObservers(methodIndex, args);
         }
 
         [ObserversRpc(runLocally: true)]
         private void MethodBroadcastToObservers(int methodIndex, object[] args)
         {
-            ExecuteMethodLocally(methodIndex, args);
+            ExecuteMethodLocally(methodIndex, args, ReflectionRPCType.ObserversRpc);
         }
 
-        private void ExecuteMethodLocally(int methodIndex, object[] args)
+        private MethodInfo ResolveInbound(int index, object[] args, ReflectionRPCType route)
         {
-            if (methodIndex < 0 || _reflectedMethods == null || methodIndex >= _reflectedMethods.Length)
+            if (!EnsureTracking()) return null;
+            if (_reflectedMethods == null || index < 0 || index >= _reflectedMethods.Length ||
+                _reflectedMethods[index].rpcType != route)
             {
-                PurrLogger.LogError($"Invalid method index {methodIndex} on {name}", this);
-                return;
+                PurrLogger.LogError($"Invalid {route} method index {index} on {name}", this);
+                return null;
             }
 
+            var slot = _reflectedMethods[index];
+            var method = slot.Resolve(args);
+            if (method == null)
+                PurrLogger.LogError($"Cannot uniquely resolve {slot.name} at slot {index} on {name}", this);
+            return method;
+        }
+
+        private void ExecuteMethodLocally(int index, object[] args, ReflectionRPCType route)
+        {
+            var method = ResolveInbound(index, args, route);
+            if (method == null) return;
+
+            bool previous = __bypassMethodDispatch;
             __bypassMethodDispatch = true;
-
-            try
-            {
-                _reflectedMethods[methodIndex].Invoke(_trackedBehaviour, args);
-            }
-            finally
-            {
-                __bypassMethodDispatch = false;
-            }
+            try { method.Invoke(_boundTarget, args); }
+            finally { __bypassMethodDispatch = previous; }
         }
     }
 }

@@ -18,6 +18,21 @@ namespace PurrNet
         public float firstPartSentTime;
         public DisposableList<int> confirmedParts;
         public DisposableList<int> requestedParts;
+
+        public bool firstPartConfirmed => !confirmedParts.isDisposed && confirmedParts.Count != 0;
+
+        public void ConfirmFirstPart()
+        {
+            if (firstPartConfirmed) return;
+            confirmedParts = DisposableList<int>.Create();
+            confirmedParts.Add(0);
+        }
+
+        public void Release()
+        {
+            confirmedParts.Dispose();
+            requestedParts.Dispose();
+        }
     }
 
     internal struct BigDataReceiveState
@@ -25,6 +40,7 @@ namespace PurrNet
         public PackedUInt id;
         public int totalParts;
         public int totalLength;
+        // Original schema name. Stores the unscaled timestamp of the last part.
         public float timeSinceLastReceivedPart;
         public DisposableList<int> confirmedParts;
     }
@@ -53,7 +69,7 @@ namespace PurrNet
         [SerializeField, Min(1)] private int _maxKBPerSec;
         [SerializeField, Min(1)] private int _maxSizeMB;
 
-        private List<BigDataState> _pending = new ();
+        private List<BigDataState> _pending = new();
 
         public SyncStatus syncStatus
         {
@@ -61,6 +77,7 @@ namespace PurrNet
             private set => _syncStatus = value;
         }
         private BigDataReceiveState _receivingState;
+        private bool _downloadCompleted;
 
         public event Action<SyncStatus> onSyncStatusChanged;
 
@@ -120,17 +137,60 @@ namespace PurrNet
 
         public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
         {
-            if (!IsController(_ownerAuth))
-                _pending?.Clear();
+            if (oldOwner == newOwner || (!_ownerAuth && !_ownerOnly))
+                return;
+
+            // Cancel the old owner's upload, including any partially forwarded copy.
+            if (!_receivingState.confirmedParts.isDisposed)
+                ResetTransfer();
+            else
+            {
+                _downloadCompleted = false;
+                _receivingState = default;
+                ClearPending();
+                if (isServer && syncStatus.isDone)
+                    ReQueueEveryone();
+            }
         }
 
         public override void OnOwnerDisconnected(PlayerID ownerId)
         {
-            // if owner disconnected and we have partial data, clear it since we can't download it anymore'
-            if (_ownerAuth && _syncStatus is { percent: > 0, isDone: false })
-            {
-                ClearData();
-            }
+            if (_ownerAuth && !_receivingState.confirmedParts.isDisposed)
+                ResetTransfer();
+        }
+
+        public override void OnDespawned() => ResetTransfer();
+
+        public override void OnPoolReset()
+        {
+            ResetTransfer();
+            onSyncStatusChanged = null;
+        }
+
+        protected bool canPublish => isSpawned && IsController(_ownerAuth);
+
+        private void ResetTransfer()
+        {
+            ClearPending();
+            _receivingState.confirmedParts.Dispose();
+            _downloadCompleted = false;
+            _receivingState = default;
+            _compressedData = null;
+            _uncompressedData = null;
+            _totalParts = 0;
+            _syncStatus = default;
+            OnTransferReset();
+        }
+
+        protected virtual void OnTransferReset() { }
+
+        private void ClearPending()
+        {
+            _partsCounter = 0;
+            if (_pending == null) return;
+            foreach (var state in _pending)
+                state.Release();
+            _pending.Clear();
         }
 
         public void ClearData()
@@ -161,30 +221,36 @@ namespace PurrNet
                 return;
             }
 
+            var raw = data.ToArray();
+            var compressed = data.IsEmpty ? Array.Empty<byte>() : LZ4Pickler.Pickle(raw, LZ4Level.L12_MAX);
+            if (compressed.Length > maxSizeBytes)
+            {
+                PurrLogger.LogError($"Compressed data of {compressed.Length} bytes exceeds the {maxSizeMB} MB limit.", parent);
+                return;
+            }
+
             ++_nextId;
-            _syncStatus = default;
+            _receivingState.confirmedParts.Dispose();
+            _downloadCompleted = false;
             _receivingState = default;
-
-            if (!data.IsEmpty)
-            {
-                _uncompressedData = data.ToArray();
-                _compressedData = LZ4Pickler.Pickle(_uncompressedData, LZ4Level.L12_MAX);
-                _totalParts = (int)Math.Ceiling(_compressedData.Length / (double)PART_SIZE);
-            }
-            else
-            {
-                _uncompressedData = Array.Empty<byte>();
-                _compressedData = Array.Empty<byte>();
-                _totalParts = 0;
-            }
-
+            _uncompressedData = raw;
+            _compressedData = compressed;
+            _totalParts = CountParts(compressed.Length);
             _syncStatus = new SyncStatus { percent = 1f, isDone = true };
 
-            OnDataReady();
             ReQueueEveryone();
-
-            onSyncStatusChanged?.Invoke(_syncStatus);
+            NotifyReady();
         }
+
+        private void NotifyReady()
+        {
+            var published = _compressedData;
+            OnDataReady();
+            if (ReferenceEquals(published, _compressedData))
+                onSyncStatusChanged?.Invoke(_syncStatus);
+        }
+
+        internal static int CountParts(int length) => length == 0 ? 0 : 1 + (length - 1) / PART_SIZE;
 
         private uint _nextId;
 
@@ -193,69 +259,52 @@ namespace PurrNet
             if (_compressedData == null)
                 return;
 
-            if (player == localPlayer)
+            if (player == localPlayer || (_ownerOnly && player != owner))
                 return;
 
             _pending ??= new List<BigDataState>();
-            _pending.Add(new BigDataState
-            {
-                player = player,
-                id = _nextId,
-                confirmedParts = DisposableList<int>.Create(),
-                requestedParts = DisposableList<int>.Create()
-            });
+            OnObserverRemoved(player);
+            _pending.Add(new BigDataState { player = player, id = _nextId });
         }
 
         public override void OnObserverRemoved(PlayerID player)
         {
-            _pending?.RemoveAll(v => v.player == player);
+            if (_pending == null) return;
+            for (int i = _pending.Count - 1; i >= 0; --i)
+            {
+                var state = _pending[i];
+                if (state.player != player) continue;
+                state.Release();
+                _pending.RemoveAt(i);
+            }
         }
 
         private void ReQueueEveryone()
         {
-            _pending ??= new List<BigDataState>();
-            _pending.Clear();
-
+            ClearPending();
             if (_compressedData == null)
                 return;
 
+            _pending ??= new List<BigDataState>();
             if (isServer)
             {
                 var targets = observers;
-
                 for (var i = targets.Count - 1; i >= 0; i--)
                 {
                     var observer = targets[i];
-
-                    if (observer == localPlayer || (_ownerAuth && observer == owner))
-                        continue;
-
-                    _pending.Add(new BigDataState
-                    {
-                        player = observer,
-                        id = _nextId,
-                        confirmedParts = DisposableList<int>.Create(),
-                        requestedParts = DisposableList<int>.Create()
-                    });
+                    if (observer != localPlayer && (!_ownerAuth || observer != owner))
+                        _pending.Add(new BigDataState { player = observer, id = _nextId });
                 }
             }
             else if (IsController(_ownerAuth))
-            {
-                _pending.Add(new BigDataState
-                {
-                    player = PlayerID.Server,
-                    id = _nextId,
-                    confirmedParts = DisposableList<int>.Create(),
-                    requestedParts = DisposableList<int>.Create()
-                });
-            }
+                _pending.Add(new BigDataState { player = PlayerID.Server, id = _nextId });
         }
 
-        private ByteData GetDataPart(int part)
+        internal ByteData GetDataPart(int part)
         {
             if (_compressedData == null) return default;
 
-            if (part >= _totalParts)
+            if ((uint)part >= (uint)_totalParts)
                 return default;
 
             if (part == _totalParts - 1)
@@ -274,8 +323,7 @@ namespace PurrNet
             if (_syncStatus is { percent: > 0, isDone: false })
             {
                 float timeSinceLastPart = Time.unscaledTime - _receivingState.timeSinceLastReceivedPart;
-                float expectedPerTick = partsPerSecond * delta;
-                float minTimeToPart = 1f / expectedPerTick;
+                float minTimeToPart = Mathf.Max(delta, 1f / partsPerSecond);
 
                 if (timeSinceLastPart > minTimeToPart * 3)
                 {
@@ -296,9 +344,7 @@ namespace PurrNet
             {
                 var state = _pending[i];
 
-                bool hasFirstPart = state.confirmedParts.Count > 0;
-
-                if (!hasFirstPart)
+                if (!state.firstPartConfirmed)
                 {
                     bool neverSent = state.sentPartsCount == 0;
                     bool timedOut = Time.unscaledTime - state.firstPartSentTime > FIRST_PART_RESEND_INTERVAL;
@@ -323,55 +369,32 @@ namespace PurrNet
 
         private void RequestMissingParts()
         {
-            var parts = DisposableList<Size>.Create();
-            for (int i = 1; i < _receivingState.confirmedParts.Count; i++)
+            var source = isServer && _ownerAuth ? owner : null;
+            int next = 0, index = 0;
+            for (int batch = 0; batch < 3 && next < _totalParts; batch++)
             {
-                var prev = _receivingState.confirmedParts[i - 1];
-                var curr = _receivingState.confirmedParts[i];
-
-                for (int j = prev + 1; j < curr; j++)
-                    parts.Add(j);
+                using var parts = DisposableList<Size>.Create(100);
+                CollectMissingParts(_receivingState.confirmedParts, _totalParts, ref next, ref index, parts);
+                if (parts.Count == 0) break;
+                if (source.HasValue)
+                    RequestMissingParts(source.Value, parts);
+                else
+                    RequestMissingParts(parts);
             }
+        }
 
-            int lastConfirmed = _receivingState.confirmedParts[^1];
-            if (lastConfirmed < _totalParts - 1)
+        // A request contains at most 100 entries. Resume after the previous batch
+        // without first materializing every missing part of a large download.
+        internal static void CollectMissingParts(DisposableList<int> received, int total, ref int next,
+            ref int index, DisposableList<Size> parts)
+        {
+            while (next < total && parts.Count < 100)
             {
-                for (int j = lastConfirmed + 1; j < _totalParts; j++)
-                    parts.Add(j);
-            }
-
-            const int MAX_TOTAL_ENTRIES = 300;
-            if (parts.Count > MAX_TOTAL_ENTRIES)
-                parts.RemoveRange(MAX_TOTAL_ENTRIES, parts.Count - MAX_TOTAL_ENTRIES);
-
-            const int MAX_ENTRIES = 100;
-
-            bool isServerAndOwnerAuth = isServer && _ownerAuth && owner.HasValue;
-
-            if (parts.Count > MAX_ENTRIES)
-            {
-                int chunks = parts.Count / MAX_ENTRIES;
-
-                for (int i = 0; i < chunks; i++)
-                {
-                    using var chunk = DisposableList<Size>.Create();
-                    int start = i * MAX_ENTRIES;
-                    for (int j = 0; j < MAX_ENTRIES; j++)
-                        chunk.Add(parts[start + j]);
-
-                    if (isServerAndOwnerAuth)
-                         RequestMissingParts(owner.Value, chunk);
-                    else RequestMissingParts(chunk);
-                }
-
-                parts.RemoveRange(chunks * MAX_ENTRIES, parts.Count - chunks * MAX_ENTRIES);
-            }
-
-            if (parts.Count > 0)
-            {
-                if (isServerAndOwnerAuth)
-                     RequestMissingParts(owner.Value, parts);
-                else RequestMissingParts(parts);
+                if (index < received.Count && received[index] == next)
+                    index++;
+                else
+                    parts.Add(next);
+                next++;
             }
         }
 
@@ -387,7 +410,7 @@ namespace PurrNet
             HandlePending(parts, info.sender);
         }
 
-        private void HandlePending(DisposableList<Size> parts, PlayerID sender)
+        internal void HandlePending(DisposableList<Size> parts, PlayerID sender)
         {
             using (parts)
             {
@@ -401,14 +424,18 @@ namespace PurrNet
                     {
                         for (var p = 0; p < parts.Count; p++)
                         {
-                            if (v.requestedParts.Count >= MAX_PENDING_REQUESTS)
-                                break;
-
                             int part = parts[p];
 
                             if (part < 0 || part >= _totalParts)
                                 continue;
 
+                            if (v.requestedParts.isDisposed)
+                            {
+                                v.requestedParts = DisposableList<int>.Create();
+                                _pending[i] = v;
+                            }
+                            if (v.requestedParts.Count >= MAX_PENDING_REQUESTS)
+                                break;
                             if (!v.requestedParts.Contains(part))
                                 v.requestedParts.Add(part);
                         }
@@ -423,7 +450,7 @@ namespace PurrNet
             bool proxying = isServer && _syncStatus is { isDone: false, percent: > 0 } &&
                             !_receivingState.confirmedParts.isDisposed;
 
-            if (partsBudget > 0)
+            if (partsBudget > 0 && !state.requestedParts.isDisposed)
             {
                 for (int j = 0; j < state.requestedParts.Count; j++)
                 {
@@ -450,6 +477,8 @@ namespace PurrNet
                     state.requestedParts.RemoveAt(j--);
                     --partsBudget;
                 }
+                if (state.requestedParts.Count == 0)
+                    state.requestedParts.Dispose();
             }
         }
 
@@ -458,29 +487,18 @@ namespace PurrNet
             bool proxying = isServer && _syncStatus is { isDone: false, percent: > 0 } &&
                             !_receivingState.confirmedParts.isDisposed;
 
-            for (int j = partsBudget; j >= 0; --j)
+            while (partsBudget > 0 && state.sentPartsCount < _totalParts)
             {
-                if (state.sentPartsCount < _totalParts)
-                {
-                    var part = GetDataPart(state.sentPartsCount);
-                    if (state.player == PlayerID.Server)
-                    {
-                        SendPartToServer(state.id, part, state.sentPartsCount);
-                    }
-                    else
-                    {
-                        if (proxying)
-                        {
-                            bool hasPart = _receivingState.confirmedParts.Contains(state.sentPartsCount);
-                            if (!hasPart)
-                                break;
-                        }
-                        SendPartToTarget(state.player, state.id, part, state.sentPartsCount);
-                    }
-                    ++state.sentPartsCount;
-                    --partsBudget;
-                }
-                else break;
+                int index = state.sentPartsCount;
+                if (proxying && _receivingState.confirmedParts.list.BinarySearch(index) < 0)
+                    break;
+                var part = GetDataPart(index);
+                if (state.player == PlayerID.Server)
+                    SendPartToServer(state.id, part, index);
+                else
+                    SendPartToTarget(state.player, state.id, part, index);
+                ++state.sentPartsCount;
+                --partsBudget;
             }
         }
 
@@ -505,11 +523,12 @@ namespace PurrNet
             if (!_ownerAuth || !owner.HasValue)
                 return;
 
+            bool duplicate = IsCurrentDownload(tid);
             if (!HandleFirstPart(tid, data, totalParts, totalLength))
                 return;
 
-            ConfirmFirstPartWithOwner(owner.Value);
-            ReQueueEveryone();
+            if (owner.HasValue) ConfirmFirstPartWithOwner(owner.Value);
+            if (!duplicate) ReQueueEveryone();
         }
 
         [TargetRpc]
@@ -519,7 +538,17 @@ namespace PurrNet
                 ConfirmFirstPart();
         }
 
-        private bool HandleFirstPart(PackedUInt tid, ByteData data, int totalParts, int totalLength)
+        private bool IsCurrentDownload(PackedUInt tid) => _receivingState.id == tid &&
+            (_downloadCompleted || !_receivingState.confirmedParts.isDisposed);
+
+        private static bool FitsPart(ByteData part, int length)
+        {
+            if (part.length != length || part.offset < 0) return false;
+            if (part.data == null) return length == 0 && part.offset == 0;
+            return part.offset <= part.data.Length - length;
+        }
+
+        internal bool HandleFirstPart(PackedUInt tid, ByteData data, int totalParts, int totalLength)
         {
             if (totalLength < 0 || totalLength > maxSizeBytes)
             {
@@ -528,15 +557,15 @@ namespace PurrNet
                 return false;
             }
 
-            if (_receivingState.id == tid && !_receivingState.confirmedParts.isDisposed)
-            {
-                InsertConfirmedPart(data, 0);
-                return true;
-            }
+            if (totalParts != CountParts(totalLength) || !FitsPart(data, Math.Min(totalLength, PART_SIZE)))
+                return false;
 
-            if (!_receivingState.confirmedParts.isDisposed)
-                _receivingState.confirmedParts.Dispose();
+            if (IsCurrentDownload(tid))
+                return _receivingState.totalParts == totalParts && _receivingState.totalLength == totalLength;
 
+            ClearPending();
+            _receivingState.confirmedParts.Dispose();
+            _downloadCompleted = false;
             _receivingState = new BigDataReceiveState
             {
                 id = tid,
@@ -548,13 +577,13 @@ namespace PurrNet
             _nextId = tid;
             _totalParts = totalParts;
 
-            if (_compressedData == null)
-                _compressedData = new byte[totalLength];
-            else if (_compressedData.Length != totalLength)
-                Array.Resize(ref _compressedData, totalLength);
+            _compressedData = new byte[totalLength];
 
-            InsertConfirmedPart(data, 0);
-            return true;
+            if (totalLength == 0)
+                CompleteDownload();
+            else
+                InsertConfirmedPart(data, 0);
+            return IsCurrentDownload(tid);
         }
 
         [ServerRpc(channel: Channel.Unreliable, mtuExceeded: MTUBehaviour.Fragment)]
@@ -573,100 +602,85 @@ namespace PurrNet
             InsertConfirmedPart(data, partId);
         }
 
-        private void InsertConfirmedPart(ByteData data, int partId)
+        internal void InsertConfirmedPart(ByteData part, int partId)
         {
-            if (_receivingState.confirmedParts.isDisposed)
+            var received = _receivingState.confirmedParts;
+            if (received.isDisposed || (uint)partId >= (uint)_receivingState.totalParts)
                 return;
 
-            int toInsert = _receivingState.confirmedParts.Count;
-            for (int i = 0; i < toInsert; i++)
-            {
-                if (_receivingState.confirmedParts[i] > partId)
-                {
-                    toInsert = i;
-                    break;
-                }
+            int offset = partId * PART_SIZE;
+            int length = Math.Min(PART_SIZE, _receivingState.totalLength - offset);
+            if (!FitsPart(part, length)) return;
 
-                // If we already have this part, we're done'
-                if (_receivingState.confirmedParts[i] == partId) return;
-            }
-
-            _receivingState.confirmedParts.Insert(toInsert, partId);
+            int index = received.list.BinarySearch(partId);
+            if (index >= 0) return;
+            Array.Copy(part.data, part.offset, _compressedData, offset, length);
+            received.Insert(~index, partId);
             _receivingState.timeSinceLastReceivedPart = Time.unscaledTime;
 
-            int partSize = Mathf.Min(PART_SIZE, _receivingState.totalLength - partId * PART_SIZE);
-            if (partSize > 0)
-                Array.Copy(data.data, data.offset, _compressedData, partId * PART_SIZE, partSize);
-
-            syncStatus = new SyncStatus
+            if (received.Count == _receivingState.totalParts)
+                CompleteDownload();
+            else
             {
-                percent = _receivingState.confirmedParts.Count / (float)Mathf.Max(1, _receivingState.totalParts),
-                isDone = _receivingState.confirmedParts.Count >= _receivingState.totalParts
-            };
+                syncStatus = new SyncStatus { percent = received.Count / (float)_receivingState.totalParts };
+                onSyncStatusChanged?.Invoke(syncStatus);
+            }
+        }
 
-            if (syncStatus.isDone)
+        private void CompleteDownload()
+        {
+            _receivingState.confirmedParts.Dispose();
+            try
             {
-                int uncompressedLength = LZ4Pickler.UnpickledSize(_compressedData);
-                if (uncompressedLength > maxSizeBytes)
-                {
-                    PurrLogger.LogError(
-                        $"Rejected {uncompressedLength} bytes for `<b>{GetType().Name} {name}</b>`, the limit is {maxSizeMB} MB.", parent);
-                    _receivingState.confirmedParts.Dispose();
-                    syncStatus = default;
-                }
+                if (_compressedData.Length == 0)
+                    _uncompressedData = Array.Empty<byte>();
                 else
                 {
+                    int length = LZ4Pickler.UnpickledSize(_compressedData);
+                    if (length < 0 || length > maxSizeBytes)
+                        throw new System.IO.InvalidDataException($"Result size {length} exceeds the {maxSizeMB} MB limit.");
                     _uncompressedData = LZ4Pickler.Unpickle(_compressedData);
-                    OnDataReady();
                 }
             }
-            onSyncStatusChanged?.Invoke(syncStatus);
+            catch (Exception exception) when (exception is System.IO.InvalidDataException ||
+                                              exception is ArgumentException || exception is OverflowException)
+            {
+                ResetTransfer();
+                PurrLogger.LogError($"Invalid compressed data for {GetType().Name}: {exception.Message}", parent);
+                return;
+            }
+
+            _downloadCompleted = true;
+            syncStatus = new SyncStatus { percent = 1f, isDone = true };
+            NotifyReady();
         }
 
         protected virtual void OnDataReady() {}
 
-        delegate void ModifyEntry(ref BigDataState entry);
-
-        private bool ModifyState(PlayerID player, ModifyEntry modify)
+        private void ConfirmFirstEntry(PlayerID player)
         {
+            if (_pending == null) return;
             for (int i = _pending.Count - 1; i >= 0; i--)
             {
-                var v = _pending[i];
-                if (v.player == player)
-                {
-                    modify(ref v);
-                    _pending[i] = v;
-                    return true;
-                }
+                var entry = _pending[i];
+                if (entry.player != player || entry.sentPartsCount == 0) continue;
+                entry.ConfirmFirstPart();
+                _pending[i] = entry;
+                return;
             }
-
-            return false;
+            // The player can already have left while the acknowledgement was in flight.
         }
 
         [ServerRpc(requireOwnership: false)]
         private void ConfirmFirstPart(RPCInfo info = default)
         {
-            if (!ModifyState(info.sender, ConfirmFirstEntry))
-            {
-                PurrLogger.LogError($"Failed to confirm first part for player {info.sender} for " +
-                                    $"`<b>{GetType().Name} {name}</b>` on `{parent.name}`", parent);
-            }
+            ConfirmFirstEntry(info.sender);
         }
 
         [TargetRpc]
         private void ConfirmFirstPartWithOwner(PlayerID target)
         {
-            if (!ModifyState(PlayerID.Server, ConfirmFirstEntry))
-            {
-                PurrLogger.LogError($"Failed to confirm first part for Server for " +
-                                    $"`<b>{GetType().Name} {name}</b>` on `{parent.name}`", parent);
-            }
-        }
-
-        static void ConfirmFirstEntry(ref BigDataState entry)
-        {
-            if (!entry.confirmedParts.Contains(0))
-                entry.confirmedParts.Add(0);
+            ConfirmFirstEntry(PlayerID.Server);
         }
     }
 }

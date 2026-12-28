@@ -18,6 +18,7 @@ namespace PurrNet
         {
             _value = defaultValue;
             _initialValue = defaultValue;
+            _queuedHostValue = defaultValue;
             _simulatedHostPing = hostPing;
         }
 
@@ -28,12 +29,11 @@ namespace PurrNet
         [Tooltip("Simulated ping in ms. This is only for the host to simulate a ping delay.")]
         [SerializeField, PurrLock] private float _simulatedHostPing;
 
-        private T _lastValue;
+        private int _lastReceivedId;
         private int _currentId;
         private int _lastAckId;
         private bool _isDirty;
-        private Dictionary<int, T> _history = new();
-        private T _queuedHostValue, _lastQueuedHostValue;
+        private T _queuedHostValue;
 
         private readonly Queue<PendingInput> _pendingHostInputs = new();
 
@@ -64,7 +64,7 @@ namespace PurrNet
                         PurrLogger.LogError($"Only the controller can set the value of SyncInput.");
                     return;
                 }
-                if (_value.Equals(value)) return;
+                if ((isHost ? _queuedHostValue : _value).Equals(value)) return;
 
                 if (isHost)
                     _queuedHostValue = value;
@@ -99,15 +99,24 @@ namespace PurrNet
         {
             onChanged = null;
             onSentData = null;
+            ResetInput();
+        }
 
+        public override void OnDespawned() => ResetInput();
+
+        public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool isSpawnEvent, bool asServer)
+        {
+            if (oldOwner != newOwner && !isSpawnEvent) ResetInput();
+        }
+
+        private void ResetInput()
+        {
             _value = _initialValue;
-            _lastValue = default;
+            _lastReceivedId = 0;
             _currentId = 0;
             _lastAckId = 0;
             _isDirty = false;
-            _history.Clear();
             _queuedHostValue = _initialValue;
-            _lastQueuedHostValue = _initialValue;
             _pendingHostInputs.Clear();
         }
 
@@ -118,68 +127,45 @@ namespace PurrNet
         public void OnAfterDeserialize()
         {
             _initialValue = _value;
+            _queuedHostValue = _value;
         }
 
-        public void SetDirty()
-        {
-            if (!_history.ContainsKey(_currentId + 1))
-                _history[_currentId + 1] = _value;
-
-            _isDirty = true;
-        }
+        public void SetDirty() => _isDirty = true;
 
         public void OnTick(float delta)
         {
             if (!IsController(true))
                 return;
 
-            if (!isHost && _lastAckId < _currentId)
-            {
-                int resendId = _currentId;
-                while (!_history.ContainsKey(resendId) && resendId > _lastAckId)
-                    resendId--;
-
-                if (_history.TryGetValue(resendId, out var val))
-                    SendInput(val, resendId);
-            }
-
-            if (_isDirty)
-            {
-                _isDirty = false;
-                _currentId++;
-                var current = isHost ? _queuedHostValue : _value;
-                _history[_currentId] = current;
-                onSentData?.Invoke();
-
-                if (isHost)
-                    QueueOrApplyHostInput(current);
-                else
-                    SendInput(current, _currentId);
-            }
-
             if (isHost)
+            {
+                if (_isDirty)
+                {
+                    _isDirty = false;
+                    _pendingHostInputs.Enqueue(new PendingInput
+                    {
+                        value = _queuedHostValue,
+                        timeSent = Time.unscaledTime
+                    });
+                    onSentData?.Invoke();
+                }
                 ProcessPendingHostInputs();
+                return;
+            }
+
+            if (!TryGetInput(out var id, out bool firstSend)) return;
+            SendInputServerRpc(_value, id);
+            if (firstSend) onSentData?.Invoke();
         }
 
-        private void QueueOrApplyHostInput(T value)
+        // Each input is a complete sample. Only the newest unacknowledged sample needs retrying.
+        internal bool TryGetInput(out int id, out bool firstSend)
         {
-            if (_simulatedHostPing <= 0f)
-            {
-                _value = value;
-                onChanged?.Invoke(value);
-                return;
-            }
-
-            if (_lastQueuedHostValue.Equals(value))
-                return;
-
-            _lastQueuedHostValue = value;
-
-            _pendingHostInputs.Enqueue(new PendingInput
-            {
-                value = value,
-                timeSent = Time.unscaledTime
-            });
+            firstSend = _isDirty;
+            if (_isDirty) _currentId = unchecked(_currentId + 1);
+            _isDirty = false;
+            id = _currentId;
+            return id != _lastAckId;
         }
 
         private void ProcessPendingHostInputs()
@@ -192,24 +178,30 @@ namespace PurrNet
                 var input = _pendingHostInputs.Peek();
                 if (now < input.timeSent + delay)
                     break;
-                _value = _pendingHostInputs.Dequeue().value;
-                onChanged?.Invoke(_value);
+                ApplyInput(_pendingHostInputs.Dequeue().value);
             }
         }
 
-        private void SendInput(T value, int id)
+        private void ApplyInput(T next)
         {
-            SendInputServerRpc(value, id);
+            if (_value.Equals(next)) return;
+            _value = next;
+            onChanged?.Invoke(next);
         }
 
         [ServerRpc(channel: Channel.Unreliable, immediate:true)]
         private void SendInputServerRpc(T value, int id, RPCInfo info = default)
         {
-            _lastValue = _value;
-            _value = value;
+            // A lost acknowledgement must still be recoverable through a repeated sample.
             Acknowledge(info.sender, id);
-            if(!_lastValue.Equals(_value))
-                onChanged?.Invoke(_value);
+            ReceiveInput(value, id);
+        }
+
+        internal void ReceiveInput(T value, int id)
+        {
+            if (unchecked(id - _lastReceivedId) <= 0) return;
+            _lastReceivedId = id;
+            ApplyInput(value);
         }
 
         [TargetRpc(channel: Channel.Unreliable, immediate:true)]
@@ -217,8 +209,12 @@ namespace PurrNet
         {
             if (isHost) return;
 
-            if (id > _lastAckId)
-                _lastAckId = id;
+            ConfirmInput(id);
+        }
+
+        internal void ConfirmInput(int id)
+        {
+            if (id == _currentId) _lastAckId = id;
         }
 
         private struct PendingInput

@@ -51,6 +51,7 @@ namespace PurrNet
         public delegate void OnChangeWithOldDelegate(T oldValue, T newValue, bool serverValidated);
         public event OnChangeWithOldDelegate onChangedWithOld;
 
+        private readonly T _initialValue;
         private T _display;
         private uint _nextPacketId;
         private uint _lastAppliedServerId;
@@ -62,6 +63,7 @@ namespace PurrNet
         public ValidatedSyncVar(T initialValue = default)
         {
             _authoritative = new SyncVar<T>(initialValue, 0f, false);
+            _initialValue = initialValue;
             _display = initialValue;
         }
 
@@ -87,18 +89,23 @@ namespace PurrNet
                     return;
 
                 _display = value;
-                _pendingId = ++_nextPacketId;
+                var packetId = ++_nextPacketId;
+                _pendingId = packetId;
                 _hasPending = true;
                 TriggerEvents(old, _display, false);
 
+                // A listener can write another value or release ownership synchronously.
+                if (!IsPending(packetId)) return;
                 using var pack = BitPackerPool.Get();
                 Packer<T>.Write(pack, value);
-                SubmitCandidate(_pendingId, pack);
+                SubmitCandidate(packetId, pack);
             }
         }
 
         public override void OnPoolReset()
         {
+            _authoritative.onChangedWithOld -= OnAuthoritativeChanged;
+            _display = _initialValue;
             onChanged = null;
             onChangedWithOld = null;
             _serverValidators?.Clear();
@@ -109,24 +116,35 @@ namespace PurrNet
             _hasPending = false;
         }
 
-        public override void OnEarlySpawn()
+        public override void OnEarlySpawn() => BindAuthoritative();
+
+        private void BindAuthoritative()
         {
+            _authoritative.onChangedWithOld -= OnAuthoritativeChanged;
             if (!isServer)
                 _authoritative.onChangedWithOld += OnAuthoritativeChanged;
         }
 
         public override void OnDespawned()
         {
-            if (!isServer)
-                _authoritative.onChangedWithOld -= OnAuthoritativeChanged;
+            _authoritative.onChangedWithOld -= OnAuthoritativeChanged;
+            _hasPending = false;
+            _lastAppliedServerId = 0;
+            _display = _authoritative.value;
         }
 
         public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool isSpawnEvent, bool asServer)
         {
-            _authoritative.onChangedWithOld -= OnAuthoritativeChanged;
-            if (!isServer)
-                _authoritative.onChangedWithOld += OnAuthoritativeChanged;
+            BindAuthoritative();
+            if (oldOwner == newOwner) return;
+            // A new owner has its own counter. Keep our outgoing counter monotonic if we regain ownership.
+            _lastAppliedServerId = 0;
+            if (!_hasPending) return;
+            _hasPending = false;
+            OnAuthoritativeChanged(_display, _authoritative.value);
         }
+
+        internal bool IsPending(uint packetId) => _hasPending && _pendingId == packetId;
 
         private void OnAuthoritativeChanged(T oldAuth, T newAuth)
         {
@@ -190,8 +208,6 @@ namespace PurrNet
             {
                 var sender = info.sender;
                 if (!isServer) return;
-                if (packetId <= _lastAppliedServerId) return;
-
                 if (!owner.HasValue || sender != owner.Value)
                 {
                     using var rejNoCtrl = BitPackerPool.Get();
@@ -203,6 +219,8 @@ namespace PurrNet
                     return;
                 }
 
+                if (packetId <= _lastAppliedServerId) return;
+                _lastAppliedServerId = packetId;
                 T proposed = default;
                 Packer<T>.Read(candidate, ref proposed);
                 var currentAuth = _authoritative.value;
@@ -216,7 +234,6 @@ namespace PurrNet
                     return;
                 }
 
-                _lastAppliedServerId = packetId;
                 ApplyAuthoritative(currentAuth, proposed);
 
                 using var ack = BitPackerPool.Get();
@@ -231,17 +248,13 @@ namespace PurrNet
         {
             using (payload)
             {
-                if (isServer) return;
-                if (packetId < _pendingId) return;
+                if (isServer || !isOwner || !IsPending(packetId)) return;
 
                 T old = default;
                 T v = default;
                 Packer<T>.Read(payload, ref old);
                 Packer<T>.Read(payload, ref v);
-                _display = v;
-                _pendingId = packetId;
-                _hasPending = false;
-                TriggerEvents(old, v, true);
+                ResolveOwner(packetId, true, v, old);
             }
         }
 
@@ -250,21 +263,25 @@ namespace PurrNet
         {
             using (payload)
             {
-                if (isServer) return;
-                if (packetId < _pendingId) return;
+                if (isServer || !isOwner || !IsPending(packetId)) return;
 
                 T authoritativeNow = default;
                 T failed = default;
                 Packer<T>.Read(payload, ref authoritativeNow);
                 Packer<T>.Read(payload, ref failed);
 
-                var old = _display;
-                _display = authoritativeNow;
-                _pendingId = packetId;
-                _hasPending = false;
-                TriggerEvents(old, _display, true);
-                onValidationFail?.Invoke(failed, authoritativeNow);
+                ResolveOwner(packetId, false, authoritativeNow, failed);
             }
+        }
+
+        internal void ResolveOwner(uint packetId, bool accepted, T authoritative, T previousOrFailed)
+        {
+            if (!IsPending(packetId)) return;
+            var old = accepted ? previousOrFailed : _display;
+            _display = authoritative;
+            _hasPending = false;
+            TriggerEvents(old, authoritative, true);
+            if (!accepted) onValidationFail?.Invoke(previousOrFailed, authoritative);
         }
     }
 }

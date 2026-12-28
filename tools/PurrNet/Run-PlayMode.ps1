@@ -8,11 +8,12 @@ param(
     [string]$Migrations,
     # Optional non-baseline *.cs.txt replacements/additions. Test names must match ReviewTests.
     [string]$ReviewCases,
-    [switch]$NoCoverage
+    [switch]$NoCoverage,
+    [string]$Checkpoint
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Isolation.ps1"
-if ($Stage -eq 'Baseline' -and ($ReviewCases -or $Migrations)) {
+if ($Stage -eq 'Baseline' -and ($ReviewCases -or $Migrations -or $Checkpoint)) {
     throw 'The baseline uses the original review fixtures and assertion names.'
 }
 if ($Migrations -and !(Test-Path -LiteralPath $Migrations -PathType Leaf)) {
@@ -47,7 +48,7 @@ if ($ReviewCases) {
     if (!$overrides.Count) { throw "No *.cs.txt fixtures in $ReviewCases" }
     foreach ($file in $overrides) { $fixtures[$file.Name] = $file }
 }
-$project = New-PurrProject -Destination $Destination -WorkingTree:($Stage -ne 'Baseline')
+$project = New-PurrProject -Destination $Destination -Checkpoint $Checkpoint -WorkingTree:($Stage -ne 'Baseline' -and !$Checkpoint)
 $out = Split-Path $project
 $assemblies = 'PurrNet.PlayModeTests'
 if ($Stage -ne 'Baseline') { $assemblies += ';PurrNet.Prediction.PlayModeTests' }

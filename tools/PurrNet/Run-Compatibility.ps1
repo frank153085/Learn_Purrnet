@@ -4,11 +4,13 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$Editor = 'C:/Program Files/Unity 2022.3.62f3/Editor/Unity.exe',
     [string]$Baseline,
-    [switch]$BuildArena
+    [switch]$BuildArena,
+    [string]$Checkpoint
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Isolation.ps1"
-$project = New-PurrProject -Destination $Destination -Full -WorkingTree:([bool]$Baseline)
+if ($Checkpoint -and !$Baseline) { throw 'Use -Baseline to compare a checkpoint.' }
+$project = New-PurrProject -Destination $Destination -Full -Checkpoint $Checkpoint -WorkingTree:($Baseline -and !$Checkpoint)
 $out = Split-Path $project
 $revision = (Get-Content "$out/source.txt" -Raw).Trim()
 if (!$Baseline) {

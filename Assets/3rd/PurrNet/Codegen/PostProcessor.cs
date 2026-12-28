@@ -6007,7 +6007,10 @@ namespace PurrNet.Codegen
                 if (method.IsAbstract) continue;
                 if (!method.HasBody) continue;
                 if (method.ReturnType.FullName != module.TypeSystem.Void.FullName) continue;
-                if (method.IsGetter || method.IsSetter) continue;
+                // Reflection RPCs pass arguments through object[]. A managed reference
+                // or pointer cannot be stored by the generated stelem.ref instruction.
+                if (method.IsSpecialName) continue;
+                if (method.Parameters.Any(p => p.ParameterType.IsByReference || p.ParameterType.IsPointer)) continue;
                 if (method.HasGenericParameters) continue;
 
                 try

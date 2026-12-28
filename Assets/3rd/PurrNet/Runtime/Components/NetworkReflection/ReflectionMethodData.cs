@@ -11,15 +11,19 @@ namespace PurrNet
 
         public MethodInfo GetMethod(Type reflectionType)
         {
-            var methods = reflectionType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var methods = FindCandidates(reflectionType);
+            return methods.Length == 1 ? methods[0] : null;
+        }
 
-            for (var i = 0; i < methods.Length; i++)
-            {
-                if (methods[i].Name == name)
-                    return methods[i];
-            }
-
-            return null;
+        internal MethodInfo[] FindCandidates(Type reflectionType)
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
+                                       BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            var methodName = name;
+            return Array.FindAll(reflectionType.GetMethods(flags), method =>
+                method.Name == methodName && method.ReturnType == typeof(void) &&
+                !method.IsSpecialName && !method.IsAbstract && !method.IsGenericMethod &&
+                !Array.Exists(method.GetParameters(), p => p.ParameterType.IsByRef || p.ParameterType.IsPointer));
         }
     }
 }

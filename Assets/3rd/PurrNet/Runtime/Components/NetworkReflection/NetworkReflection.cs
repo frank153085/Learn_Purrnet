@@ -33,7 +33,8 @@ namespace PurrNet
         /// </summary>
         public Type trackedType => _trackedBehaviour ? _trackedBehaviour.GetType() : null;
 
-        private bool _initialized;
+        private Object _boundTarget;
+        private bool _missingTarget;
 
         /// <summary>
         /// The fields/properties to track and sync on the behaviour
@@ -41,7 +42,11 @@ namespace PurrNet
         public List<ReflectionData> trackedFields
         {
             get => _trackedFields;
-            set => _trackedFields = value;
+            set
+            {
+                _trackedFields = value;
+                ReleaseTracking();
+            }
         }
 
         /// <summary>
@@ -50,7 +55,11 @@ namespace PurrNet
         public List<ReflectionMethodData> trackedMethods
         {
             get => _trackedMethods;
-            set => _trackedMethods = value;
+            set
+            {
+                _trackedMethods = value;
+                ReleaseTracking();
+            }
         }
 
         /// <summary>
@@ -58,53 +67,69 @@ namespace PurrNet
         /// </summary>
         public Object trackedBehaviour => _trackedBehaviour;
 
-        private void Awake()
+        private void Awake() => EnsureTracking();
+
+        protected override void OnEarlySpawn() => EnsureTracking();
+
+        protected override void OnDespawned() => ReleaseTracking();
+
+        protected override void OnPoolReset() => ReleaseTracking();
+
+        private void ReleaseTracking()
         {
-            if (_initialized)
-                return;
-            _initialized = true;
-            
-            if (_trackedBehaviour == null)
-            {
-                PurrLogger.LogError("Tracked behaviour is null, aborting", this);
-                return;
-            }
-
-            _reflectedValues = new ReflectedValue[_trackedFields.Count];
-
-            for (var i = 0; i < _trackedFields.Count; i++)
-            {
-                var value = new ReflectedValue(_trackedBehaviour, _trackedFields[i]);
-                _reflectedValues[i] = value;
-            }
-
-            InitMethodTracking();
+            ClearMethodTracking();
+            _reflectedValues = null;
+            _boundTarget = null;
         }
 
-        protected override void OnObserverAdded(PlayerID player)
+        private bool EnsureTracking()
         {
-            if(_reflectedValues == null)
-                Awake();
-            
-            for (var i = 0; i < _reflectedValues.Length; i++)
+            if (_boundTarget && ReferenceEquals(_boundTarget, _trackedBehaviour))
+                return true;
+
+            ReleaseTracking();
+            if (!_trackedBehaviour)
             {
-                var reflectedValue = _reflectedValues[i];
-                SendMemberUpdate(i, reflectedValue.lastValue);
+                if (!_missingTarget)
+                    PurrLogger.LogError("Tracked behaviour is null, aborting", this);
+                _missingTarget = true;
+                return false;
+            }
+
+            _missingTarget = false;
+            _boundTarget = _trackedBehaviour;
+            // Keep invalid entries in place. Inspector indices are also RPC indices.
+            _reflectedValues = new ReflectedValue[_trackedFields?.Count ?? 0];
+            for (var i = 0; i < _reflectedValues.Length; i++)
+                _reflectedValues[i] = new ReflectedValue(_boundTarget, _trackedFields[i]);
+
+            InitMethodTracking();
+            return true;
+        }
+
+        protected override void OnObserversAdded(IReadOnlyList<PlayerID> players, bool isSpawner)
+        {
+            if (players.Count == 0 || !EnsureTracking()) return;
+
+            // The existing wire format broadcasts the snapshot. Send once per group
+            // and consume any value change that would otherwise repeat on the next tick.
+            var values = _reflectedValues;
+            for (var i = 0; i < values.Length && values == _reflectedValues; i++)
+            {
+                if (values[i].TrySample(out var value) && values == _reflectedValues)
+                    SendMemberUpdate(i, value);
             }
         }
 
         public void OnTick(float delta)
         {
-            if (!IsController(_ownerAuth)) return;
+            if (!IsController(_ownerAuth) || !EnsureTracking()) return;
 
-            if (!_trackedBehaviour || _reflectedValues == null)
-                return;
-
-            for (var i = 0; i < _reflectedValues.Length; i++)
+            var values = _reflectedValues;
+            for (var i = 0; i < values.Length && values == _reflectedValues; i++)
             {
-                var reflectedValue = _reflectedValues[i];
-                if (reflectedValue.Update())
-                    SendMemberUpdate(i, reflectedValue.lastValue);
+                if (values[i].Update() && values == _reflectedValues)
+                    SendMemberUpdate(i, values[i].lastValue);
             }
         }
 
@@ -118,31 +143,28 @@ namespace PurrNet
         [ServerRpc]
         private void ForwardThroughServer(int index, object data)
         {
-            if (_ownerAuth)
+            // A dedicated server also needs this value for later observers.
+            if (_ownerAuth && ApplyMember(index, data))
                 ObserversRpc(index, data);
         }
 
         [ObserversRpc]
         private void ObserversRpc(int index, object value)
         {
-            if (IsController(_ownerAuth))
-                return;
+            if (!IsController(_ownerAuth))
+                ApplyMember(index, value);
+        }
 
+        private bool ApplyMember(int index, object value)
+        {
+            if (!EnsureTracking()) return false;
             if (index < 0 || index >= _reflectedValues.Length)
             {
                 PurrLogger.LogError($"Invalid index {index} on {name}", this);
-                return;
+                return false;
             }
 
-            var reflectedValue = _reflectedValues[index];
-
-            if (reflectedValue.valueType == null)
-            {
-                PurrLogger.LogError($"Invalid type on {name} for {reflectedValue.name}", this);
-                return;
-            }
-
-            reflectedValue.SetValue(value);
+            return _reflectedValues[index].SetValue(value);
         }
     }
 }

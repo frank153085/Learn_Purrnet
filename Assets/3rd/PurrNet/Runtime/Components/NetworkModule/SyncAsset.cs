@@ -10,6 +10,7 @@ namespace PurrNet
         [SerializeField, PurrLock] private T _assetToSync;
 
         private T _content;
+        private T _initialAsset;
 
         public T asset => _content;
 
@@ -17,14 +18,13 @@ namespace PurrNet
 
         public T assetToSync
         {
-            get => _content;
+            get => _assetToSync;
             set
             {
-                if (_content != value)
-                {
-                    _content = value;
-                    AssetChanged();
-                }
+                if (_assetToSync == value) return;
+                if (isSpawned && !canPublish) return;
+                _assetToSync = value;
+                if (isSpawned) AssetChanged();
             }
         }
 
@@ -34,27 +34,41 @@ namespace PurrNet
 
         public abstract ArraySegment<byte> GetBytes(T content);
 
+        public override void OnSpawn()
+        {
+            _initialAsset = _assetToSync;
+            if (canPublish && _assetToSync)
+                AssetChanged();
+        }
+
+        public override void OnPoolReset()
+        {
+            base.OnPoolReset();
+            _assetToSync = _initialAsset;
+            onDataChanged = null;
+        }
+
         private void AssetChanged()
         {
-            if (!_content)
-            {
-                SetData(default);
-                return;
-            }
+            if (_assetToSync) SetData(GetBytes(_assetToSync));
+            else ClearData();
+        }
 
-            SetData(GetBytes(_content));
+        protected virtual void ReleaseContent(T content) { }
+
+        protected override void OnTransferReset()
+        {
+            if (_content) ReleaseContent(_content);
+            _content = default;
         }
 
         protected override void OnDataReady()
         {
-            if (data.Count == 0)
-            {
-                _content = default;
-                onDataChanged?.Invoke(_content);
-                return;
-            }
-
-            FromBytes(data, ref _content);
+            // Never use the caller's source asset as the decoder's destination.
+            var previous = _content;
+            if (data.Count == 0) _content = default;
+            else FromBytes(data, ref _content);
+            if (previous && previous != _content) ReleaseContent(previous);
             onDataChanged?.Invoke(_content);
         }
     }

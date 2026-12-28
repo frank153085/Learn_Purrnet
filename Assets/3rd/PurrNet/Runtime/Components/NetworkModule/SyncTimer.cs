@@ -46,6 +46,17 @@ namespace PurrNet
         public event Action onTimerPaused;
         public event Action onTimerResumed;
 
+        public override void OnPoolReset()
+        {
+            _remaining = _lastReconcile = 0;
+            _state = TimerState.Stopped;
+            onTimerEnd = null;
+            onTimerStart = null;
+            onTimerSecondTick = null;
+            onTimerPaused = null;
+            onTimerResumed = null;
+        }
+
         public SyncTimer(bool ownerAuth = false, float reconcileInterval = 3, bool manualUpdate = false, bool ownerOnly = false)
         {
             _ownerAuth = ownerAuth;
@@ -57,7 +68,7 @@ namespace PurrNet
 
         public void OnTick(float delta)
         {
-            if (_manualUpdate) 
+            if (_manualUpdate)
                 return;
 
             Advance(delta);
@@ -74,10 +85,11 @@ namespace PurrNet
                 return;
             
             int lastSecond = remainingInt;
-            _remaining -= delta;
+            _remaining = Mathf.Max(0f, _remaining - delta);
             if (lastSecond != remainingInt)
                 onTimerSecondTick?.Invoke();
 
+            if (useRunningCheck && _state != TimerState.Running) return;
             if (IsController(_ownerAuth))
             {
                 if (_remaining <= 0)
@@ -105,6 +117,13 @@ namespace PurrNet
         [TargetRpc]
         private void BufferPlayer([UsedImplicitly] PlayerID player, float timeRemaining, TimerState state)
         {
+            if (isServer) return;
+            RestoreTimer(timeRemaining, state);
+        }
+
+        internal void RestoreTimer(float timeRemaining, TimerState state)
+        {
+            _lastReconcile = Time.unscaledTime;
             _remaining = timeRemaining;
             _state = state;
         }
@@ -115,37 +134,13 @@ namespace PurrNet
 
             float remainingTime = syncRemaining ? _remaining : duration;
 
-            switch (timerEvent)
-            {
-                case TimerEvent.Start:
-                    _remaining = duration;
-                    _state = TimerState.Running;
-                    _lastReconcile = Time.unscaledTime;
-                    onTimerStart?.Invoke();
-                    break;
-
-                case TimerEvent.Stop:
-                    _state = TimerState.Stopped;
-                    _remaining = 0;
-                    onTimerEnd?.Invoke();
-                    break;
-
-                case TimerEvent.Pause:
-                    _state = TimerState.Paused;
-                    onTimerPaused?.Invoke();
-                    break;
-
-                case TimerEvent.Resume:
-                    _state = TimerState.Running;
-                    _lastReconcile = Time.unscaledTime;
-                    onTimerResumed?.Invoke();
-                    break;
-            }
-
+            // Enqueue before invoking local callbacks, which can request another timer action.
             if (isServer)
                 SendTimerEventToAll(timerEvent, remainingTime, syncRemaining, localPlayer);
             else
                 SendTimerEventToServer(timerEvent, remainingTime, syncRemaining);
+
+            ProcessTimerEvent(timerEvent, remainingTime, syncRemaining, true);
         }
 
         [ServerRpc(Channel.ReliableOrdered, requireOwnership: true)]
@@ -153,21 +148,21 @@ namespace PurrNet
             RPCInfo info = default)
         {
             if (!_ownerAuth) return;
-            ProcessTimerEvent(timerEvent, remainingTime, syncRemaining);
             SendTimerEventToAll(timerEvent, remainingTime, syncRemaining, info.sender);
+            ProcessTimerEvent(timerEvent, remainingTime, syncRemaining);
         }
 
         [ObserversRpc(Channel.ReliableOrdered)]
         private void SendTimerEventToAll(TimerEvent timerEvent, float remainingTime, bool syncRemaining,
             PlayerID? toIgnore = null)
         {
-            if (toIgnore.HasValue && localPlayer.HasValue && toIgnore.Value.id == localPlayer.Value.id)
+            if (isServer || (toIgnore.HasValue && localPlayer.HasValue && toIgnore.Value.id == localPlayer.Value.id))
                 return;
 
             ProcessTimerEvent(timerEvent, remainingTime, syncRemaining);
         }
 
-        private void ProcessTimerEvent(TimerEvent timerEvent, float remainingTime, bool syncRemaining)
+        internal void ProcessTimerEvent(TimerEvent timerEvent, float remainingTime, bool syncRemaining, bool local = false)
         {
             if (syncRemaining)
                 _remaining = remainingTime;
@@ -180,7 +175,8 @@ namespace PurrNet
                     if (!syncRemaining)
                         _remaining = remainingTime;
 
-                    if (previousState != TimerState.Running)
+                    _lastReconcile = Time.unscaledTime;
+                    if (local || previousState != TimerState.Running)
                     {
                         _state = TimerState.Running;
                         onTimerStart?.Invoke();
@@ -189,18 +185,17 @@ namespace PurrNet
                     break;
 
                 case TimerEvent.Stop:
-                    if (previousState != TimerState.Stopped)
+                    if (!syncRemaining) _remaining = 0;
+                    if (local || previousState != TimerState.Stopped)
                     {
                         _state = TimerState.Stopped;
-                        if (!syncRemaining)
-                            _remaining = 0;
                         onTimerEnd?.Invoke();
                     }
 
                     break;
 
                 case TimerEvent.Pause:
-                    if (previousState != TimerState.Paused)
+                    if (local || previousState != TimerState.Paused)
                     {
                         _state = TimerState.Paused;
                         onTimerPaused?.Invoke();
@@ -209,7 +204,8 @@ namespace PurrNet
                     break;
 
                 case TimerEvent.Resume:
-                    if (previousState != TimerState.Running)
+                    _lastReconcile = Time.unscaledTime;
+                    if (local || previousState != TimerState.Running)
                     {
                         _state = TimerState.Running;
                         onTimerResumed?.Invoke();

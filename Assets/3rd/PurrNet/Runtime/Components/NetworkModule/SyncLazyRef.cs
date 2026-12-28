@@ -30,7 +30,7 @@ namespace PurrNet
             }
             set
             {
-                if (value == _value)
+                if (value == _value && (value || _networkID.value.id == default))
                     return;
 
                 if (value && !value.isSpawned)
@@ -39,12 +39,10 @@ namespace PurrNet
                     return;
                 }
 
-                _networkID.value = new GlobalNetworkID(value);
-
-                var old = _value;
-                _value = value;
-
-                onChanged?.Invoke(old, _value);
+                var target = new GlobalNetworkID(value);
+                _networkID.value = target;
+                if (_networkID.value.Equals(target))
+                    SetResolved(value);
             }
         }
 
@@ -63,20 +61,22 @@ namespace PurrNet
             if (_networkID.isControllingSyncVar)
                 return;
 
-            if (globalId.id == default)
-            {
-                var old = _value;
-                _value = null;
-                onChanged?.Invoke(old, null);
-            }
-            else if (_hierarchy != null && _hierarchy.TryGetIdentity(globalId.scene, globalId.id, out var identity))
+            if (globalId.id != default && _hierarchy != null &&
+                _hierarchy.TryGetIdentity(globalId.scene, globalId.id, out var identity))
             {
                 SetFromBaseIdentity(globalId.scene, identity);
+                return;
             }
+
+            // The previous object is no longer the target, even when the new scene is not loaded yet.
+            SetResolved(null);
         }
 
         public override void OnEarlySpawn(bool asServer)
         {
+            // The nested SyncVar clears its subscribers on pool reset.
+            _networkID.onChanged -= OnNetworkIDChanged;
+            _networkID.onChanged += OnNetworkIDChanged;
             if (_hierarchy == null && networkManager.TryGetModule<HierarchyFactory>(asServer, out var module))
             {
                 _hierarchy = module;
@@ -92,12 +92,20 @@ namespace PurrNet
 
         public override void OnDespawned()
         {
+            _networkID.onChanged -= OnNetworkIDChanged;
             if (_hierarchy != null)
             {
                 _hierarchy.onEarlyIdentityAdded -= OnIdentityAdded;
                 _hierarchy.onIdentityRemoved -= OnIdentityRemoved;
                 _hierarchy = null;
             }
+            _value = null;
+        }
+
+        public override void OnPoolReset()
+        {
+            OnDespawned();
+            onChanged = null;
         }
 
         private void OnIdentityAdded(NetworkIdentity identity)
@@ -124,27 +132,26 @@ namespace PurrNet
             if (!ReferenceEquals(_value, identity))
                 return;
 
+            SetResolved(null);
+        }
+
+        private void SetResolved(T next)
+        {
+            if (ReferenceEquals(_value, next)) return;
             var old = _value;
-            _value = null;
-            onChanged?.Invoke(old, null);
+            _value = next;
+            onChanged?.Invoke(old, next);
         }
 
         private void SetFromBaseIdentity(SceneID scene, NetworkIdentity identity)
         {
             if (identity is T cast)
             {
-                var old  = _value;
-                _value = cast;
-                onChanged?.Invoke(old, _value);
+                SetResolved(cast);
                 return;
             }
 
-            if (_value)
-            {
-                var old  = _value;
-                _value = null;
-                onChanged?.Invoke(old, _value);
-            }
+            SetResolved(null);
 
             PurrLogger.LogError(
                 $"Failed to resolve `{parent}.{name}` to `{typeof(T).Name}` with NetworkID `{_networkID.value.id}`" +

@@ -3,11 +3,12 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$Editor = 'C:/Program Files/Unity 2022.3.62f3/Editor/Unity.exe',
-    [switch]$WorkingTree
+    [switch]$WorkingTree,
+    [string]$Checkpoint
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../Isolation.ps1"
-$project = New-PurrProject -Destination $Destination -WorkingTree:$WorkingTree
+$project = New-PurrProject -Destination $Destination -WorkingTree:$WorkingTree -Checkpoint $Checkpoint
 $out = Split-Path $project
 $assets = [ordered]@{
     'UdpProbe' = '8d58e80efa1798b429f69ce197737d65'

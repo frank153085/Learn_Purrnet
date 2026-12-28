@@ -2,6 +2,7 @@ using UnityEngine;
 using PurrNet.Logging;
 using System;
 using PurrNet.Packing;
+using PurrNet.Pooling;
 using UnityEngine.Events;
 using PurrNet.Transports;
 using PurrNet.Utils;
@@ -14,35 +15,66 @@ namespace PurrNet
 
         [DontPack] private bool _ownsPacker;
 
-        public SyncEventData AddData<T>(T value)
+        // RPC data is borrowed. Only the local writer owns a pool rental.
+        internal SyncEventData(BitPacker writer)
         {
-            var packer = _ownsPacker ? data.packer : BitPackerPool.Get();
+            data = new BitData(writer);
             _ownsPacker = true;
-
-            Packer<T>.Write(packer, value);
-            data = new BitData(packer);
-            return this;
         }
 
-        public T ReadData<T>()
-        {
-            if (data.packer == null)
-                return default;
-
-            return Packer<T>.Read(data.packer);
-        }
-
+        public T ReadData<T>() => data.packer == null ? default : Packer<T>.Read(data.packer);
         public BitDataScope BeginRead() => data.AutoScope();
 
         public void Dispose()
         {
-            if (_ownsPacker)
-            {
-                data.Dispose();
-                _ownsPacker = false;
-            }
+            if (_ownsPacker) data.Dispose();
+            this = default;
+        }
+    }
 
-            data = default;
+    /// <summary>Local event writer. InvokePacket consumes the lease, including on failure.</summary>
+    public struct SyncEventPayload : IDisposable
+    {
+        private SyncEventData _packet;
+        private DisposableLease _lease;
+        private int _version;
+
+        private bool expired => _lease != null && !DisposableLeasePool.IsValid(_lease, _version);
+        internal SyncEventData Borrow()
+        {
+            if (expired) throw new ObjectDisposedException(nameof(SyncEventPayload));
+            return new SyncEventData { data = _packet.data };
+        }
+
+        public SyncEventPayload AddData<T>(T value)
+        {
+            if (expired) throw new ObjectDisposedException(nameof(SyncEventPayload));
+            if (_lease == null)
+            {
+                _lease = DisposableLeasePool.Rent(out _version);
+                _packet = new SyncEventData(BitPackerPool.Get());
+            }
+            try
+            {
+                Packer<T>.Write(_packet.data.packer, value);
+                _packet.data.bitLength = _packet.data.packer.positionInBits;
+                return this;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (DisposableLeasePool.IsValid(_lease, _version))
+            {
+                DisposableLeasePool.Return(_lease, _version);
+                _packet.Dispose();
+            }
+            this = default;
         }
     }
 
@@ -98,27 +130,35 @@ namespace PurrNet
         public override void OnPoolReset()
         {
             ClearUnityEvent();
-            _lastData.Dispose();
         }
 
-        public void InvokePacket(SyncEventData data)
+        public void InvokePacket(SyncEventPayload payload)
         {
-            if (!ValidateInvoke())
+            using (payload)
             {
-                data.Dispose();
-                return;
+                if (ValidateInvoke()) Dispatch(payload.Borrow(), isSpawned);
             }
+        }
 
-            _lastData.Dispose();
+        private void Dispatch(SyncEventData data, bool send)
+        {
+            // Nested invocation can reuse the same module while an outer BitDataScope is still active.
+            var previous = _lastData;
             _lastData = data;
-
-            if (isSpawned)
+            try
             {
-                if (isServer) SendToAll(data);
-                else SendToServer(data);
+                if (send)
+                {
+                    if (isServer) SendToAll(data);
+                    else SendToServer(data);
+                }
+                InvokeLocal();
             }
-
-            InvokeLocal();
+            finally
+            {
+                _lastData = previous;
+                data.Dispose();
+            }
         }
 
         public void RemoveAllListeners(bool sync = false)
@@ -147,9 +187,7 @@ namespace PurrNet
                 return;
             }
 
-            _lastData.Dispose();
-            _lastData = data;
-            InvokeLocal();
+            Dispatch(data, false);
         }
 
         [ObserversRpc(Channel.ReliableOrdered)]
@@ -157,9 +195,7 @@ namespace PurrNet
         {
             if (!isHost)
             {
-                _lastData.Dispose();
-                _lastData = data;
-                InvokeLocal();
+                Dispatch(data, false);
             }
             else data.Dispose();
         }
@@ -219,7 +255,7 @@ namespace PurrNet
         public void AddListener(UnityAction<T> listener) => unityEvent.AddListener(listener);
         public void RemoveListener(UnityAction<T> listener) => unityEvent.RemoveListener(listener);
 
-        public void Invoke(T arg) => InvokePacket(new SyncEventData().AddData<T>(arg));
+        public void Invoke(T arg) => InvokePacket(new SyncEventPayload().AddData<T>(arg));
 
         protected override void InvokeLocal()
         {
@@ -259,7 +295,7 @@ namespace PurrNet
         public void AddListener(UnityAction<T1, T2> listener) => unityEvent.AddListener(listener);
         public void RemoveListener(UnityAction<T1, T2> listener) => unityEvent.RemoveListener(listener);
 
-        public void Invoke(T1 arg1, T2 arg2) => InvokePacket(new SyncEventData().AddData<T1>(arg1).AddData<T2>(arg2));
+        public void Invoke(T1 arg1, T2 arg2) => InvokePacket(new SyncEventPayload().AddData<T1>(arg1).AddData<T2>(arg2));
 
         protected override void InvokeLocal()
         {
@@ -300,7 +336,7 @@ namespace PurrNet
         public void AddListener(UnityAction<T1, T2, T3> listener) => unityEvent.AddListener(listener);
         public void RemoveListener(UnityAction<T1, T2, T3> listener) => unityEvent.RemoveListener(listener);
 
-        public void Invoke(T1 a, T2 b, T3 c) => InvokePacket(new SyncEventData().AddData<T1>(a).AddData<T2>(b).AddData<T3>(c));
+        public void Invoke(T1 a, T2 b, T3 c) => InvokePacket(new SyncEventPayload().AddData<T1>(a).AddData<T2>(b).AddData<T3>(c));
         protected override void InvokeLocal()
         {
             using var scope = _lastData.BeginRead();
@@ -341,7 +377,7 @@ namespace PurrNet
         public void AddListener(UnityAction<T1, T2, T3, T4> listener) => unityEvent.AddListener(listener);
         public void RemoveListener(UnityAction<T1, T2, T3, T4> listener) => unityEvent.RemoveListener(listener);
 
-        public void Invoke(T1 a, T2 b, T3 c, T4 d) => InvokePacket(new SyncEventData().AddData<T1>(a).AddData<T2>(b).AddData<T3>(c).AddData<T4>(d));
+        public void Invoke(T1 a, T2 b, T3 c, T4 d) => InvokePacket(new SyncEventPayload().AddData<T1>(a).AddData<T2>(b).AddData<T3>(c).AddData<T4>(d));
         protected override void InvokeLocal()
         {
             using var scope = _lastData.BeginRead();
@@ -380,7 +416,7 @@ namespace PurrNet
         public void AddListener(Action<T1, T2, T3, T4, T5> listener) => unityEvent += listener;
         public void RemoveListener(Action<T1, T2, T3, T4, T5> listener) => unityEvent -= listener;
 
-        public void Invoke(T1 a, T2 b, T3 c, T4 d, T5 e) => InvokePacket(new SyncEventData().AddData<T1>(a).AddData<T2>(b).AddData<T3>(c).AddData<T4>(d).AddData<T5>(e));
+        public void Invoke(T1 a, T2 b, T3 c, T4 d, T5 e) => InvokePacket(new SyncEventPayload().AddData<T1>(a).AddData<T2>(b).AddData<T3>(c).AddData<T4>(d).AddData<T5>(e));
         protected override void InvokeLocal()
         {
             using var scope = _lastData.BeginRead();

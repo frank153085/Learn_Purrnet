@@ -10,10 +10,12 @@ namespace PurrNet
 
         public override void FromBytes(ArraySegment<byte> bytes, ref Texture2D content)
         {
-            if (!content)
-                content = new Texture2D(1, 1);
+            content = SyncTextureFile.Decode(bytes);
+        }
 
-            content.LoadImage(bytes.Array);
+        protected override void ReleaseContent(Texture2D content)
+        {
+            if (content) UnityEngine.Object.Destroy(content);
         }
 
         public override ArraySegment<byte> GetBytes(Texture2D content)

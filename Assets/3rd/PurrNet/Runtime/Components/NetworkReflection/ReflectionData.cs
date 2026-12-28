@@ -31,7 +31,7 @@ namespace PurrNet
             for (var i = 0; i < properties.Length; i++)
             {
                 var property = properties[i];
-                if (property.Name == name)
+                if (property.Name == name && property.GetIndexParameters().Length == 0)
                     return property;
             }
 
@@ -45,7 +45,7 @@ namespace PurrNet
                 case ReflectionType.Field:
                     var field = GetField(reflectionType);
 
-                    if (field == null)
+                    if (field == null || field.IsInitOnly)
                     {
                         valueType = null;
                         return null;
@@ -56,7 +56,7 @@ namespace PurrNet
                 case ReflectionType.Property:
                     var property = GetProperty(reflectionType);
 
-                    if (property == null)
+                    if (property == null || !property.CanWrite)
                     {
                         valueType = null;
                         return null;
@@ -81,7 +81,7 @@ namespace PurrNet
                     return () => field.GetValue(target);
                 case ReflectionType.Property:
                     var property = GetProperty(reflectionType);
-                    if (property == null)
+                    if (property == null || !property.CanRead)
                         return null;
                     return () => property.GetValue(target);
                 default:
