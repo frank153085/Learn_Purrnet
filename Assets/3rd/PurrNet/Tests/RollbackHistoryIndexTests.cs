@@ -88,6 +88,36 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void Box3D_CapsHistoricalHitsInRegistrationOrderAndFiltersLayers()
+        {
+            var far = Box<BoxCollider>(8f);
+            var excluded = Box<BoxCollider>(5f);
+            var near = Box<BoxCollider>(3f);
+            excluded.gameObject.layer = Layer - 1;
+            _rollback.Register(far, 2f);
+            _rollback.Register(excluded, 2f);
+            _rollback.Register(near, 2f);
+            Physics.SyncTransforms();
+            _rollback.OnPostTick();
+            _root.transform.position += Vector3.up * 10f;
+
+            var ray = new Ray(Origin, Vector3.right);
+            var hits = new RaycastHit[3];
+            Assert.AreEqual(2, _rollback.BoxCast(0, ray, Vector3.one * 0.125f, Quaternion.identity, hits, 12f, Mask));
+            Assert.AreSame(far, hits[0].collider);
+            Assert.AreSame(near, hits[1].collider);
+            Assert.AreEqual(7.375f, hits[0].distance, 0.04f);
+            Assert.AreEqual(2.375f, hits[1].distance, 0.04f);
+            var one = new RaycastHit[1];
+            Assert.AreEqual(1, _rollback.BoxCast(0, ray, Vector3.one * 0.125f, Quaternion.identity, one, 12f, Mask));
+            Assert.AreSame(far, one[0].collider);
+            var overlaps = new Collider[1];
+            Assert.AreEqual(1, _rollback.BoxOverlap(0, Origin + Vector3.right * 5f,
+                new Vector3(5f, 1f, 1f), Quaternion.identity, overlaps, Mask));
+            Assert.AreSame(far, overlaps[0]);
+        }
+
+        [Test]
         public void Raycast3D_ReplacesLiveTrackedHitsInRegistrationOrderAndSelectsNearestHistoricalHit()
         {
             var far = Box<BoxCollider>(8f);
@@ -124,6 +154,38 @@ namespace PurrNet.Tests
         {
             CheckHistory<BoxCollider2D>(destroyMiddle, _rollback.Register, _rollback.Unregister, _rollback.Capture,
                 (tick, col) => _rollback.TryGetColliderState(tick, col, out var state) ? state.position.x : (float?)null);
+        }
+
+        [Test]
+        public void Box2D_CapsHistoricalHitsInRegistrationOrderAndFiltersLayers()
+        {
+            var far = Box<BoxCollider2D>(8f);
+            var excluded = Box<BoxCollider2D>(5f);
+            var near = Box<BoxCollider2D>(3f);
+            excluded.gameObject.layer = Layer - 1;
+            _rollback.Register(far, 2f);
+            _rollback.Register(excluded, 2f);
+            _rollback.Register(near, 2f);
+            Physics2D.SyncTransforms();
+            _rollback.OnPostTick();
+            _root.transform.position += Vector3.up * 10f;
+            var filter = new ContactFilter2D();
+            filter.SetLayerMask(Mask);
+
+            var ray = new Ray2D(Origin, Vector2.right);
+            var hits = new RaycastHit2D[3];
+            Assert.AreEqual(2, _rollback.BoxCast(0, ray, Vector2.one * 0.25f, 0f, hits, 12f, filter));
+            Assert.AreSame(far, hits[0].collider);
+            Assert.AreSame(near, hits[1].collider);
+            Assert.AreEqual(7.375f, hits[0].distance, 0.04f);
+            Assert.AreEqual(2.375f, hits[1].distance, 0.04f);
+            var one = new RaycastHit2D[1];
+            Assert.AreEqual(1, _rollback.BoxCast(0, ray, Vector2.one * 0.25f, 0f, one, 12f, filter));
+            Assert.AreSame(far, one[0].collider);
+            var overlaps = new Collider2D[1];
+            Assert.AreEqual(1, _rollback.BoxOverlap(0, Origin + Vector3.right * 5f,
+                new Vector2(10f, 2f), 0f, overlaps, filter));
+            Assert.AreSame(far, overlaps[0]);
         }
 
         [Test]

@@ -107,40 +107,106 @@ namespace PurrNet.Modules
         }
     }
 
+    // The pose list and spatial bounds cover the same capture stream, including manual replacements.
+    // Keeping them together avoids a second index and a second lookup for every manual capture.
+    internal abstract class ColliderHistory<TCollider, TState>
+        where TCollider : Component
+        where TState : struct
+    {
+        private const double MaxSampleGapTicks = RollbackBroadphase.ChunkTicks;
+        public readonly TCollider collider;
+        protected readonly SimpleHistory<TState> poses;
+        protected readonly RollbackBoundsHistory spatial;
+
+        protected ColliderHistory(TCollider collider, int maxEntries)
+        {
+            this.collider = collider;
+            poses = new SimpleHistory<TState>(maxEntries);
+            spatial = new RollbackBoundsHistory(maxEntries);
+        }
+
+        // One ordered lookup covers exact samples, skipped ticks and manual captures.
+        // Keep the full tick width: Capture accepts ticks past uint.MaxValue.
+        protected bool TryGetBracket(double tick, out int before, out int after, out float fraction)
+        {
+            before = after = 0;
+            fraction = 0;
+            if (poses.Count == 0 || !(tick >= 0 && tick < (double)ulong.MaxValue))
+                return false;
+
+            ulong floor = (ulong)tick;
+            bool found = poses.Find(floor, out int index);
+            if (found && tick == floor)
+            {
+                before = after = index;
+                return true;
+            }
+
+            before = found ? index : index - 1;
+            after = before + 1;
+            double left = before >= 0 ? tick - poses.GetEntryTick(before) : double.PositiveInfinity;
+            double right = after < poses.Count ? poses.GetEntryTick(after) - tick : double.PositiveInfinity;
+            if (left > MaxSampleGapTicks)
+            {
+                before = after;
+                return right <= MaxSampleGapTicks;
+            }
+
+            if (right > MaxSampleGapTicks)
+                after = before;
+            else
+                fraction = (float)(left / (left + right));
+
+            return true;
+        }
+    }
+
 #if UNITY_PHYSICS_3D
-    internal sealed class TrackedBounds3D
+    internal sealed class ColliderHistory3D : ColliderHistory<Collider, Collider3DState>
     {
         float _radius;
         bool _hasRadius;
         Vector3 _lastScale;
 
-        readonly RollbackBoundsHistory _history;
+        public ColliderHistory3D(Collider collider, int maxEntries) : base(collider, maxEntries) { }
 
-        public TrackedBounds3D(int maxEntries) => _history = new RollbackBoundsHistory(maxEntries);
-
-        public void Record(ulong tick, ulong oldestTick, Collider col, in Collider3DState state)
+        public bool TrySample(double preciseTick, out Collider3DState state)
         {
+            if (!TryGetBracket(preciseTick, out var before, out var after, out var fraction))
+            {
+                state = default;
+                return false;
+            }
+
+            state = before == after ? poses[before] : poses[before].Interpolate(poses[after], fraction);
+            return true;
+        }
+
+        public void Capture(ulong tick)
+        {
+            var state = new Collider3DState(collider);
+            poses.Write(tick, state);
             if (state.enabled && (!_hasRadius || _lastScale != state.scale))
             {
-                var bounds = col.bounds;
+                var bounds = collider.bounds;
                 var extents = bounds.extents;
                 var offset = bounds.center - state.position;
                 _radius = extents.magnitude + offset.magnitude;
                 _lastScale = state.scale;
                 _hasRadius = true;
             }
-            _history.Record(tick, oldestTick, state.position, state.enabled ? _radius : float.PositiveInfinity);
+            spatial.Record(tick, poses.OldestTick, state.position, state.enabled ? _radius : float.PositiveInfinity);
         }
 
         public bool MayHitRay(double preciseTick, Ray ray, float maxDistance, float inflation)
         {
-            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+            return !spatial.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
                    RayAabb(ray, maxDistance, min, max, radius + inflation);
         }
 
         public bool MayOverlap(double preciseTick, Vector3 origin, float inflation)
         {
-            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+            return !spatial.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
                    PointAabb(origin, min, max, radius + inflation);
         }
 
@@ -167,39 +233,51 @@ namespace PurrNet.Modules
 #endif
 
 #if UNITY_PHYSICS_2D
-    internal sealed class TrackedBounds2D
+    internal sealed class ColliderHistory2D : ColliderHistory<Collider2D, Collider2DState>
     {
         float _radius;
         bool _hasRadius;
         Vector2 _lastScale;
 
-        readonly RollbackBoundsHistory _history;
+        public ColliderHistory2D(Collider2D collider, int maxEntries) : base(collider, maxEntries) { }
 
-        public TrackedBounds2D(int maxEntries) => _history = new RollbackBoundsHistory(maxEntries);
-
-        public void Record(ulong tick, ulong oldestTick, Collider2D col, in Collider2DState state)
+        public bool TrySample(double preciseTick, out Collider2DState state)
         {
+            if (!TryGetBracket(preciseTick, out var before, out var after, out var fraction))
+            {
+                state = default;
+                return false;
+            }
+
+            state = before == after ? poses[before] : poses[before].Interpolate(poses[after], fraction);
+            return true;
+        }
+
+        public void Capture(ulong tick)
+        {
+            var state = new Collider2DState(collider);
+            poses.Write(tick, state);
             if (state.enabled && (!_hasRadius || _lastScale != state.scale))
             {
-                var bounds = col.bounds;
+                var bounds = collider.bounds;
                 var extents = (Vector2)bounds.extents;
                 var offset = (Vector2)bounds.center - state.position;
                 _radius = extents.magnitude + offset.magnitude;
                 _lastScale = state.scale;
                 _hasRadius = true;
             }
-            _history.Record(tick, oldestTick, state.position, state.enabled ? _radius : float.PositiveInfinity);
+            spatial.Record(tick, poses.OldestTick, state.position, state.enabled ? _radius : float.PositiveInfinity);
         }
 
         public bool MayHitRay(double preciseTick, Ray2D ray, float maxDistance, float inflation)
         {
-            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+            return !spatial.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
                    RayAabb(ray, maxDistance, min, max, radius + inflation);
         }
 
         public bool MayOverlap(double preciseTick, Vector2 origin, float inflation)
         {
-            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+            return !spatial.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
                    PointAabb(origin, min, max, radius + inflation);
         }
 
