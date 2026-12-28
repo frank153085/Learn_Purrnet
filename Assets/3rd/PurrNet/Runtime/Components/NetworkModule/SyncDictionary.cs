@@ -44,7 +44,8 @@ namespace PurrNet
     }
 
     [Serializable]
-    public partial class SyncDictionary<TKey, TValue> : NetworkModule, IDictionary<TKey, TValue>, ISerializationCallbackReceiver, ITickListener
+    public partial class SyncDictionary<TKey, TValue> : NetworkModule, IDictionary<TKey, TValue>, ISerializationCallbackReceiver,
+        ISyncSender<SyncDictionaryChange<TKey, TValue>>
     {
         [SerializeField] private bool _ownerAuth;
 
@@ -89,31 +90,24 @@ namespace PurrNet
         public ICollection<TKey> Keys => _dict.Keys;
         public ICollection<TValue> Values => _dict.Values;
 
-        private List<SyncDictionaryChange<TKey, TValue>> _pendingChanges = new();
-        internal override ObserverSnapshots awaitingSnapshot { get; } = new();
-        private float _lastSendTime;
-        private bool _wasLastDirty;
-        [NonSerialized, DontPack] private SyncCollectionTicks _ticks;
+        [NonSerialized, DontPack] private readonly SyncDelivery<SyncDictionaryChange<TKey, TValue>> _delivery = new();
+        internal override ObserverSnapshots awaitingSnapshot => _delivery.waiting;
 
-        public override void OnSpawn()
-        {
-            if (_pendingChanges.Count != 0 || _wasLastDirty)
-                _ticks.Subscribe(this);
-        }
+        public override void OnSpawn() => _delivery.Schedule(this);
 
         public override void OnDespawned()
         {
-            CancelPendingChanges();
+            _delivery.Cancel(this);
             awaitingSnapshot.Clear();
         }
 
         public override void OnPoolReset()
         {
-            CancelPendingChanges();
+            _delivery.Cancel(this);
             onChanged = null;
             awaitingSnapshot.Clear();
             RestoreInitialDict();
-            _lastSendTime = default;
+            _delivery.lastSendTime = default;
 
 #if UNITY_EDITOR
             onChanged += UpdateSerializedDict;
@@ -152,8 +146,7 @@ namespace PurrNet
 
                 var operation = existed ? SyncDictionaryOperation.Set : SyncDictionaryOperation.Added;
                 var change = new SyncDictionaryChange<TKey, TValue>(operation, key, value);
-                QueueChange(change);
-                InvokeChange(change);
+                CommitChange(change);
             }
         }
 
@@ -187,38 +180,20 @@ namespace PurrNet
             if (isServer || !IsController(_ownerAuth))
                 return;
 
-            if (_pendingChanges.Count == 0 && _initialSerializedDict.Matches(_dict))
+            if (!_delivery.hasChanges && _initialSerializedDict.Matches(_dict))
                 return;
 
+            _delivery.Cancel(this);
             SendInitialStateToServer(_dict);
-            _pendingChanges.Clear();
-            _wasLastDirty = false;
         }
 
         public override void OnObserverRemoved(PlayerID player) => awaitingSnapshot.Remove(player);
 
-        public override void OnObserverAdded(PlayerID player, bool isSpawner)
-        {
-            try
-            {
-                if (_ownerOnly && owner != player)
-                    return;
-                if (isSpawner && ownerAuth && owner == player)
-                    return;
+        public override void OnObserverAdded(PlayerID player, bool isSpawner) =>
+            _delivery.CatchUp(this, player, isSpawner && ownerAuth && owner == player, _useForceSend);
 
-                if (_pendingChanges.Count != 0 && IsController(_ownerAuth))
-                {
-                    // Owner-only transfers can add an observer without a pre-add callback.
-                    awaitingSnapshot.Add(player);
-                    Flush();
-                }
-                HandleInitialStateTarget(player, _dict);
-            }
-            finally
-            {
-                awaitingSnapshot.Remove(player);
-            }
-        }
+        void ISyncSender<SyncDictionaryChange<TKey, TValue>>.SendSnapshot(PlayerID player) =>
+            HandleInitialStateTarget(player, _dict);
 
         [TargetRpc(Channel.ReliableOrdered)]
         private void HandleInitialStateTarget(PlayerID player, Dictionary<TKey, TValue> initialState)
@@ -295,8 +270,7 @@ namespace PurrNet
 
             _dict.Add(key, value);
             var change = new SyncDictionaryChange<TKey, TValue>(SyncDictionaryOperation.Added, key, value);
-            QueueChange(change);
-            InvokeChange(change);
+            CommitChange(change);
         }
 
         public void Add(KeyValuePair<TKey, TValue> item)
@@ -316,8 +290,7 @@ namespace PurrNet
                 return false;
 
             var change = new SyncDictionaryChange<TKey, TValue>(SyncDictionaryOperation.Removed, key, value);
-            QueueChange(change);
-            InvokeChange(change);
+            CommitChange(change);
 
             return true;
         }
@@ -340,8 +313,7 @@ namespace PurrNet
 
             _dict.Clear();
             var change = new SyncDictionaryChange<TKey, TValue>(SyncDictionaryOperation.Cleared);
-            QueueChange(change);
-            InvokeChange(change);
+            CommitChange(change);
         }
 
         /// <summary>
@@ -393,102 +365,61 @@ namespace PurrNet
             }
         }
 
-        private void QueueChange(SyncDictionaryChange<TKey, TValue> change)
+        private void CommitChange(SyncDictionaryChange<TKey, TValue> change)
         {
-            _pendingChanges.Add(change);
-            if (isSpawned)
-                _ticks.Subscribe(this);
+            _delivery.Enqueue(this, change);
+            InvokeChange(change);
         }
 
         public override void OnOwnerChanged(PlayerID? oldOwner, PlayerID? newOwner, bool asServer)
         {
             if (_ownerAuth && !IsController(_ownerAuth))
-                CancelPendingChanges();
+                _delivery.Cancel(this);
         }
 
         public override void OnOwnerReconnected(PlayerID ownerId)
         {
             if (_ownerAuth && !IsController(_ownerAuth))
-                CancelPendingChanges();
+                _delivery.Cancel(this);
         }
 
-        private void CancelPendingChanges()
+        void ISyncSender<SyncDictionaryChange<TKey, TValue>>.SendChange(SyncDictionaryChange<TKey, TValue> change)
         {
-            _pendingChanges.Clear();
-            _wasLastDirty = false;
-            _ticks.Unsubscribe(this);
+            switch (change.operation)
+            {
+                case SyncDictionaryOperation.Added:
+                case SyncDictionaryOperation.Set:
+                    if (isServer)
+                        SendSetToAll(change.key, change.value, change.operation == SyncDictionaryOperation.Added);
+                    else
+                        SendSetToServer(change.key, change.value, change.operation == SyncDictionaryOperation.Added);
+                    break;
+
+                case SyncDictionaryOperation.Removed:
+                    if (isServer)
+                        SendRemoveToAll(change.key);
+                    else
+                        SendRemoveToServer(change.key);
+                    break;
+
+                case SyncDictionaryOperation.Cleared:
+                    if (isServer)
+                        SendClearToAll();
+                    else
+                        SendClearToServer();
+                    break;
+            }
         }
 
         public void OnTick()
         {
-            if ((_pendingChanges.Count == 0 && !_wasLastDirty) || !parent || !IsController(_ownerAuth) || (!isServer && !isClient))
+            if (!_delivery.Due(this)) return;
+            if (_delivery.TakeResend(this))
             {
-                CancelPendingChanges();
-                return;
+                if (isServer) SendInitialStateToAll(_dict);
+                else ForceSendReliable();
             }
-
-            if (!parent.isFullySpawned)
-                return;
-
-            float timeSinceLastSend = Time.time - _lastSendTime;
-
-            if (timeSinceLastSend < _sendIntervalInSeconds)
-                return;
-
-            if (_pendingChanges.Count != 0)
-            {
-                Flush();
-            }
-            else if (_wasLastDirty)
-            {
-                if (_useForceSend)
-                {
-                    if (isServer)
-                        SendInitialStateToAll(_dict);
-                    else
-                        ForceSendReliable();
-                }
-                _wasLastDirty = false;
-                _ticks.Unsubscribe(this);
-            }
-        }
-
-        private void Flush()
-        {
-            for (var i = 0; i < _pendingChanges.Count; i++)
-            {
-                var change = _pendingChanges[i];
-                switch (change.operation)
-                {
-                    case SyncDictionaryOperation.Added:
-                    case SyncDictionaryOperation.Set:
-                        if (isServer)
-                            SendSetToAll(change.key, change.value, change.operation == SyncDictionaryOperation.Added);
-                        else
-                            SendSetToServer(change.key, change.value, change.operation == SyncDictionaryOperation.Added);
-                        break;
-
-                    case SyncDictionaryOperation.Removed:
-                        if (isServer)
-                            SendRemoveToAll(change.key);
-                        else
-                            SendRemoveToServer(change.key);
-                        break;
-
-                    case SyncDictionaryOperation.Cleared:
-                        if (isServer)
-                            SendClearToAll();
-                        else
-                            SendClearToServer();
-                        break;
-                }
-            }
-
-            _pendingChanges.Clear();
-            _lastSendTime = Time.time;
-            _wasLastDirty = _useForceSend;
-            if (!_wasLastDirty)
-                _ticks.Unsubscribe(this);
+            else _delivery.Flush(this, _useForceSend);
         }
 
         #region RPCs
@@ -622,8 +553,7 @@ namespace PurrNet
             }
 
             var change = new SyncDictionaryChange<TKey, TValue>(SyncDictionaryOperation.Set, key, value);
-            QueueChange(change);
-            InvokeChange(change);
+            CommitChange(change);
         }
 
         [ServerRpc(Channel.ReliableOrdered, requireOwnership: true)]

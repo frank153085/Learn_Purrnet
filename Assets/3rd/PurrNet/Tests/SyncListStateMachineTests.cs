@@ -17,6 +17,70 @@ namespace PurrNet.Tests
 {
     public sealed class SyncListViewTests
     {
+        [DontPack]
+        private sealed class Sender : NetworkModule, ISyncSender<int>
+        {
+            public bool ownerAuth => false;
+            public float sendIntervalInSeconds => 0;
+            public readonly SyncDelivery<int> delivery = new();
+            public readonly List<int> sent = new();
+            public Action<int> onSend;
+            public void SendChange(int change)
+            {
+                sent.Add(change);
+                onSend?.Invoke(change);
+            }
+            public void SendSnapshot(PlayerID player) => sent.Add(-1);
+            public void OnTick() => delivery.Flush(this, resend: true);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ReentrantJoinWaitsForEveryDeltaAndRemovalCancelsItsSnapshot(bool remove)
+        {
+            var sender = new Sender();
+            var queue = sender.delivery;
+            var joining = new PlayerID(9, false);
+            sender.onSend = value =>
+            {
+                if (value != 1) return;
+                queue.CatchUp(sender, joining);
+                queue.Enqueue(sender, 3, immediate: true);
+                Assert.IsTrue(queue.waiting.HasAdmissionSnapshot(joining));
+                if (remove) queue.waiting.Remove(joining);
+            };
+            queue.Enqueue(sender, 1);
+            queue.Enqueue(sender, 2);
+            sender.OnTick();
+            CollectionAssert.AreEqual(remove ? new[] { 1, 2, 3 } : new[] { 1, 2, 3, -1 }, sender.sent);
+            Assert.IsFalse(queue.waiting.pending);
+            Assert.IsTrue(queue.TakeResend(sender));
+            Assert.IsFalse(queue.TakeResend(sender));
+        }
+
+        [Test]
+        public void CancellationDuringSendCannotConsumeWorkOrForceResendForReusedCollection()
+        {
+            var sender = new Sender();
+            var queue = sender.delivery;
+            sender.onSend = value =>
+            {
+                if (value != 1) return;
+                queue.CatchUp(sender, new PlayerID(9, false));
+                queue.Cancel(sender);
+                queue.Enqueue(sender, 3);
+            };
+            queue.Enqueue(sender, 1);
+            queue.Enqueue(sender, 2);
+            sender.OnTick();
+            CollectionAssert.AreEqual(new[] { 1 }, sender.sent);
+            Assert.IsFalse(queue.waiting.pending);
+            Assert.IsTrue(queue.hasChanges);
+            queue.Flush(sender);
+            CollectionAssert.AreEqual(new[] { 1, 3 }, sender.sent);
+            Assert.IsFalse(queue.TakeResend(sender));
+        }
+
         [Test]
         public void InputAndSnapshotOwnTheirContainersAndShareElements()
         {
@@ -251,6 +315,29 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void ReentrantLateUpdateFromExitCannotOvertakeTheActiveCommand()
+        {
+            _middle = CreateNode("Middle");
+            CreateMachine(_initial, _middle, _extra);
+            Spawn();
+            var visited = new List<StateNode>();
+            _machine.onStateChanged += (_, to) => visited.Add(to);
+            _initial.onExit = () =>
+            {
+                _machine.SetState(_middle, 17);
+                _machine.SendMessage("LateUpdate");
+            };
+
+            Assert.IsTrue(_machine.SetState(_extra, 13));
+            _machine.SendMessage("LateUpdate");
+            CollectionAssert.AreEqual(new[] { _extra, _middle }, visited);
+            Assert.AreEqual(1, _initial.exits);
+            Assert.AreEqual(13, _extra.lastData);
+            Assert.AreEqual(17, _middle.lastData);
+            Assert.AreSame(_extra, _machine.previousStateNode);
+        }
+
+        [Test]
         public void ExitRemovingAnEarlierNodeRemapsTheDestinationBeforeEnteringIt()
         {
             _middle = CreateNode("Middle");
@@ -340,6 +427,14 @@ namespace PurrNet.Tests
             Assert.IsTrue(_extra.isCurrentState);
             Assert.AreEqual(1, _machine.currentState.stateId);
             Assert.AreEqual(41, _machine.currentState.data);
+            var plain = snapshot
+                ? new object[] { PlayerID.Server, state, _initial, false, (ushort)0 }
+                : new object[] { state, _initial, false, (ushort)0 };
+            typeof(Machine).GetMethod(method, Instance).MakeGenericMethod(typeof(ushort)).Invoke(_machine, plain);
+            Assert.AreSame(_initial, _machine.currentStateNode);
+            Assert.IsNull(_machine.currentState.data, "The plain RPC's placeholder is not state data.");
+            Assert.AreEqual(2, received);
+            Assert.AreEqual(snapshot ? 0 : 2, transitions);
         }
 
         [Test]

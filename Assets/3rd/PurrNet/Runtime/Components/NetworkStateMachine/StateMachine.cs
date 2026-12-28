@@ -35,27 +35,49 @@ namespace PurrNet.StateMachine
         public event StateChangedDelegate onStateChanged;
         public delegate void StateChangedDelegate(StateNode previousState, StateNode newState);
 
-        private Queue<Action> _stateChangeQueue = new();
-        
-        private Queue<IStateCommand> _stateCommandQueue = new();
-        private StateMachineState _currentState = new() { stateId = -1 };
-        private int _previousStateId = -1;
-        private StateNode _currentStateNode;
-        private StateNode _previousStateNode;
-        private int _pendingStateChangeId = -1;
-        private StateNode _pendingStateChangeNode;
-        private Action _pendingStateChange;
+        private readonly Queue<Action> _stateChangeQueue = new();
+        private readonly Queue<IStateCommand> _stateCommandQueue = new();
+        private bool _executingCommands;
+        private StateSlot _current = new(null, -1);
+        private StateSlot _previous = new(null, -1);
+        private object _stateData;
+        private PendingState _pending;
 
-        public StateMachineState currentState => _currentState;
-        public int previousStateId => _previousStateId;
+        public StateMachineState currentState => new() { stateId = _current.index, data = _stateData };
+        public int previousStateId => _previous.index;
+        public StateNode currentStateNode => _current.node;
+        public StateNode previousStateNode => _previous.node;
 
-        public StateNode currentStateNode => _currentState.stateId < 0 || _currentState.stateId >= _syncedStates.Count
-            ? null
-            : _syncedStates[_currentState.stateId];
-        
-        public StateNode previousStateNode => _previousStateId < 0 || _previousStateId >= _syncedStates.Count
-            ? null
-            : _syncedStates[_previousStateId];
+        // Membership changes can move a node between scheduling, Exit and Enter.
+        // Only a message that did not supply a node can select by index alone.
+        [DontPack]
+        private struct StateSlot
+        {
+            private StateNode _target;
+            public int index { get; private set; }
+            public StateNode node => index < 0 ? null : _target;
+
+            public StateSlot(StateNode target, int index)
+            {
+                _target = target;
+                this.index = index;
+            }
+
+            public bool Resolve(SyncList<StateNode> nodes)
+            {
+                if (ReferenceEquals(_target, null))
+                {
+                    if ((uint)index >= (uint)nodes.Count || !nodes[index])
+                        return false;
+                    _target = nodes[index];
+                }
+                else if (!_target)
+                    index = -1;
+                else if ((uint)index >= (uint)nodes.Count || nodes[index] != _target)
+                    index = nodes.IndexOf(_target);
+                return index >= 0;
+            }
+        }
 
         private bool _initialized;
 
@@ -112,10 +134,9 @@ namespace PurrNet.StateMachine
             _initialized = false;
             _stateChangeQueue.Clear();
             _stateCommandQueue.Clear();
-            _currentState = new StateMachineState { stateId = -1 };
-            _previousStateId = -1;
-            _currentStateNode = _previousStateNode = null;
-            ClearPendingStateChange();
+            _current = _previous = new StateSlot(null, -1);
+            _stateData = null;
+            _pending = null;
         }
 
         private void Update()
@@ -131,11 +152,14 @@ namespace PurrNet.StateMachine
         
         void LateUpdate()
         {
-            while (_stateCommandQueue.Count > 0)
+            if (_executingCommands) return;
+            _executingCommands = true;
+            try
             {
-                var command = _stateCommandQueue.Dequeue();
-                command.Execute();
+                while (_stateCommandQueue.Count > 0)
+                    _stateCommandQueue.Dequeue().Execute();
             }
+            finally { _executingCommands = false; }
         }
 
         protected override void OnSpawned(bool asServer)
@@ -187,24 +211,24 @@ namespace PurrNet.StateMachine
             if (!isServer)
                 return;
             
-            if (_currentState.stateId < 0 || _currentState.stateId >= _syncedStates.Count)
+            if (_current.index < 0 || _current.index >= _syncedStates.Count)
                 return;
             
-            var stateNode = _syncedStates[_currentState.stateId];
+            var stateNode = _syncedStates[_current.index];
             SendStateToObserver(player, stateNode);
         }
 
         private void SendStateToObserver(PlayerID player, StateNode stateNode)
         {
-            Type dataType = GetDataType(_currentState.stateId);
+            Type dataType = GetDataType(_current.index);
     
-            if (dataType != null && _currentState.data != null && dataType.IsInstanceOfType(_currentState.data))
+            if (dataType != null && _stateData != null && dataType.IsInstanceOfType(_stateData))
             {
-                RpcStateChange_Target(player, _currentState, stateNode, true, _currentState.data);
+                RpcStateChange_Target(player, currentState, stateNode, true, _stateData);
             }
             else
             {
-                RpcStateChange_Target<ushort>(player, _currentState, stateNode, false, 0);
+                RpcStateChange_Target<ushort>(player, currentState, stateNode, false, 0);
             }
         }
 
@@ -370,41 +394,13 @@ namespace PurrNet.StateMachine
                     change.value.Setup(this);
             }
 
-            UpdateStateIdsAfterListChange(change);
-            TryApplyPendingStateChange();
-        }
-
-        private void UpdateStateIdsAfterListChange(SyncListChange<StateNode> change)
-        {
-            if (_currentStateNode)
-                _currentState.stateId = _syncedStates.IndexOf(_currentStateNode);
-            else
-                UpdateStateIdAfterListChange(ref _currentState.stateId, change);
-
-            if (_previousStateNode)
-                _previousStateId = _syncedStates.IndexOf(_previousStateNode);
-            else
-                UpdateStateIdAfterListChange(ref _previousStateId, change);
-
-            if (_currentState.stateId >= 0 && _currentState.stateId < _syncedStates.Count)
-                _currentStateNode = _syncedStates[_currentState.stateId];
-
-            if (_previousStateId >= 0 && _previousStateId < _syncedStates.Count)
-                _previousStateNode = _syncedStates[_previousStateId];
-        }
-
-        private static void UpdateStateIdAfterListChange(ref int stateId, SyncListChange<StateNode> change)
-        {
-            if (change.operation == SyncListOperation.Insert && change.index <= stateId)
-                stateId++;
-
-            if (change.operation != SyncListOperation.Removed)
-                return;
-
-            if (change.index < stateId)
-                stateId--;
-            else if (change.index == stateId)
-                stateId = -1;
+            _current.Resolve(_syncedStates);
+            _previous.Resolve(_syncedStates);
+            if (_pending == null || !_pending.target.Resolve(_syncedStates)) return;
+            var pending = _pending;
+            _pending = null;
+            if (!IsController(_ownerAuth))
+                pending.Apply(this);
         }
 
         [ServerRpc]
@@ -426,26 +422,52 @@ namespace PurrNet.StateMachine
         {
             if (IsController(_ownerAuth)) return;
 
-            // The RPC can precede the corresponding list change. A valid index may
-            // still point to the previous occupant, so prefer the supplied node.
-            var index = stateNode ? _syncedStates.IndexOf(stateNode) : state.stateId;
-            if (index < 0 || index >= _syncedStates.Count || !_syncedStates[index])
+            var target = new StateSlot(stateNode, state.stateId);
+            if (!target.Resolve(_syncedStates))
             {
-                _pendingStateChangeId = state.stateId;
-                _pendingStateChangeNode = stateNode;
-                _pendingStateChange = () => ApplyReceivedState(state, stateNode, hasData, data, snapshot);
+                _pending = new PendingState<T>(target, hasData, data, snapshot);
                 return;
             }
 
-            ClearPendingStateChange();
-            if (!TrySelectState(_syncedStates[index], index, snapshot))
+            _pending = null;
+            ApplyResolvedState(target, hasData, data, snapshot);
+        }
+
+        [DontPack, PackerDependencies]
+        private abstract class PendingState
+        {
+            public StateSlot target;
+            public abstract void Apply(StateMachine machine);
+        }
+
+        [DontPack, PackerDependencies]
+        private sealed class PendingState<T> : PendingState
+        {
+            private readonly bool _hasData, _snapshot;
+            private readonly T _data;
+
+            public PendingState(StateSlot target, bool hasData, T data, bool snapshot)
+            {
+                this.target = target;
+                _hasData = hasData;
+                _data = data;
+                _snapshot = snapshot;
+            }
+
+            public override void Apply(StateMachine machine) =>
+                machine.ApplyResolvedState(target, _hasData, _data, _snapshot);
+        }
+
+        private void ApplyResolvedState<T>(StateSlot target, bool hasData, T data, bool snapshot)
+        {
+            if (!TrySelectState(target, snapshot))
                 return;
-            _currentState.data = data;
+            _stateData = hasData ? (object)data : null;
 
             // A late observer snapshot only updates the view. It must not replay
             // transition callbacks when the node becomes available later.
             if (!snapshot)
-                EnterState(previousStateNode, _currentStateNode, hasData, data);
+                EnterState(previousStateNode, _current.node, hasData, data);
             HandleStateChangeQueue();
             onReceivedNewData?.Invoke();
         }
@@ -486,29 +508,7 @@ namespace PurrNet.StateMachine
             ApplyReceivedState(state, stateNode, hasData, data, true);
         }
 
-        private void ClearPendingStateChange()
-        {
-            _pendingStateChange = null;
-            _pendingStateChangeId = -1;
-            _pendingStateChangeNode = null;
-        }
-
-        private void TryApplyPendingStateChange()
-        {
-            if (_pendingStateChange == null)
-                return;
-            if (!_pendingStateChangeNode && (_pendingStateChangeId < 0 || _pendingStateChangeId >= _syncedStates.Count))
-                return;
-
-            if (_pendingStateChangeNode && _syncedStates.IndexOf(_pendingStateChangeNode) < 0)
-                return;
-
-            var pending = _pendingStateChange;
-            ClearPendingStateChange();
-            pending();
-        }
-
-        private bool TrySelectState(StateNode next, int index, bool snapshot)
+        private bool TrySelectState(StateSlot next, bool snapshot)
         {
             var previous = currentStateNode;
             if (!snapshot && previous)
@@ -526,20 +526,13 @@ namespace PurrNet.StateMachine
 
                 // Exit can edit the list or reset this machine. Commit only if the same
                 // transition is still possible, using the destination's current slot.
-                if (!next || currentStateNode != previous)
+                if (currentStateNode != previous || !next.Resolve(_syncedStates))
                     return false;
-                if (index >= _syncedStates.Count || _syncedStates[index] != next)
-                {
-                    index = _syncedStates.IndexOf(next);
-                    if (index < 0) return false;
-                }
 
-                _previousStateId = _currentState.stateId;
-                _previousStateNode = previous;
+                _previous = _current;
             }
 
-            _currentState.stateId = index;
-            _currentStateNode = next;
+            _current = next;
             return true;
         }
 
@@ -610,14 +603,14 @@ namespace PurrNet.StateMachine
                 return;
             }
 
-            if (!TrySelectState(state, index, snapshot: false))
+            if (!TrySelectState(new StateSlot(state, index), snapshot: false))
                 return;
-            _currentState.data = hasData ? (object)data : null;
+            _stateData = hasData ? (object)data : null;
             var previous = previousStateNode;
             if (isServer)
-                RpcStateChange(_currentState, state, hasData, data);
+                RpcStateChange(currentState, state, hasData, data);
             else
-                RpcStateChange_Server(_currentState, state, hasData, data);
+                RpcStateChange_Server(currentState, state, hasData, data);
 
             if (state)
                 EnterState(previous, state, hasData, data);
@@ -647,7 +640,7 @@ namespace PurrNet.StateMachine
         /// </summary>
         /// <param name="force">Whether to skip the CanEnter and CanExit checks</param>
         public bool Next(bool force = false)
-            => _syncedStates.Count != 0 && SetState(_syncedStates[GetNextId(_currentState.stateId)], force);
+            => _syncedStates.Count != 0 && SetState(_syncedStates[GetNextId(_current.index)], force);
         
         /// <summary>
         /// Will continue to the next state in the states list until it finds a state that can be entered
@@ -660,7 +653,7 @@ namespace PurrNet.StateMachine
         /// Takes the state machine to the previous state in the states list
         /// </summary>
         public bool Previous(bool force = false)
-            => _syncedStates.Count != 0 && SetState(_syncedStates[GetPreviousId(_currentState.stateId)], force);
+            => _syncedStates.Count != 0 && SetState(_syncedStates[GetPreviousId(_current.index)], force);
         
         /// <summary>
         /// Will continue to the previous state in the states list until it finds a state that can be entered
@@ -688,7 +681,7 @@ namespace PurrNet.StateMachine
         private bool SetAdjacentState<T>(T data, bool force, bool forward)
         {
             if (_syncedStates.Count == 0) return false;
-            int current = _currentState.stateId;
+            int current = _current.index;
             var node = _syncedStates[forward ? GetNextId(current) : GetPreviousId(current)];
             if (node is StateNode<T> typed)
                 return SetState(typed, data, force);
@@ -703,7 +696,7 @@ namespace PurrNet.StateMachine
             var current = currentStateNode;
             if (current && !current.CanExit()) return false;
 
-            int start = _currentState.stateId;
+            int start = _current.index;
             int index = forward ? GetNextId(start) : GetPreviousId(start);
             for (int remaining = _syncedStates.Count; remaining > 0; --remaining)
             {

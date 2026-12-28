@@ -91,6 +91,56 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void BigDataProxySkipsUnavailableRetriesWithoutAdvancingTheOrderedCursor()
+        {
+            var state = new BigDataState();
+            try
+            {
+                Assert.IsTrue(state.TryStart(1f));
+                Assert.IsFalse(state.TryStart(2f));
+                Assert.IsTrue(state.TryStart(2.1f));
+                using var available = DisposableList<int>.Create();
+                available.Add(0);
+                available.Add(2);
+                using var requests = DisposableList<Size>.Create();
+                foreach (int index in new[] { 3, 2, 2, 9 }) requests.Add(index);
+                state.Request(requests, 4);
+                Assert.AreEqual(2, state.requestedParts.Count);
+                Assert.IsTrue(state.TryTakePart(4, available, out var retry));
+                Assert.AreEqual(2, retry);
+                Assert.IsFalse(state.TryTakePart(4, available, out _));
+                Assert.AreEqual(1, state.sentPartsCount);
+                available.Insert(1, 1);
+                Assert.IsTrue(state.TryTakePart(4, available, out var ordered));
+                Assert.AreEqual(1, ordered);
+                Assert.AreEqual(2, state.sentPartsCount);
+                Assert.AreEqual(3, state.requestedParts[0]);
+            }
+            finally { state.Release(); }
+        }
+
+        [Test]
+        public void BigDataProgressCanCancelTheFirstPartBeforeItsAcknowledgement()
+        {
+            var transfer = new SyncBigData(ownerAuth: true);
+            DisposableList<int> received = default;
+            int progress = 0;
+            transfer.onSyncStatusChanged += _ =>
+            {
+                ++progress;
+                received = BigDataField<BigDataReceiveState>(transfer, "_receivingState").confirmedParts;
+                transfer.OnPoolReset();
+            };
+            var head = new ByteData(new byte[768]);
+            Assert.IsFalse(transfer.HandleFirstPart(9u, head, 2, 769));
+            Assert.IsTrue(received.isDisposed);
+            Assert.AreEqual(0, transfer.compressedData.Count);
+            Assert.IsTrue(transfer.HandleFirstPart(10u, head, 2, 769));
+            Assert.AreEqual(1, progress);
+            transfer.OnPoolReset();
+        }
+
+        [Test]
         public void BigDataOnePartBudgetCannotSendASecondPart()
         {
             var transfer = BindBigData(new SyncBigData(maxKBPerSec: 3));

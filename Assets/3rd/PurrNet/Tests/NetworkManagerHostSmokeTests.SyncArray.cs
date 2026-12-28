@@ -2,7 +2,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Reflection;
 using NUnit.Framework;
 using PurrNet.Modules;
 using PurrNet.Packing;
@@ -18,8 +17,8 @@ namespace PurrNet.Tests
         // Move only the array's send clock. All assertions in one test execute
         // in the same frame, independent of machine speed and tick scheduling.
         private static void ArraySentAgo(SyncArray<int> items, float seconds) =>
-            typeof(SyncArray<int>).GetField("_lastSendTime", BindingFlags.Instance | BindingFlags.NonPublic)
-                .SetValue(items, Time.time - seconds);
+            PrivateRoleField<SyncDelivery<(SyncArrayOperation, int, int)>>(items, "_delivery")
+                .lastSendTime = Time.time - seconds;
 
         private static List<string> ArrayMessages(NetworkIdentity identity)
         {
@@ -252,9 +251,8 @@ namespace PurrNet.Tests
                 identity.TriggerOnObserversAdded(new[] { first, second }, false);
                 CollectionAssert.AreEqual(new[] { "clear", "set 0 7", "snapshot 7", "snapshot 7" },
                     ArrayMessages(identity));
-                var sent = typeof(SyncArray<int>).GetField("_lastSendTime",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                Assert.AreEqual(Time.time, sent.GetValue(a));
+                var delivery = PrivateRoleField<SyncDelivery<(SyncArrayOperation, int, int)>>(a, "_delivery");
+                Assert.AreEqual(Time.time, delivery.lastSendTime);
                 a[0] = 8;
                 a.OnTick();
                 Assert.IsEmpty(ArrayMessages(identity));

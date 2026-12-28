@@ -12,6 +12,8 @@ namespace PurrNet
 {
     internal struct BigDataState
     {
+        private const float FIRST_PART_RESEND_INTERVAL = 1f;
+        private const int MAX_PENDING_REQUESTS = 512;
         public PackedUInt id;
         public PlayerID player;
         public int sentPartsCount;
@@ -26,6 +28,51 @@ namespace PurrNet
             if (firstPartConfirmed) return;
             confirmedParts = DisposableList<int>.Create();
             confirmedParts.Add(0);
+        }
+
+        public bool TryStart(float now)
+        {
+            if (sentPartsCount != 0 && now - firstPartSentTime <= FIRST_PART_RESEND_INTERVAL)
+                return false;
+            firstPartSentTime = now;
+            sentPartsCount = 1;
+            return true;
+        }
+
+        public void Request(DisposableList<Size> parts, int total)
+        {
+            for (int i = 0; i < parts.Count; ++i)
+            {
+                int part = parts[i];
+                if ((uint)part >= (uint)total) continue;
+                if (requestedParts.isDisposed)
+                    requestedParts = DisposableList<int>.Create();
+                if (requestedParts.Count >= MAX_PENDING_REQUESTS) break;
+                if (!requestedParts.Contains(part))
+                    requestedParts.Add(part);
+            }
+        }
+
+        // A proxy may have a gap. Retransmissions of available parts share the ordered stream's budget.
+        public bool TryTakePart(int total, DisposableList<int> available, out int part)
+        {
+            part = sentPartsCount;
+            if (part < total && (available.isDisposed || available.list.BinarySearch(part) >= 0))
+            {
+                ++sentPartsCount;
+                return true;
+            }
+
+            if (requestedParts.isDisposed) return false;
+            for (int i = 0; i < requestedParts.Count; ++i)
+            {
+                part = requestedParts[i];
+                if (!available.isDisposed && available.list.BinarySearch(part) < 0) continue;
+                requestedParts.RemoveAt(i);
+                if (requestedParts.Count == 0) requestedParts.Dispose();
+                return true;
+            }
+            return false;
         }
 
         public void Release()
@@ -101,8 +148,6 @@ namespace PurrNet
         private byte[] _compressedData;
 
         private const int PART_SIZE = 768;
-        private const float FIRST_PART_RESEND_INTERVAL = 1f;
-        private const int MAX_PENDING_REQUESTS = 512;
         private const int DEFAULT_MAX_SIZE_MB = 512;
 
         private int _totalParts;
@@ -186,6 +231,7 @@ namespace PurrNet
 
         private void ClearPending()
         {
+            ++_pendingVersion;
             _partsCounter = 0;
             if (_pending == null) return;
             foreach (var state in _pending)
@@ -276,6 +322,7 @@ namespace PurrNet
                 if (state.player != player) continue;
                 state.Release();
                 _pending.RemoveAt(i);
+                ++_pendingVersion;
             }
         }
 
@@ -292,7 +339,7 @@ namespace PurrNet
                 for (var i = targets.Count - 1; i >= 0; i--)
                 {
                     var observer = targets[i];
-                    if (observer != localPlayer && (!_ownerAuth || observer != owner))
+                    if (observer != localPlayer && (!_ownerOnly || observer == owner) && (!_ownerAuth || observer != owner))
                         _pending.Add(new BigDataState { player = observer, id = _nextId });
                 }
             }
@@ -317,6 +364,8 @@ namespace PurrNet
         }
 
         private float _partsCounter;
+        [NonSerialized, DontPack] private int _pendingVersion;
+        [NonSerialized, DontPack] private bool _sending;
 
         public void OnTick(float delta)
         {
@@ -332,47 +381,32 @@ namespace PurrNet
                 }
             }
 
-            if (_pending == null || _pending.Count == 0)
+            if (_sending || _pending == null || _pending.Count == 0)
                 return;
 
             _partsCounter += partsPerSecond * delta;
-
-            if (_partsCounter < 1)
-                return;
-
-            for (int i = _pending.Count - 1; i >= 0; i--)
+            int budget = (int)_partsCounter;
+            if (budget <= 0) return;
+            _partsCounter -= budget;
+            int version = _pendingVersion;
+            _sending = true;
+            try
             {
-                var state = _pending[i];
-
-                if (!state.firstPartConfirmed)
-                {
-                    bool neverSent = state.sentPartsCount == 0;
-                    bool timedOut = Time.unscaledTime - state.firstPartSentTime > FIRST_PART_RESEND_INTERVAL;
-
-                    if (neverSent || timedOut)
-                    {
-                        SendDownloadStart(ref state);
-                        _pending[i] = state;
-                    }
-
-                    continue;
-                }
-
-                SendParts(ref state, (int)_partsCounter);
-                _pending[i] = state;
+                for (int i = _pending.Count - 1; i >= 0 && version == _pendingVersion; --i)
+                    SendParts(i, budget, version);
             }
-
-            _partsCounter = Mathf.Max(0, _partsCounter - (int)_partsCounter);
+            finally { _sending = false; }
         }
 
         private void RequestMissingParts()
         {
             var source = isServer && _ownerAuth ? owner : null;
+            var received = _receivingState.confirmedParts;
             int next = 0, index = 0;
-            for (int batch = 0; batch < 3 && next < _totalParts; batch++)
+            for (int batch = 0; batch < 3 && next < _totalParts && !received.isDisposed; batch++)
             {
                 using var parts = DisposableList<Size>.Create(100);
-                CollectMissingParts(_receivingState.confirmedParts, _totalParts, ref next, ref index, parts);
+                CollectMissingParts(received, _totalParts, ref next, ref index, parts);
                 if (parts.Count == 0) break;
                 if (source.HasValue)
                     RequestMissingParts(source.Value, parts);
@@ -420,72 +454,39 @@ namespace PurrNet
                     var state = _pending[i];
                     if (state.player != sender) continue;
 
-                    for (int p = 0; p < parts.Count; p++)
-                    {
-                        int part = parts[p];
-                        if ((uint)part >= (uint)_totalParts) continue;
-                        if (state.requestedParts.isDisposed)
-                            state.requestedParts = DisposableList<int>.Create();
-                        if (state.requestedParts.Count >= MAX_PENDING_REQUESTS) break;
-                        if (!state.requestedParts.Contains(part))
-                            state.requestedParts.Add(part);
-                    }
+                    state.Request(parts, _totalParts);
                     _pending[i] = state;
                     return;
                 }
             }
         }
 
-        private void SendParts(ref BigDataState state, int budget)
+        private void SendParts(int slot, int budget, int version)
         {
-            bool proxying = isServer && _syncStatus is { isDone: false, percent: > 0 } &&
-                            !_receivingState.confirmedParts.isDisposed;
-
-            // A gap stops the ordered stream. Retries after that gap can still use the remaining budget.
-            while (budget > 0 && state.sentPartsCount < _totalParts)
+            var state = _pending[slot];
+            if (!state.firstPartConfirmed)
             {
-                if (!TrySendPart(in state, state.sentPartsCount, proxying)) break;
-                ++state.sentPartsCount;
-                --budget;
-            }
-
-            if (budget == 0 || state.requestedParts.isDisposed) return;
-            for (int i = 0; i < state.requestedParts.Count && budget > 0; i++)
-            {
-                if (!TrySendPart(in state, state.requestedParts[i], proxying)) continue;
-                state.requestedParts.RemoveAt(i--);
-                --budget;
-            }
-            if (state.requestedParts.Count == 0)
-                state.requestedParts.Dispose();
-        }
-
-        private bool TrySendPart(in BigDataState state, int index, bool proxying)
-        {
-            if (proxying && _receivingState.confirmedParts.list.BinarySearch(index) < 0)
-                return false;
-
-            var part = GetDataPart(index);
-            if (state.player == PlayerID.Server)
-                SendPartToServer(state.id, part, index);
-            else
-                SendPartToTarget(state.player, state.id, part, index);
-            return true;
-        }
-
-        private void SendDownloadStart(ref BigDataState state)
-        {
-            if (_compressedData == null)
+                if (!state.TryStart(Time.unscaledTime)) return;
+                _pending[slot] = state;
+                if (isServer)
+                    SendFirstPart(state.player, state.id, GetDataPart(0), _totalParts, _compressedData.Length);
+                else
+                    SendFirstPartToServer(state.id, GetDataPart(0), _totalParts, _compressedData.Length);
                 return;
+            }
 
-            state.firstPartSentTime = Time.unscaledTime;
-
-            if (isServer)
-                 SendFirstPart(state.player, state.id, GetDataPart(0), _totalParts, _compressedData.Length);
-            else SendFirstPartToServer(state.id, GetDataPart(0), _totalParts, _compressedData.Length);
-
-            if (state.sentPartsCount == 0)
-                state.sentPartsCount = 1;
+            // Publish progress before the RPC. Callbacks may confirm, remove or replace the transfer.
+            while (budget-- > 0 && version == _pendingVersion)
+            {
+                state = _pending[slot];
+                var available = isServer ? _receivingState.confirmedParts : default;
+                if (!state.TryTakePart(_totalParts, available, out int index)) break;
+                _pending[slot] = state;
+                if (state.player == PlayerID.Server)
+                    SendPartToServer(state.id, GetDataPart(index), index);
+                else
+                    SendPartToTarget(state.player, state.id, GetDataPart(index), index);
+            }
         }
 
         [ServerRpc]
