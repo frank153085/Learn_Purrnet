@@ -1,63 +1,64 @@
-﻿#if UNITY_ANIMATION
+#if UNITY_ANIMATION
 using PurrNet.Packing;
 using UnityEngine;
 
 namespace PurrNet
 {
+    // Generated IDs. Append payloads to the NetAnimatorRPC field list below.
     public enum NetAnimatorAction : byte
     {
-        SetBool,
-        SetFloat,
-        SetInteger,
-        SetTrigger,
-        SetSpeed,
-        SetAnimatePhysics,
-        SetBodyPosition,
-        SetBodyRotation,
-        SetCullingMode,
-        SetFireEvents,
-        SetPlaybackTime,
-        SetRootPosition,
-        SetRootRotation,
-        SetStabilizeFeet,
-        SetUpdateMode,
-        SetApplyRootMotion,
-        SetFeetPivotActive,
-        SetKeepAnimatorStateOnDisable,
-        SetWriteDefaultValuesOnDisable,
-        SetLogWarnings,
-        SetLayersAffectMassCenter,
-        ResetTrigger,
-        Play_STATEHASH_LAYER_NORMALIZEDTIME,
-        Play_STATEHASH_LAYER,
-        PLAY_STATEHASH,
-        Rebind,
-        UpdateWithDelta,
-        CrossFade_5,
-        CrossFade_4,
-        CrossFade_3,
-        CrossFade_2,
-        MatchTarget,
-        InterruptMatchTarget,
-        SetLayerWeight,
-        WriteDefaultValues,
-        ApplyBuiltinRootMotion,
-        PlayInFixedTime,
-        SetBoneLocalRotation,
-        SetIKPosition,
-        SetIKRotation,
-        SetLookAtPosition,
-        SetLookAtWeight,
-        CrossFadeInFixedTime,
-        SetIKHintPosition,
-        SetIKPositionWeight,
-        SetIKRotationWeight,
-        SetIKHintPositionWeight,
-        SetRuntimeAnimatorController,
-        SetAvatar,
-        SetTarget,
-        StartPlayback,
-        StopPlayback
+        SetBool = 0,
+        SetFloat = 1,
+        SetInteger = 2,
+        SetTrigger = 3,
+        SetSpeed = 4,
+        SetAnimatePhysics = 5,
+        SetBodyPosition = 6,
+        SetBodyRotation = 7,
+        SetCullingMode = 8,
+        SetFireEvents = 9,
+        SetPlaybackTime = 10,
+        SetRootPosition = 11,
+        SetRootRotation = 12,
+        SetStabilizeFeet = 13,
+        SetUpdateMode = 14,
+        SetApplyRootMotion = 15,
+        SetFeetPivotActive = 16,
+        SetKeepAnimatorStateOnDisable = 17,
+        SetWriteDefaultValuesOnDisable = 18,
+        SetLogWarnings = 19,
+        SetLayersAffectMassCenter = 20,
+        ResetTrigger = 21,
+        Play_STATEHASH_LAYER_NORMALIZEDTIME = 22,
+        Play_STATEHASH_LAYER = 23,
+        PLAY_STATEHASH = 24,
+        Rebind = 25,
+        UpdateWithDelta = 26,
+        CrossFade_5 = 27,
+        CrossFade_4 = 28,
+        CrossFade_3 = 29,
+        CrossFade_2 = 30,
+        MatchTarget = 31,
+        InterruptMatchTarget = 32,
+        SetLayerWeight = 33,
+        WriteDefaultValues = 34,
+        ApplyBuiltinRootMotion = 35,
+        PlayInFixedTime = 36,
+        SetBoneLocalRotation = 37,
+        SetIKPosition = 38,
+        SetIKRotation = 39,
+        SetLookAtPosition = 40,
+        SetLookAtWeight = 41,
+        CrossFadeInFixedTime = 42,
+        SetIKHintPosition = 43,
+        SetIKPositionWeight = 44,
+        SetIKRotationWeight = 45,
+        SetIKHintPositionWeight = 46,
+        SetRuntimeAnimatorController = 47,
+        SetAvatar = 48,
+        SetTarget = 49,
+        StartPlayback = 50,
+        StopPlayback = 51,
     }
 
     internal static class AnimParamPacking
@@ -675,6 +676,8 @@ namespace PurrNet
     {
         internal NetAnimatorAction type;
 
+        // The declaration order below is the wire order. Append new payloads only.
+        // Run tools/PurrNet/GenerateAnimatorDispatch.ps1 -Write after an addition.
         internal SetBool _bool;
         internal SetFloat _float;
         internal SetInteger _integer;
@@ -728,66 +731,7 @@ namespace PurrNet
         private StartPlayback _startPlayback;
         private StopPlayback _stopPlayback;
 
-        public NetAnimatorRPC(SetRuntimeAnimatorController action) : this()
-        {
-            type = NetAnimatorAction.SetRuntimeAnimatorController;
-            _setRuntimeAnimatorController = action;
-        }
-
-        public NetAnimatorRPC(SetAvatar action) : this()
-        {
-            type = NetAnimatorAction.SetAvatar;
-            _setAvatar = action;
-        }
-
-        public NetAnimatorRPC(SetBoneLocalRotation action) : this()
-        {
-            type = NetAnimatorAction.SetBoneLocalRotation;
-            _setBoneLocalRotation = action;
-        }
-
-        public NetAnimatorRPC(SetIKHintPosition action) : this()
-        {
-            type = NetAnimatorAction.SetIKHintPosition;
-            _setIKHintPosition = action;
-        }
-
-        public NetAnimatorRPC(SetIKPositionWeight action) : this()
-        {
-            type = NetAnimatorAction.SetIKPositionWeight;
-            _setIKPositionWeight = action;
-        }
-
-        public NetAnimatorRPC(SetIKRotationWeight action) : this()
-        {
-            type = NetAnimatorAction.SetIKRotationWeight;
-            _setIKRotationWeight = action;
-        }
-
-        public NetAnimatorRPC(SetIKHintPositionWeight action) : this()
-        {
-            type = NetAnimatorAction.SetIKHintPositionWeight;
-            _setIKHintPositionWeight = action;
-        }
-
-        public NetAnimatorRPC(CrossFadeInFixedTime action) : this()
-        {
-            type = NetAnimatorAction.CrossFadeInFixedTime;
-            _crossFadeInFixedTime = action;
-        }
-
-        public NetAnimatorRPC(SetIKPosition action) : this()
-        {
-            type = NetAnimatorAction.SetIKPosition;
-            _setIKPosition = action;
-        }
-
-        public NetAnimatorRPC(SetIKRotation action) : this()
-        {
-            type = NetAnimatorAction.SetIKRotation;
-            _setIKRotation = action;
-        }
-
+        // Generated dispatch. Keep the explicit calls visible to Unity's packer discovery.
         public NetAnimatorRPC(SetBool action) : this()
         {
             type = NetAnimatorAction.SetBool;
@@ -810,12 +754,6 @@ namespace PurrNet
         {
             type = NetAnimatorAction.SetTrigger;
             _trigger = action;
-        }
-
-        public NetAnimatorRPC(ResetTrigger action) : this()
-        {
-            type = NetAnimatorAction.ResetTrigger;
-            _resetTrigger = action;
         }
 
         public NetAnimatorRPC(SetSpeed action) : this()
@@ -920,6 +858,12 @@ namespace PurrNet
             _layersAffectMassCenter = action;
         }
 
+        public NetAnimatorRPC(ResetTrigger action) : this()
+        {
+            type = NetAnimatorAction.ResetTrigger;
+            _resetTrigger = action;
+        }
+
         public NetAnimatorRPC(Play_STATEHASH_LAYER_NORMALIZEDTIME action) : this()
         {
             type = NetAnimatorAction.Play_STATEHASH_LAYER_NORMALIZEDTIME;
@@ -1010,6 +954,24 @@ namespace PurrNet
             _playInFixedTime = action;
         }
 
+        public NetAnimatorRPC(SetBoneLocalRotation action) : this()
+        {
+            type = NetAnimatorAction.SetBoneLocalRotation;
+            _setBoneLocalRotation = action;
+        }
+
+        public NetAnimatorRPC(SetIKPosition action) : this()
+        {
+            type = NetAnimatorAction.SetIKPosition;
+            _setIKPosition = action;
+        }
+
+        public NetAnimatorRPC(SetIKRotation action) : this()
+        {
+            type = NetAnimatorAction.SetIKRotation;
+            _setIKRotation = action;
+        }
+
         public NetAnimatorRPC(SetLookAtPosition action) : this()
         {
             type = NetAnimatorAction.SetLookAtPosition;
@@ -1020,6 +982,48 @@ namespace PurrNet
         {
             type = NetAnimatorAction.SetLookAtWeight;
             _setLookAtWeight = action;
+        }
+
+        public NetAnimatorRPC(CrossFadeInFixedTime action) : this()
+        {
+            type = NetAnimatorAction.CrossFadeInFixedTime;
+            _crossFadeInFixedTime = action;
+        }
+
+        public NetAnimatorRPC(SetIKHintPosition action) : this()
+        {
+            type = NetAnimatorAction.SetIKHintPosition;
+            _setIKHintPosition = action;
+        }
+
+        public NetAnimatorRPC(SetIKPositionWeight action) : this()
+        {
+            type = NetAnimatorAction.SetIKPositionWeight;
+            _setIKPositionWeight = action;
+        }
+
+        public NetAnimatorRPC(SetIKRotationWeight action) : this()
+        {
+            type = NetAnimatorAction.SetIKRotationWeight;
+            _setIKRotationWeight = action;
+        }
+
+        public NetAnimatorRPC(SetIKHintPositionWeight action) : this()
+        {
+            type = NetAnimatorAction.SetIKHintPositionWeight;
+            _setIKHintPositionWeight = action;
+        }
+
+        public NetAnimatorRPC(SetRuntimeAnimatorController action) : this()
+        {
+            type = NetAnimatorAction.SetRuntimeAnimatorController;
+            _setRuntimeAnimatorController = action;
+        }
+
+        public NetAnimatorRPC(SetAvatar action) : this()
+        {
+            type = NetAnimatorAction.SetAvatar;
+            _setAvatar = action;
         }
 
         public NetAnimatorRPC(SetTarget action) : this()
@@ -1092,8 +1096,7 @@ namespace PurrNet
                 case NetAnimatorAction.SetIKPositionWeight: _setIKPositionWeight.Apply(anim); break;
                 case NetAnimatorAction.SetIKRotationWeight: _setIKRotationWeight.Apply(anim); break;
                 case NetAnimatorAction.SetIKHintPositionWeight: _setIKHintPositionWeight.Apply(anim); break;
-                case NetAnimatorAction.SetRuntimeAnimatorController:
-                    _setRuntimeAnimatorController.Apply(anim); break;
+                case NetAnimatorAction.SetRuntimeAnimatorController: _setRuntimeAnimatorController.Apply(anim); break;
                 case NetAnimatorAction.SetAvatar: _setAvatar.Apply(anim); break;
                 case NetAnimatorAction.SetTarget: _setTarget.Apply(anim); break;
                 case NetAnimatorAction.StartPlayback: _startPlayback.Apply(anim); break;
@@ -1146,8 +1149,7 @@ namespace PurrNet
                     Packer<SetLayersAffectMassCenter>.Serialize(packer, ref _layersAffectMassCenter); break;
                 case NetAnimatorAction.ResetTrigger: Packer<ResetTrigger>.Serialize(packer, ref _resetTrigger); break;
                 case NetAnimatorAction.Play_STATEHASH_LAYER_NORMALIZEDTIME:
-                    Packer<Play_STATEHASH_LAYER_NORMALIZEDTIME>.Serialize(packer,
-                        ref _play_STATEHASH_LAYER_NORMALIZEDTIME); break;
+                    Packer<Play_STATEHASH_LAYER_NORMALIZEDTIME>.Serialize(packer, ref _play_STATEHASH_LAYER_NORMALIZEDTIME); break;
                 case NetAnimatorAction.Play_STATEHASH_LAYER:
                     Packer<Play_STATEHASH_LAYER>.Serialize(packer, ref _play_STATEHASH_LAYER); break;
                 case NetAnimatorAction.PLAY_STATEHASH:
@@ -1192,14 +1194,11 @@ namespace PurrNet
                     Packer<SetIKHintPositionWeight>.Serialize(packer, ref _setIKHintPositionWeight); break;
                 case NetAnimatorAction.SetRuntimeAnimatorController:
                     Packer<SetRuntimeAnimatorController>.Serialize(packer, ref _setRuntimeAnimatorController); break;
-                case NetAnimatorAction.SetAvatar:
-                    Packer<SetAvatar>.Serialize(packer, ref _setAvatar); break;
-                case NetAnimatorAction.SetTarget:
-                    Packer<SetTarget>.Serialize(packer, ref _setTarget); break;
+                case NetAnimatorAction.SetAvatar: Packer<SetAvatar>.Serialize(packer, ref _setAvatar); break;
+                case NetAnimatorAction.SetTarget: Packer<SetTarget>.Serialize(packer, ref _setTarget); break;
                 case NetAnimatorAction.StartPlayback:
                     Packer<StartPlayback>.Serialize(packer, ref _startPlayback); break;
-                case NetAnimatorAction.StopPlayback:
-                    Packer<StopPlayback>.Serialize(packer, ref _stopPlayback); break;
+                case NetAnimatorAction.StopPlayback: Packer<StopPlayback>.Serialize(packer, ref _stopPlayback); break;
                 default:
                     throw new System.NotImplementedException(type.ToString());
             }
