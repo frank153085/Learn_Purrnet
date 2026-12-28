@@ -335,6 +335,59 @@ namespace PurrNet.Tests
         }
 
         [UnityTest]
+        public IEnumerator RoleLifetimeDisconnectCannotRetireTheServerRestartedByItsListener()
+        {
+            manager.StartServer();
+            yield return WaitFor(manager, () => manager.isServer, "server started");
+            var original = manager.GetModule<TickManager>(true);
+            void Restart(ConnectionState state)
+            {
+                if (state != ConnectionState.Disconnected) return;
+                manager.onServerConnectionState -= Restart;
+                manager.StartServer();
+            }
+
+            manager.onServerConnectionState += Restart;
+            manager.StopServer();
+            Assert.IsTrue(manager.isServer);
+            var current = manager.GetModule<TickManager>(true);
+            Assert.AreNotSame(original, current);
+            uint tick = current.localTick;
+            yield return WaitFor(manager, () => current.localTick != tick, "restarted server tick");
+            Assert.AreSame(current, manager.GetModule<TickManager>(true));
+            Assert.IsTrue(manager.TryGetModule<HierarchyFactory>(true, out _));
+        }
+
+        [UnityTest]
+        public IEnumerator RoleLifetimeThrowingDisconnectListenerStillReleasesItsModules()
+        {
+            manager.StartServer();
+            yield return WaitFor(manager, () => manager.isServer, "server started");
+            var released = new RoleReleaseProbe();
+            RoleModules(true).AddModule(released);
+            void Fail(ConnectionState state)
+            {
+                if (state == ConnectionState.Disconnected)
+                    throw new InvalidOperationException("disconnect listener failed");
+            }
+
+            manager.onServerConnectionState += Fail;
+            try
+            {
+                var failure = Assert.Throws<InvalidOperationException>(manager.StopServer);
+                Assert.AreEqual("disconnect listener failed", failure.Message);
+            }
+            finally
+            {
+                manager.onServerConnectionState -= Fail;
+            }
+
+            yield return WaitForRoleShutdown();
+            CollectionAssert.AreEqual(new[] { true }, released.released);
+            Assert.IsFalse(manager.TryGetModule<TickManager>(true, out _));
+        }
+
+        [UnityTest]
         public IEnumerator RoleLifetimeStopDuringRegistrationCompletesStartupBeforeStoppingTransport()
         {
             var events = new List<string>();

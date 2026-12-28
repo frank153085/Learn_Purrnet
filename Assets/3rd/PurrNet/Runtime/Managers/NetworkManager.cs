@@ -1562,31 +1562,39 @@ namespace PurrNet
             if (IsProbeEvent(asServer))
                 return;
 
-            if (asServer)
+            var bindings = asServer ? _serverBindings : _clientBindings;
+            // A synchronous restart replaces this role's tick manager before the
+            // previous Disconnected callback returns. Only retire the original session.
+            var session = bindings.ticks;
+            try
             {
-                isServer = state == ConnectionState.Connected;
-                if (state == ConnectionState.Disconnected)
-                    isPromotedHost = false;
-                _serverBindings.modules.OnConnectionState(state, true);
-                onServerConnectionState?.Invoke(state);
-                onAnyServerConnectionState?.Invoke(state);
+                if (asServer)
+                {
+                    isServer = state == ConnectionState.Connected;
+                    if (state == ConnectionState.Disconnected)
+                        isPromotedHost = false;
+                    bindings.modules.OnConnectionState(state, true);
+                    onServerConnectionState?.Invoke(state);
+                    onAnyServerConnectionState?.Invoke(state);
+                }
+                else
+                {
+                    isClient = state == ConnectionState.Connected;
+                    bindings.modules.OnConnectionState(state, false);
+                    onClientConnectionState?.Invoke(state);
+                    onAnyClientConnectionState?.Invoke(state);
+                }
             }
-            else
+            finally
             {
-                isClient = state == ConnectionState.Connected;
-                _clientBindings.modules.OnConnectionState(state, false);
-                onClientConnectionState?.Invoke(state);
-                onAnyClientConnectionState?.Invoke(state);
-            }
+                if (state == ConnectionState.Disconnected && ReferenceEquals(session, bindings.ticks))
+                {
+                    if (!asServer)
+                        _telemetrySentClient = false;
 
-            if (state == ConnectionState.Disconnected)
-            {
-                if (!asServer)
-                    _telemetrySentClient = false;
-
-                // Listeners above may have requested preservation during the notification.
-                var bindings = asServer ? _serverBindings : _clientBindings;
-                bindings.OnDisconnected(_migration.preserveClient);
+                    // A listener may have reserved the client for migration.
+                    bindings.OnDisconnected(_migration.preserveClient);
+                }
             }
         }
 
