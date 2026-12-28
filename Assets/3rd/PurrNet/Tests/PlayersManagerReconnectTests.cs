@@ -13,7 +13,7 @@ using Object = UnityEngine.Object;
 
 namespace PurrNet.Tests
 {
-    public sealed class PlayersManagerReconnectTests
+    public sealed partial class PlayersManagerReconnectTests
     {
         private static readonly PlayerID Local = new(11, false);
         private static readonly PlayerID Peer = new(12, false);

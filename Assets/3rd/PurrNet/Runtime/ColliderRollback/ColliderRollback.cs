@@ -67,8 +67,11 @@ namespace PurrNet
             if (manager.TryGetModule<ColliderRollbackFactory>(asServer, out var factory) &&
                 factory.TryGetModule(sceneID, out var module))
             {
-                if (asServer)
-                    _moduleServer = module;
+                var previous = asServer ? _moduleServer : _moduleClient;
+                if (previous != null && previous != module)
+                    ReleaseModule(asServer);
+
+                if (asServer) _moduleServer = module;
                 else _moduleClient = module;
                 module.Register(this);
             }
@@ -84,17 +87,19 @@ namespace PurrNet
             if (manager.TryGetModule<ScenesModule>(asServer, out var scenesModule))
                 scenesModule.onSceneLoaded -= SceneLoaded;
 
-            if (_moduleServer != null)
-            {
-                _moduleServer.Unregister(this);
-                _moduleServer = null;
-            }
+            ReleaseModule(asServer);
+        }
 
-            if (_moduleClient != null)
-            {
-                _moduleClient.Unregister(this);
-                _moduleClient = null;
-            }
+        private void ReleaseModule(bool asServer)
+        {
+            // A host can share the same history across both roles. The last role
+            // to detach owns unregistration, including when a role changes scenes.
+            var released = asServer ? _moduleServer : _moduleClient;
+            if (asServer) _moduleServer = null;
+            else _moduleClient = null;
+
+            if (released != null && released != _moduleServer && released != _moduleClient)
+                released.Unregister(this);
         }
 
 #if UNITY_PHYSICS_3D

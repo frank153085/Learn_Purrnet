@@ -95,9 +95,17 @@ namespace PurrNet.Packing
         public BitPacker Pickle(LZ4Level level = LZ4Level.L00_FAST)
         {
             var packer = BitPackerPool.Get();
-            packer.EnsureBitsExist(_positionInBits);
-            PickleInto(packer, level);
-            return packer;
+            try
+            {
+                packer.EnsureBitsExist(_positionInBits);
+                PickleInto(packer, level);
+                return packer;
+            }
+            catch
+            {
+                packer.Dispose();
+                throw;
+            }
         }
 
         public void AdvanceBytes(int count)
@@ -291,9 +299,23 @@ namespace PurrNet.Packing
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void EnsureReadableBits(int positionInBits, int bits)
         {
-            if ((uint)bits > (uint)(_readEndInBits - positionInBits) ||
-                positionInBits < _readStartInBits || positionInBits > _readEndInBits)
+            CheckSourceRange(positionInBits, bits, _readEndInBits);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void CheckSourceRange(int origin, int bits, int end)
+        {
+            if (origin < _readStartInBits || origin > end || (uint)bits > (uint)(end - origin))
                 ThrowNotEnoughReadableBits(bits);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EnsureCopySource(int origin, int bits)
+        {
+            // A writer can still be filling the last byte or patching an earlier header.
+            // Checking its capacity would expose unwritten bytes from a previous rental.
+            int end = _isReading ? _readEndInBits : Math.Max(_readEndInBits, positionInBytes << 3);
+            CheckSourceRange(origin, bits, end);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -428,13 +450,22 @@ namespace PurrNet.Packing
             if (bits == 0)
                 return;
 
+            other.EnsureCopySource(bitOrigin, bits);
             EnsureBitsExist(bits);
-            other.EnsureBitsExist(bitOrigin, bits);
             CopyBitsFromValidatedSource(other, bitOrigin, bits);
         }
 
         private unsafe void CopyBitsFromValidatedSource(BitPacker other, int bitOrigin, int bits)
         {
+            // Different views can share an array. A rightward move must read
+            // the tail first, including partial bytes beyond an aligned copy.
+            if (ReferenceEquals(_buffer, other._buffer) && _positionInBits > bitOrigin &&
+                _positionInBits - bitOrigin < bits && ((_positionInBits | bitOrigin | bits) & 7) != 0)
+            {
+                CopyOverlappingBitsBackward(bitOrigin, bits);
+                return;
+            }
+
             if (((_positionInBits | bitOrigin) & 7) == 0)
             {
                 int fullBytes = bits >> 3;
@@ -468,6 +499,18 @@ namespace PurrNet.Packing
 
             if (bits != 0)
                 WriteBitsCore(other.PeekBitsAtWithoutChecks(bitOrigin, (byte)bits), (byte)bits);
+        }
+
+        private void CopyOverlappingBitsBackward(int origin, int bits)
+        {
+            for (int remaining = bits; remaining > 0;)
+            {
+                byte chunk = (byte)Math.Min(64, remaining);
+                remaining -= chunk;
+                ulong value = PeekBitsAtWithoutChecks(origin + remaining, chunk);
+                WriteBitsAtWithoutChecks(_positionInBits + remaining, value, chunk);
+            }
+            _positionInBits += bits;
         }
 
         private unsafe void CopyByteAlignedSourceToUnalignedDestination(BitPacker other, int sourceByteOrigin,
@@ -548,8 +591,8 @@ namespace PurrNet.Packing
 
         public void WriteBits(BitPacker packer, int bits)
         {
+            packer.EnsureCopySource(packer._positionInBits, bits);
             EnsureBitsExist(bits);
-            packer.EnsureBitsExist(bits);
 
             if (bits == 0)
                 return;
@@ -1021,6 +1064,21 @@ namespace PurrNet.Packing
         }
 
         public string ReadString(Encoding encoding)
+        {
+            int start = _positionInBits;
+            try
+            {
+                return ReadStringCore(encoding);
+            }
+            catch
+            {
+                // The header and payload are a single read, even for decoding errors.
+                _positionInBits = start;
+                throw;
+            }
+        }
+
+        private string ReadStringCore(Encoding encoding)
         {
             // Null flag
             if (!ReadBit())

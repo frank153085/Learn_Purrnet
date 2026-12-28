@@ -19,12 +19,12 @@ namespace PurrNet.Packing
 
         public Memory<byte> GetMemory(int sizeHint = 0)
         {
-            return packer.GetMemory(sizeHint);
+            return packer.GetMemory(sizeHint == 0 ? 1 : sizeHint);
         }
 
         public Span<byte> GetSpan(int sizeHint = 0)
         {
-            return packer.GetSpan(sizeHint);
+            return packer.GetSpan(sizeHint == 0 ? 1 : sizeHint);
         }
 
         public void Dispose()

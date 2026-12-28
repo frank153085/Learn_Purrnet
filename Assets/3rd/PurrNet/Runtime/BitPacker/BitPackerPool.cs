@@ -53,8 +53,16 @@ namespace PurrNet.Packing
             _instanceTmp ??= new BitPackerPool(WrapperFactory);
 
             var packer = _instanceTmp.Allocate();
-            packer.MakeWrapper(from);
-            return packer;
+            try
+            {
+                packer.MakeWrapper(from);
+                return packer;
+            }
+            catch
+            {
+                _instanceTmp.Delete(packer);
+                throw;
+            }
         }
     }
 }

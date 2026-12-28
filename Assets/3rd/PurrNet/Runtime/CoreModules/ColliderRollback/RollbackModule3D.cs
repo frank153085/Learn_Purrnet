@@ -621,10 +621,13 @@ namespace PurrNet.Modules
                     continue;
 
                 var trs = col.transform;
-                TransformRay(ray, state, trs, out var transformedRay);
-
-                if (col.Raycast(transformedRay, out var hit, maxDistance))
+                float distanceScale = TransformRay(ray, state, trs, out var transformedRay);
+                // Unity normalizes the transformed ray. Keep the query limit and
+                // reported distance in the same units as untracked world hits.
+                if (distanceScale > 0f && !float.IsInfinity(distanceScale) &&
+                    col.Raycast(transformedRay, out var hit, maxDistance * distanceScale))
                 {
+                    hit.distance /= distanceScale;
                     TransformHitBack(ref hit, state, trs);
                     hits[hitCount++] = hit;
                 }
@@ -688,24 +691,23 @@ namespace PurrNet.Modules
             dir = currentWorldMatrix.MultiplyVector(localDir);
         }
 
-        private static void TransformRay(Ray ray, Collider3DState state, Transform trs, out Ray rayCurrentWorld)
+        private static float TransformRay(Ray ray, Collider3DState state, Transform trs, out Ray rayCurrentWorld)
         {
             var invRotation = Quaternion.Inverse(state.rotation);
             var localOrigin = ToHistoricalLocalPoint(state, invRotation, ray.origin);
             var localDir = ToHistoricalLocalVector(state, invRotation, ray.direction);
 
             var currentWorldMatrix = trs.localToWorldMatrix;
-            rayCurrentWorld = new Ray(
-                currentWorldMatrix.MultiplyPoint3x4(localOrigin),
-                currentWorldMatrix.MultiplyVector(localDir)
-            );
+            Vector3 direction = currentWorldMatrix.MultiplyVector(localDir);
+            rayCurrentWorld = new Ray(currentWorldMatrix.MultiplyPoint3x4(localOrigin), direction);
+            return direction.magnitude;
         }
 
         private static void TransformHitBack(ref RaycastHit hit, Collider3DState state, Transform trs)
         {
             var toHistorical = Matrix4x4.TRS(state.position, state.rotation, state.scale) * trs.worldToLocalMatrix;
             hit.point = toHistorical.MultiplyPoint3x4(hit.point);
-            hit.normal = toHistorical.MultiplyVector(hit.normal);
+            hit.normal = toHistorical.inverse.transpose.MultiplyVector(hit.normal).normalized;
         }
     }
 }

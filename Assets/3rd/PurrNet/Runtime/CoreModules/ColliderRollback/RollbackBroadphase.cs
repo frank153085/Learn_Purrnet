@@ -29,6 +29,84 @@ namespace PurrNet.Modules
         }
     }
 
+    // Both dimensions use the same time buckets. Missing endpoints must reach
+    // the history lookup, which can interpolate across skipped ticks.
+    [DontPack]
+    internal sealed class RollbackBoundsHistory
+    {
+        private struct Chunk
+        {
+            internal ulong key;
+            internal byte ticks;
+            internal float radius;
+            internal Vector3 min;
+            internal Vector3 max;
+        }
+
+        private readonly Chunk[] _chunks;
+        private ulong _oldestTick;
+
+        public RollbackBoundsHistory(int maxEntries)
+        {
+            int length = Mathf.Max(2, maxEntries / (int)RollbackBroadphase.ChunkTicks + 2);
+            _chunks = new Chunk[length];
+        }
+
+        private static byte TickMask(ulong tick) => (byte)(1 << (int)(tick % RollbackBroadphase.ChunkTicks));
+
+        public void Record(ulong tick, ulong oldestTick, Vector3 pivot, float radius)
+        {
+            _oldestTick = oldestTick;
+            ulong key = tick / RollbackBroadphase.ChunkTicks;
+            ref var chunk = ref _chunks[(int)(key % (uint)_chunks.Length)];
+            if (chunk.ticks == 0 || chunk.key != key)
+            {
+                chunk.key = key;
+                chunk.ticks = TickMask(tick);
+                chunk.radius = radius;
+                chunk.min = chunk.max = pivot;
+                return;
+            }
+
+            chunk.ticks |= TickMask(tick);
+            // Shrinking the live body must not shrink a previous sample's bounds.
+            chunk.radius = Mathf.Max(chunk.radius, radius);
+            chunk.min = Vector3.Min(chunk.min, pivot);
+            chunk.max = Vector3.Max(chunk.max, pivot);
+        }
+
+        public bool TryGetBounds(double preciseTick, out Vector3 min, out Vector3 max, out float radius)
+        {
+            ulong tick = (ulong)preciseTick;
+            ulong key = tick / RollbackBroadphase.ChunkTicks;
+            ref readonly var a = ref _chunks[(int)(key % (uint)_chunks.Length)];
+            min = a.min;
+            max = a.max;
+            radius = a.radius;
+            // SimpleHistory evicts a prefix in batches. An old bucket can still
+            // mention a discarded pose while the nearest surviving pose differs.
+            if (tick < _oldestTick || a.key != key || (a.ticks & TickMask(tick)) == 0)
+                return false;
+            if (preciseTick == tick)
+                return true;
+
+            ulong next = tick + 1;
+            ulong nextKey = next / RollbackBroadphase.ChunkTicks;
+            ref readonly var b = ref _chunks[(int)(nextKey % (uint)_chunks.Length)];
+            if (b.key != nextKey || (b.ticks & TickMask(next)) == 0)
+                return false;
+
+            // The interpolated pivot can lie outside both individual boxes.
+            if (key != nextKey)
+            {
+                min = Vector3.Min(min, b.min);
+                max = Vector3.Max(max, b.max);
+                radius = Mathf.Max(radius, b.radius);
+            }
+            return true;
+        }
+    }
+
 #if UNITY_PHYSICS_3D
     internal sealed class TrackedBounds3D
     {
@@ -36,116 +114,34 @@ namespace PurrNet.Modules
         bool _hasRadius;
         Vector3 _lastScale;
 
-        readonly uint[] _chunkKeys;
-        readonly Vector3[] _chunkMin;
-        readonly Vector3[] _chunkMax;
+        readonly RollbackBoundsHistory _history;
 
-        public TrackedBounds3D(int maxEntries)
-        {
-            int ringLength = Mathf.Max(2, maxEntries / (int)RollbackBroadphase.ChunkTicks + 2);
-            _chunkKeys = new uint[ringLength];
-            _chunkMin = new Vector3[ringLength];
-            _chunkMax = new Vector3[ringLength];
+        public TrackedBounds3D(int maxEntries) => _history = new RollbackBoundsHistory(maxEntries);
 
-            for (var i = 0; i < ringLength; i++)
-                _chunkKeys[i] = uint.MaxValue;
-        }
-
-        public void Record(uint tick, Collider col, in Collider3DState state)
+        public void Record(ulong tick, ulong oldestTick, Collider col, in Collider3DState state)
         {
             if (state.enabled && (!_hasRadius || _lastScale != state.scale))
             {
                 var bounds = col.bounds;
-                _radius = bounds.extents.magnitude + (bounds.center - state.position).magnitude;
+                var extents = bounds.extents;
+                var offset = bounds.center - state.position;
+                _radius = extents.magnitude + offset.magnitude;
                 _lastScale = state.scale;
                 _hasRadius = true;
             }
-
-            uint chunk = tick / RollbackBroadphase.ChunkTicks;
-            int slot = (int)(chunk % (uint)_chunkKeys.Length);
-
-            if (_chunkKeys[slot] != chunk)
-            {
-                _chunkKeys[slot] = chunk;
-                _chunkMin[slot] = state.position;
-                _chunkMax[slot] = state.position;
-            }
-            else
-            {
-                _chunkMin[slot] = Vector3.Min(_chunkMin[slot], state.position);
-                _chunkMax[slot] = Vector3.Max(_chunkMax[slot], state.position);
-            }
-        }
-
-        bool TryGetChunk(uint chunk, out Vector3 min, out Vector3 max)
-        {
-            int slot = (int)(chunk % (uint)_chunkKeys.Length);
-            if (_chunkKeys[slot] != chunk)
-            {
-                min = default;
-                max = default;
-                return false;
-            }
-
-            min = _chunkMin[slot];
-            max = _chunkMax[slot];
-            return true;
+            _history.Record(tick, oldestTick, state.position, state.enabled ? _radius : float.PositiveInfinity);
         }
 
         public bool MayHitRay(double preciseTick, Ray ray, float maxDistance, float inflation)
         {
-            if (!_hasRadius)
-                return true;
-
-            float r = _radius + inflation;
-            uint tick = (uint)preciseTick;
-            uint chunkA = tick / RollbackBroadphase.ChunkTicks;
-            uint chunkB = (tick + 1) / RollbackBroadphase.ChunkTicks;
-            bool anyValid = false;
-
-            if (TryGetChunk(chunkA, out var min, out var max))
-            {
-                anyValid = true;
-                if (RayAabb(ray, maxDistance, min, max, r))
-                    return true;
-            }
-
-            if (chunkB != chunkA && TryGetChunk(chunkB, out min, out max))
-            {
-                anyValid = true;
-                if (RayAabb(ray, maxDistance, min, max, r))
-                    return true;
-            }
-
-            return !anyValid;
+            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+                   RayAabb(ray, maxDistance, min, max, radius + inflation);
         }
 
         public bool MayOverlap(double preciseTick, Vector3 origin, float inflation)
         {
-            if (!_hasRadius)
-                return true;
-
-            float r = _radius + inflation;
-            uint tick = (uint)preciseTick;
-            uint chunkA = tick / RollbackBroadphase.ChunkTicks;
-            uint chunkB = (tick + 1) / RollbackBroadphase.ChunkTicks;
-            bool anyValid = false;
-
-            if (TryGetChunk(chunkA, out var min, out var max))
-            {
-                anyValid = true;
-                if (PointAabb(origin, min, max, r))
-                    return true;
-            }
-
-            if (chunkB != chunkA && TryGetChunk(chunkB, out min, out max))
-            {
-                anyValid = true;
-                if (PointAabb(origin, min, max, r))
-                    return true;
-            }
-
-            return !anyValid;
+            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+                   PointAabb(origin, min, max, radius + inflation);
         }
 
         static bool RayAabb(Ray ray, float maxDistance, Vector3 min, Vector3 max, float r)
@@ -177,22 +173,11 @@ namespace PurrNet.Modules
         bool _hasRadius;
         Vector2 _lastScale;
 
-        readonly uint[] _chunkKeys;
-        readonly Vector2[] _chunkMin;
-        readonly Vector2[] _chunkMax;
+        readonly RollbackBoundsHistory _history;
 
-        public TrackedBounds2D(int maxEntries)
-        {
-            int ringLength = Mathf.Max(2, maxEntries / (int)RollbackBroadphase.ChunkTicks + 2);
-            _chunkKeys = new uint[ringLength];
-            _chunkMin = new Vector2[ringLength];
-            _chunkMax = new Vector2[ringLength];
+        public TrackedBounds2D(int maxEntries) => _history = new RollbackBoundsHistory(maxEntries);
 
-            for (var i = 0; i < ringLength; i++)
-                _chunkKeys[i] = uint.MaxValue;
-        }
-
-        public void Record(uint tick, Collider2D col, in Collider2DState state)
+        public void Record(ulong tick, ulong oldestTick, Collider2D col, in Collider2DState state)
         {
             if (state.enabled && (!_hasRadius || _lastScale != state.scale))
             {
@@ -203,92 +188,19 @@ namespace PurrNet.Modules
                 _lastScale = state.scale;
                 _hasRadius = true;
             }
-
-            uint chunk = tick / RollbackBroadphase.ChunkTicks;
-            int slot = (int)(chunk % (uint)_chunkKeys.Length);
-
-            if (_chunkKeys[slot] != chunk)
-            {
-                _chunkKeys[slot] = chunk;
-                _chunkMin[slot] = state.position;
-                _chunkMax[slot] = state.position;
-            }
-            else
-            {
-                _chunkMin[slot] = Vector2.Min(_chunkMin[slot], state.position);
-                _chunkMax[slot] = Vector2.Max(_chunkMax[slot], state.position);
-            }
-        }
-
-        bool TryGetChunk(uint chunk, out Vector2 min, out Vector2 max)
-        {
-            int slot = (int)(chunk % (uint)_chunkKeys.Length);
-            if (_chunkKeys[slot] != chunk)
-            {
-                min = default;
-                max = default;
-                return false;
-            }
-
-            min = _chunkMin[slot];
-            max = _chunkMax[slot];
-            return true;
+            _history.Record(tick, oldestTick, state.position, state.enabled ? _radius : float.PositiveInfinity);
         }
 
         public bool MayHitRay(double preciseTick, Ray2D ray, float maxDistance, float inflation)
         {
-            if (!_hasRadius)
-                return true;
-
-            float r = _radius + inflation;
-            uint tick = (uint)preciseTick;
-            uint chunkA = tick / RollbackBroadphase.ChunkTicks;
-            uint chunkB = (tick + 1) / RollbackBroadphase.ChunkTicks;
-            bool anyValid = false;
-
-            if (TryGetChunk(chunkA, out var min, out var max))
-            {
-                anyValid = true;
-                if (RayAabb(ray, maxDistance, min, max, r))
-                    return true;
-            }
-
-            if (chunkB != chunkA && TryGetChunk(chunkB, out min, out max))
-            {
-                anyValid = true;
-                if (RayAabb(ray, maxDistance, min, max, r))
-                    return true;
-            }
-
-            return !anyValid;
+            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+                   RayAabb(ray, maxDistance, min, max, radius + inflation);
         }
 
         public bool MayOverlap(double preciseTick, Vector2 origin, float inflation)
         {
-            if (!_hasRadius)
-                return true;
-
-            float r = _radius + inflation;
-            uint tick = (uint)preciseTick;
-            uint chunkA = tick / RollbackBroadphase.ChunkTicks;
-            uint chunkB = (tick + 1) / RollbackBroadphase.ChunkTicks;
-            bool anyValid = false;
-
-            if (TryGetChunk(chunkA, out var min, out var max))
-            {
-                anyValid = true;
-                if (PointAabb(origin, min, max, r))
-                    return true;
-            }
-
-            if (chunkB != chunkA && TryGetChunk(chunkB, out min, out max))
-            {
-                anyValid = true;
-                if (PointAabb(origin, min, max, r))
-                    return true;
-            }
-
-            return !anyValid;
+            return !_history.TryGetBounds(preciseTick, out var min, out var max, out var radius) ||
+                   PointAabb(origin, min, max, radius + inflation);
         }
 
         static bool RayAabb(Ray2D ray, float maxDistance, Vector2 min, Vector2 max, float r)

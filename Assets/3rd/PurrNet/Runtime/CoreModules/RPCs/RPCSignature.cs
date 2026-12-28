@@ -53,15 +53,23 @@ namespace PurrNet
         public DisposableList<PlayerID> GetTargets()
         {
             var players = DisposableList<PlayerID>.Create();
+            try
+            {
+                if (targetPlayer.HasValue)
+                    players.Add(targetPlayer.Value);
+                else if (targetPlayerList != null)
+                    players.AddRange(targetPlayerList);
+                else if (targetPlayerEnumerable != null)
+                    players.AddRange(targetPlayerEnumerable);
 
-            if (targetPlayer.HasValue)
-                players.Add(targetPlayer.Value);
-            else if (targetPlayerList != null)
-                players.AddRange(targetPlayerList);
-            else if (targetPlayerEnumerable != null)
-                players.AddRange(targetPlayerEnumerable);
-
-            return players;
+                return players;
+            }
+            catch
+            {
+                // The caller takes ownership only after the entire snapshot succeeds.
+                players.Dispose();
+                throw;
+            }
         }
 
         [UsedImplicitly]

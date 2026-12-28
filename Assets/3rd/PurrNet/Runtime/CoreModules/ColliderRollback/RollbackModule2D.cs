@@ -302,10 +302,13 @@ namespace PurrNet.Modules
                     continue;
 
                 var trs = col.transform;
-                TransformRay(ray, state, trs, out var rayCurrentWorld);
-
-                if (RaycastOnly(col, rayCurrentWorld, out var hit, maxDistance, contactFilter))
+                float distanceScale = TransformRay(ray, state, trs, out var rayCurrentWorld);
+                // Unity normalizes the transformed ray. Keep the query limit and
+                // reported distance in the same units as untracked world hits.
+                if (distanceScale > 0f && !float.IsInfinity(distanceScale) &&
+                    RaycastOnly(col, rayCurrentWorld, out var hit, maxDistance * distanceScale, contactFilter))
                 {
+                    hit.distance /= distanceScale;
                     TransformHitBack(ref hit, state, trs);
                     hits[hitCount++] = hit;
                 }
@@ -657,28 +660,27 @@ namespace PurrNet.Modules
             transformedOrigin = trs.localToWorldMatrix.MultiplyPoint3x4(local);
         }
 
-        private static void TransformRay(Ray2D ray, Collider2DState state, Transform trs, out Ray2D rayCurrentWorld)
+        private static float TransformRay(Ray2D ray, Collider2DState state, Transform trs, out Ray2D rayCurrentWorld)
         {
             var invRotation = Quaternion.Euler(0f, 0f, -state.rotation);
             var localOrigin = ToHistoricalLocalPoint(state, invRotation, ray.origin);
             var localDir = ToHistoricalLocalVector(state, invRotation, ray.direction);
 
             var currentWorldMatrix = trs.localToWorldMatrix;
-            rayCurrentWorld = new Ray2D(
-                currentWorldMatrix.MultiplyPoint3x4(localOrigin),
-                currentWorldMatrix.MultiplyVector(localDir)
-            );
+            Vector2 direction = currentWorldMatrix.MultiplyVector(localDir);
+            rayCurrentWorld = new Ray2D(currentWorldMatrix.MultiplyPoint3x4(localOrigin), direction);
+            return direction.magnitude;
         }
 
         private static void TransformHitBack(ref RaycastHit2D hit, Collider2DState state, Transform trs)
         {
             var toLocal = trs.worldToLocalMatrix;
             Vector3 localPoint = toLocal.MultiplyPoint3x4(hit.point);
-            Vector3 localNormal = toLocal.MultiplyVector(hit.normal);
+            Vector3 localNormal = trs.localToWorldMatrix.transpose.MultiplyVector(hit.normal);
 
             var rotation = Quaternion.Euler(0f, 0f, state.rotation);
             var scaledPoint = new Vector3(localPoint.x * state.scale.x, localPoint.y * state.scale.y, 0f);
-            var scaledNormal = new Vector3(localNormal.x * state.scale.x, localNormal.y * state.scale.y, 0f);
+            var scaledNormal = new Vector3(localNormal.x / state.scale.x, localNormal.y / state.scale.y, 0f);
 
             hit.point = (Vector2)(rotation * scaledPoint) + state.position;
 

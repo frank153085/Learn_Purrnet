@@ -53,7 +53,7 @@ namespace PurrNet.Modules
         [UsedImplicitly]
         public bool TryGetColliderState(double preciseTick, Collider2D collider, out Collider2DState state)
         {
-            if (_index2D.historyByCollider.TryGetValue(collider, out var history))
+            if (collider && _index2D.historyByCollider.TryGetValue(collider, out var history))
                 return Sample(history, preciseTick, out state);
 
             state = default;
@@ -62,73 +62,14 @@ namespace PurrNet.Modules
 
         static bool Sample(SimpleHistory<Collider2DState> history, double preciseTick, out Collider2DState state)
         {
-            uint tick = (uint)preciseTick;
-            float tickFraction = (float)(preciseTick - tick);
-
-            bool hasStateA = history.TryGet(tick, out var stateA);
-            bool hasStateB = history.TryGet(tick + 1, out var stateB);
-
-            if (hasStateA && hasStateB)
+            if (!TryGetBracket(history, preciseTick, out var before, out var after, out var fraction))
             {
-                state = stateA.Interpolate(stateB, tickFraction);
-                return true;
-            }
-
-            if (hasStateA && tickFraction == 0f)
-            {
-                state = stateA;
-                return true;
-            }
-
-            // One side of the bracket is missing: interpolate across the gap rather than snapping
-            // to whichever neighbour exists, which would shift the pose by up to a tick.
-            return SampleClosest(history, preciseTick, out state);
-        }
-
-        // Ticks skipped during hitch catch-up, or captured by hand only on some ticks, have no
-        // snapshot; reach for the nearest entries within MaxSampleGapTicks instead of silently
-        // making the collider unhittable.
-        static bool SampleClosest(SimpleHistory<Collider2DState> history, double preciseTick, out Collider2DState state)
-        {
-            state = default;
-
-            if (history.Count == 0)
+                state = default;
                 return false;
-
-            // An entry at the floor tick is the "before" side; otherwise the insertion index splits them.
-            bool found = history.Find((ulong)preciseTick, out var index);
-            int beforeIndex = found ? index : index - 1;
-            int afterIndex = found ? index + 1 : index;
-
-            bool hasBefore = beforeIndex >= 0;
-            bool hasAfter = afterIndex < history.Count;
-
-            ulong beforeTick = hasBefore ? history.GetEntryTick(beforeIndex) : 0;
-            ulong afterTick = hasAfter ? history.GetEntryTick(afterIndex) : 0;
-
-            double beforeGap = hasBefore ? preciseTick - beforeTick : double.MaxValue;
-            double afterGap = hasAfter ? afterTick - preciseTick : double.MaxValue;
-
-            if (beforeGap <= MaxSampleGapTicks && afterGap <= MaxSampleGapTicks)
-            {
-                float fraction = (float)((preciseTick - beforeTick) / (afterTick - beforeTick));
-                state = history[beforeIndex].Interpolate(history[afterIndex], fraction);
-                return true;
             }
 
-            if (beforeGap <= MaxSampleGapTicks && beforeGap <= afterGap)
-            {
-                state = history[beforeIndex];
-                return true;
-            }
-
-            if (afterGap <= MaxSampleGapTicks)
-            {
-                state = history[afterIndex];
-                return true;
-            }
-
-            return false;
+            state = before == after ? history[before] : history[before].Interpolate(history[after], fraction);
+            return true;
         }
 #endif
 
@@ -139,7 +80,7 @@ namespace PurrNet.Modules
         [UsedImplicitly]
         public bool TryGetColliderState(double preciseTick, Collider collider, out Collider3DState state)
         {
-            if (_index3D.historyByCollider.TryGetValue(collider, out var history))
+            if (collider && _index3D.historyByCollider.TryGetValue(collider, out var history))
                 return Sample(history, preciseTick, out state);
 
             state = default;
@@ -148,75 +89,52 @@ namespace PurrNet.Modules
 
         static bool Sample(SimpleHistory<Collider3DState> history, double preciseTick, out Collider3DState state)
         {
-            uint tick = (uint)preciseTick;
-            float tickFraction = (float)(preciseTick - tick);
-
-            bool hasStateA = history.TryGet(tick, out var stateA);
-            bool hasStateB = history.TryGet(tick + 1, out var stateB);
-
-            if (hasStateA && hasStateB)
+            if (!TryGetBracket(history, preciseTick, out var before, out var after, out var fraction))
             {
-                state = stateA.Interpolate(stateB, tickFraction);
-                return true;
-            }
-
-            if (hasStateA && tickFraction == 0f)
-            {
-                state = stateA;
-                return true;
-            }
-
-            // One side of the bracket is missing: interpolate across the gap rather than snapping
-            // to whichever neighbour exists, which would shift the pose by up to a tick.
-            return SampleClosest(history, preciseTick, out state);
-        }
-
-        // Ticks skipped during hitch catch-up, or captured by hand only on some ticks, have no
-        // snapshot; reach for the nearest entries within MaxSampleGapTicks instead of silently
-        // making the collider unhittable.
-        static bool SampleClosest(SimpleHistory<Collider3DState> history, double preciseTick, out Collider3DState state)
-        {
-            state = default;
-
-            if (history.Count == 0)
+                state = default;
                 return false;
-
-            // An entry at the floor tick is the "before" side; otherwise the insertion index splits them.
-            bool found = history.Find((ulong)preciseTick, out var index);
-            int beforeIndex = found ? index : index - 1;
-            int afterIndex = found ? index + 1 : index;
-
-            bool hasBefore = beforeIndex >= 0;
-            bool hasAfter = afterIndex < history.Count;
-
-            ulong beforeTick = hasBefore ? history.GetEntryTick(beforeIndex) : 0;
-            ulong afterTick = hasAfter ? history.GetEntryTick(afterIndex) : 0;
-
-            double beforeGap = hasBefore ? preciseTick - beforeTick : double.MaxValue;
-            double afterGap = hasAfter ? afterTick - preciseTick : double.MaxValue;
-
-            if (beforeGap <= MaxSampleGapTicks && afterGap <= MaxSampleGapTicks)
-            {
-                float fraction = (float)((preciseTick - beforeTick) / (afterTick - beforeTick));
-                state = history[beforeIndex].Interpolate(history[afterIndex], fraction);
-                return true;
             }
 
-            if (beforeGap <= MaxSampleGapTicks && beforeGap <= afterGap)
-            {
-                state = history[beforeIndex];
-                return true;
-            }
-
-            if (afterGap <= MaxSampleGapTicks)
-            {
-                state = history[afterIndex];
-                return true;
-            }
-
-            return false;
+            state = before == after ? history[before] : history[before].Interpolate(history[after], fraction);
+            return true;
         }
 #endif
+
+        // One ordered lookup covers exact samples, skipped ticks and manual captures.
+        // Keep the full tick width: Capture accepts ticks past uint.MaxValue.
+        private static bool TryGetBracket<T>(SimpleHistory<T> history, double tick,
+            out int before, out int after, out float fraction) where T : struct
+        {
+            before = after = 0;
+            fraction = 0;
+            if (history.Count == 0 || !(tick >= 0 && tick < (double)ulong.MaxValue))
+                return false;
+
+            ulong floor = (ulong)tick;
+            bool found = history.Find(floor, out int index);
+            if (found && tick == floor)
+            {
+                before = after = index;
+                return true;
+            }
+
+            before = found ? index : index - 1;
+            after = before + 1;
+            double left = before >= 0 ? tick - history.GetEntryTick(before) : double.PositiveInfinity;
+            double right = after < history.Count ? history.GetEntryTick(after) - tick : double.PositiveInfinity;
+            if (left > MaxSampleGapTicks)
+            {
+                before = after;
+                return right <= MaxSampleGapTicks;
+            }
+
+            if (right > MaxSampleGapTicks)
+                after = before;
+            else
+                fraction = (float)(left / (left + right));
+
+            return true;
+        }
 
 #if UNITY_PHYSICS_3D
         private static void SyncPhysicsTransforms3D() => Physics.SyncTransforms();
@@ -248,8 +166,9 @@ namespace PurrNet.Modules
                 }
 
                 var state = new Collider3DState(col);
-                _index3D.histories[i].Write(tick, state);
-                _index3D.bounds[i].Record(tick, col, state);
+                var history = _index3D.histories[i];
+                history.Write(tick, state);
+                _index3D.bounds[i].Record(tick, history.OldestTick, col, state);
             }
 #endif
 
@@ -265,8 +184,9 @@ namespace PurrNet.Modules
                 }
 
                 var state = new Collider2DState(col);
-                _index2D.histories[i].Write(tick, state);
-                _index2D.bounds[i].Record(tick, col, state);
+                var history = _index2D.histories[i];
+                history.Write(tick, state);
+                _index2D.bounds[i].Record(tick, history.OldestTick, col, state);
             }
 #endif
         }
@@ -287,7 +207,7 @@ namespace PurrNet.Modules
 
             var state = new Collider3DState(collider);
             history.Write(tick, state);
-            bounds.Record((uint)tick, collider, state);
+            bounds.Record(tick, history.OldestTick, collider, state);
             return true;
         }
 #endif
@@ -308,7 +228,7 @@ namespace PurrNet.Modules
 
             var state = new Collider2DState(collider);
             history.Write(tick, state);
-            bounds.Record((uint)tick, collider, state);
+            bounds.Record(tick, history.OldestTick, collider, state);
             return true;
         }
 #endif

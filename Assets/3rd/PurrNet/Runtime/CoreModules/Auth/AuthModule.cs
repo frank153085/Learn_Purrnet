@@ -8,13 +8,17 @@ using UnityEngine;
 
 namespace PurrNet.Modules
 {
-    internal struct WaitingConnectionAuth
+    // A connection id can be reused while user validation is still awaiting.
+    // An old continuation must never complete the next attempt for that id.
+    internal sealed class WaitingConnectionAuth
     {
         public Connection conn;
         public float addedTimeStamp;
+        public bool validating;
+        public bool active = true;
     }
 
-    internal struct PendingDenialAck
+    internal sealed class PendingDenialAck
     {
         public Connection conn;
         public float addedTimeStamp;
@@ -114,6 +118,7 @@ namespace PurrNet.Modules
 
         public void PromoteToServerModule()
         {
+            Disable(false);
             Enable(true);
         }
 
@@ -153,6 +158,10 @@ namespace PurrNet.Modules
 
             _broadcastModule.Unsubscribe<AuthenticationRequest>(OnNonAuthRequest);
             _broadcastModule.Unsubscribe<AuthenticationDenialAck>(OnDenialAck);
+            foreach (var waiting in _waitingConnections)
+                waiting.active = false;
+            _waitingConnections.Clear();
+            _pendingDenialAcks.Clear();
             _connectionData.Clear();
 
             if (!_authenticator)
@@ -186,6 +195,9 @@ namespace PurrNet.Modules
                 return;
             }
 
+            if (GetWaiting(conn) != null || IsDenialPending(conn))
+                return;
+
             _waitingConnections.Add(new WaitingConnectionAuth
             {
                 conn = conn,
@@ -210,9 +222,26 @@ namespace PurrNet.Modules
 
         private void OnAuthRequestData(Connection conn, AuthenticationRequestData data, bool asserver)
         {
-            if (!asserver)
+            if (!asserver || GetWaiting(conn) is not { validating: false })
                 return;
             SetConnectionData(conn, data.connectionData);
+        }
+
+        private WaitingConnectionAuth GetWaiting(Connection conn)
+        {
+            for (int i = _waitingConnections.Count - 1; i >= 0; --i)
+                if (_waitingConnections[i].conn == conn)
+                    return _waitingConnections[i];
+            return null;
+        }
+
+        internal WaitingConnectionAuth BeginValidation(Connection conn)
+        {
+            var waiting = GetWaiting(conn);
+            if (waiting == null || waiting.validating)
+                return null;
+            waiting.validating = true;
+            return waiting;
         }
 
         private void SetConnectionData(Connection conn, Dictionary<string, string> data)
@@ -225,10 +254,9 @@ namespace PurrNet.Modules
 
         private void OnNonAuthRequest(Connection conn, AuthenticationRequest data, bool asserver)
         {
-            if (!asserver)
+            if (!asserver || !RemoveFromWaitingList(conn))
                 return;
 
-            RemoveFromWaitingList(conn);
             SetConnectionData(conn, data.connectionData);
 
             if (_authenticator)
@@ -263,14 +291,12 @@ namespace PurrNet.Modules
 
         private void OnAuthenticationComplete(Connection conn, AuthenticationResponse response)
         {
-            if (!RemoveFromWaitingList(conn))
+            if (!RemoveFromWaitingList(conn, _authenticator.currentValidation))
                 return;
 
             if (!response.success)
             {
                 PurrLogger.LogError($"Authentication failed for conn `{conn}`");
-                // Idempotent: if the typed-denial path already queued a denial for this conn, this
-                // is a no-op; otherwise we ship an empty-reason AuthenticatorRejected.
                 DenyConnection(conn, DenialKind.AuthenticatorRejected, default);
                 return;
             }
@@ -280,24 +306,24 @@ namespace PurrNet.Modules
 
         private void OnAuthenticatorDeniedWithReason(Connection conn, ByteData? reason)
         {
-            DenyConnection(conn, DenialKind.AuthenticatorRejected, reason);
+            if (RemoveFromWaitingList(conn, _authenticator.currentValidation))
+                DenyConnection(conn, DenialKind.AuthenticatorRejected, reason);
         }
 
-        private bool RemoveFromWaitingList(Connection conn)
+        private bool RemoveFromWaitingList(Connection conn, WaitingConnectionAuth expected = null)
         {
-            bool removed = false;
-
             for (int i = _waitingConnections.Count - 1; i >= 0; i--)
             {
                 var waitingConnection = _waitingConnections[i];
-                if (waitingConnection.conn != conn)
+                if (waitingConnection.conn != conn || (expected != null && waitingConnection != expected))
                     continue;
 
+                waitingConnection.active = false;
                 _waitingConnections.RemoveAt(i);
-                removed = true;
+                return true;
             }
 
-            return removed;
+            return false;
         }
 
         private bool IsDenialPending(Connection conn)
@@ -317,7 +343,10 @@ namespace PurrNet.Modules
             if (IsDenialPending(conn))
                 return;
 
-            RemoveFromWaitingList(conn);
+            // Both the denial callback and a synchronous transport can disconnect
+            // or acknowledge immediately. Publish the pending entry before either.
+            var pending = new PendingDenialAck { conn = conn, addedTimeStamp = Time.time };
+            _pendingDenialAcks.Add(pending);
 
             try
             {
@@ -328,6 +357,8 @@ namespace PurrNet.Modules
                 PurrLogger.LogException(e);
             }
 
+            if (!_pendingDenialAcks.Contains(pending))
+                return;
             try
             {
                 // Wire format: zero-length ByteData stands in for "no reason payload"; the
@@ -341,15 +372,9 @@ namespace PurrNet.Modules
             catch (Exception e)
             {
                 PurrLogger.LogException(e);
-                _manager.CloseConnection(conn);
-                return;
+                if (_pendingDenialAcks.Remove(pending))
+                    _manager.CloseConnection(conn);
             }
-
-            _pendingDenialAcks.Add(new PendingDenialAck
-            {
-                conn = conn,
-                addedTimeStamp = Time.time
-            });
         }
 
         private void OnDenialAck(Connection conn, AuthenticationDenialAck _, bool asServer)
@@ -407,6 +432,7 @@ namespace PurrNet.Modules
 
             for (int i = _pendingDenialAcks.Count - 1; i >= 0; i--)
             {
+                if (i >= _pendingDenialAcks.Count) continue;
                 var pending = _pendingDenialAcks[i];
                 if (now - pending.addedTimeStamp <= ackTimeout)
                     continue;
@@ -417,12 +443,14 @@ namespace PurrNet.Modules
 
             for (int i = _waitingConnections.Count - 1; i >= 0; i--)
             {
+                if (i >= _waitingConnections.Count) continue;
                 var waitingConnection = _waitingConnections[i];
                 if (now - waitingConnection.addedTimeStamp <= ackTimeout)
                     continue;
 
-                PurrLogger.LogError($"Authentication failed for conn `{waitingConnection.conn}` (timed out)");
+                waitingConnection.active = false;
                 _waitingConnections.RemoveAt(i);
+                PurrLogger.LogError($"Authentication failed for conn `{waitingConnection.conn}` (timed out)");
                 DenyConnection(waitingConnection.conn, DenialKind.Timeout, default);
             }
         }

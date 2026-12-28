@@ -149,6 +149,28 @@ namespace PurrNet.Authentication
         /// </summary>
         public event Action<Connection, ByteData?> onAuthenticationDeniedWithReason;
 
+        // A denial handler can synchronously recycle the id before the public
+        // completion event fires. Keep both notifications tied to the same login.
+        internal WaitingConnectionAuth currentValidation { get; private set; }
+
+        private protected void ReportValidation(WaitingConnectionAuth attempt, AuthenticationResponse response,
+            ByteData? reason = null)
+        {
+            if (!attempt.active) return;
+            var previous = currentValidation;
+            currentValidation = attempt;
+            try
+            {
+                if (reason.HasValue)
+                    TriggerAuthenticationDeniedWithReason(attempt.conn, reason);
+                TrigerAuthenticationComplete(attempt.conn, response);
+            }
+            finally
+            {
+                currentValidation = previous;
+            }
+        }
+
         public abstract void Subscribe(INetworkManager manager, BroadcastModule broadcastModule, PlayersManager players);
 
         public abstract void Unsubscribe(INetworkManager manager, BroadcastModule broadcastModule, PlayersManager players);
@@ -156,6 +178,24 @@ namespace PurrNet.Authentication
         public abstract void SendClientPayload(BroadcastModule broadcastModule, CookiesModule cookies);
 
         protected abstract void UnAuthenticateClient(Connection conn);
+
+        private protected static T ReadPayload<T>(BitPacker packer, INetworkManager manager)
+        {
+            string version = default;
+            T payload = default;
+            Packer<string>.Read(packer, ref version);
+            Packer<T>.Read(packer, ref payload);
+
+            if (!NetworkManager.VerifyVersion(version))
+            {
+                var rules = manager?.networkRules;
+                string message = $"Client version mismatch. Client version: {version}, Server version: {NetworkManager.version}";
+                if (rules && rules.GetVersionMismatchBehaviour() == VersionMismatchBehaviour.Deny)
+                    throw new Exception(message);
+                PurrLogger.LogWarning(message);
+            }
+            return payload;
+        }
 
         /// <summary>
         /// Called on the client by <see cref="AuthModule"/> when a denial packet arrives. The default
@@ -245,36 +285,22 @@ namespace PurrNet.Authentication
 
         private async void OnPayload(Connection conn, AuthenticationRequestData data, bool asServer)
         {
+            var attempt = asServer ? _players.BeginValidation(conn) : null;
+            if (attempt == null) return;
+
             try
             {
                 using var packer = BitPackerPool.Get(data.payload);
-                T payload = default;
-                string clientVersion = default;
-                Packer<string>.Read(packer, ref clientVersion);
-                Packer<T>.Read(packer, ref payload);
-
-                if (!NetworkManager.VerifyVersion(clientVersion))
-                {
-                    var rules = _networkManager?.networkRules;
-                    var behaviour = rules
-                        ? rules.GetVersionMismatchBehaviour()
-                        : VersionMismatchBehaviour.Warning;
-
-                    if (behaviour == VersionMismatchBehaviour.Deny)
-                        throw new Exception($"Client version mismatch. Client version: {clientVersion}, Server version: {NetworkManager.version}");
-
-                    PurrLogger.LogWarning($"Client version mismatch. Client version: {clientVersion}, Server version: {NetworkManager.version}");
-                }
-
+                var payload = ReadPayload<T>(packer, _networkManager);
                 var result = await ValidateClientPayload(conn, payload);
                 if (result.cookie == null && data.cookie != null)
                     result.cookie = data.cookie;
-                TrigerAuthenticationComplete(conn, result);
+                ReportValidation(attempt, result);
             }
             catch (Exception e)
             {
                 Debug.LogException(e);
-                TrigerAuthenticationComplete(conn, false);
+                ReportValidation(attempt, false);
             }
         }
 
@@ -368,47 +394,35 @@ namespace PurrNet.Authentication
 
         private async void OnPayload(Connection conn, AuthenticationRequestData data, bool asServer)
         {
+            var attempt = asServer ? _players.BeginValidation(conn) : null;
+            if (attempt == null) return;
+
             try
             {
                 using var packer = BitPackerPool.Get(data.payload);
-                TRequest payload = default;
-                string clientVersion = default;
-                Packer<string>.Read(packer, ref clientVersion);
-                Packer<TRequest>.Read(packer, ref payload);
-
-                if (!NetworkManager.VerifyVersion(clientVersion))
-                {
-                    var rules = _networkManager?.networkRules;
-                    var behaviour = rules
-                        ? rules.GetVersionMismatchBehaviour()
-                        : VersionMismatchBehaviour.Warning;
-
-                    if (behaviour == VersionMismatchBehaviour.Deny)
-                        throw new Exception($"Client version mismatch. Client version: {clientVersion}, Server version: {NetworkManager.version}");
-
-                    PurrLogger.LogWarning($"Client version mismatch. Client version: {clientVersion}, Server version: {NetworkManager.version}");
-                }
-
+                var payload = ReadPayload<TRequest>(packer, _networkManager);
                 var result = await ValidateClientPayload(conn, payload);
-
-                if (!result.success)
-                {
-                    using var dpacker = BitPackerPool.Get();
-                    Packer<TDenial>.Write(dpacker, result.denialReason);
-                    TriggerAuthenticationDeniedWithReason(conn, dpacker.ToByteData());
-                }
+                if (!attempt.active) return;
 
                 var response = new AuthenticationResponse
                 {
                     success = result.success,
                     cookie = result.cookie ?? data.cookie
                 };
-                TrigerAuthenticationComplete(conn, response);
+                if (result.success)
+                {
+                    ReportValidation(attempt, response);
+                    return;
+                }
+
+                using var dpacker = BitPackerPool.Get();
+                Packer<TDenial>.Write(dpacker, result.denialReason);
+                ReportValidation(attempt, response, dpacker.ToByteData());
             }
             catch (Exception e)
             {
                 Debug.LogException(e);
-                TrigerAuthenticationComplete(conn, false);
+                ReportValidation(attempt, false);
             }
         }
 

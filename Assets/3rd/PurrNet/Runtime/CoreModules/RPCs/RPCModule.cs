@@ -43,33 +43,41 @@ namespace PurrNet.Modules
             _ownership = ownerships;
         }
 
-        private void ReceivedUnionBatchedRPC(PlayerID sender, UnionRPCHeader header, BitData content, bool asServer)
+        // The source lane belongs to this packet. Nested delivery can enter
+        // either lane before processing the remaining entries of this batch.
+        private void ReceivedUnionBatchedRPC(PlayerID sender, UnionRPCHeader header, BitData content, bool asServer) =>
+            DispatchEntry(sender, header, content, asServer, false);
+
+        private void ReceivedImmediateBatchedRPC(PlayerID sender, UnionRPCHeader header, BitData content, bool asServer) =>
+            DispatchEntry(sender, header, content, asServer, true);
+
+        private void DispatchEntry(PlayerID sender, UnionRPCHeader header, BitData content, bool asServer, bool immediate)
         {
             try
             {
                 if (header.moduleRpc.HasValue)
                 {
-                    ReceiveChildRPC(sender, new ChildRPCPacket
+                    DispatchChildRPC(sender, new ChildRPCPacket
                     {
                         header = header.ToModuleHeader(),
                         data = content
-                    }, asServer);
+                    }, asServer, immediate);
                 }
                 else if (header.identityRpc.HasValue)
                 {
-                    ReceiveRPC(sender, new RPCPacket
+                    DispatchIdentityRPC(sender, new RPCPacket
                     {
                         header = header.ToIdentityHeader(),
                         data = content
-                    }, asServer);
+                    }, asServer, immediate);
                 }
                 else
                 {
-                    ReceiveStaticRPC(sender, new StaticRPCPacket
+                    DispatchStaticRPC(sender, new StaticRPCPacket
                     {
                         header = header.ToStaticHeader(),
                         data = content
-                    }, asServer);
+                    }, asServer, immediate);
                 }
             }
             catch (Exception e)
@@ -104,7 +112,7 @@ namespace PurrNet.Modules
             _hierarchyModule.onIdentityRemoved += OnIdentityRemoved;
 
             var regular = new RPCBatch(_playersManager, ReceivedUnionBatchedRPC);
-            var immediate = new RPCBatch(_playersManager, ReceivedUnionBatchedRPC,
+            var immediate = new RPCBatch(_playersManager, ReceivedImmediateBatchedRPC,
                 subscribeToReceives: false, sendAsImmediate: true);
             immediate.onImmediateAutoFlush = MarkImmediateContentPending;
             _dispatch.Bind(regular, immediate);
@@ -152,6 +160,7 @@ namespace PurrNet.Modules
             _hierarchyModule.onIdentityRemoved -= OnIdentityRemoved;
 
             _dispatch.Dispose();
+            _replay.Clear();
         }
 
         private void OnObserverAdded(PlayerID player, SceneID scene, NetworkID id)
@@ -607,32 +616,28 @@ namespace PurrNet.Modules
             if (_manager && _manager.isServer)
                 _manager.BeforeServerRpc();
 
-            if (!signature.bufferLast)
-                return false;
-
-            _bufferRPCMarker.Begin();
-            return true;
+            return signature.bufferLast;
         }
 
         private void AppendToBufferedRPCs(StaticRPCPacket packet, RPCSignature signature)
         {
             if (!BeginBuffering(signature)) return;
+            using var marker = _bufferRPCMarker.Auto();
             _replay.Append(packet, signature);
-            _bufferRPCMarker.End();
         }
 
         public void AppendToBufferedRPCs(ChildRPCPacket packet, RPCSignature signature)
         {
             if (!BeginBuffering(signature)) return;
+            using var marker = _bufferRPCMarker.Auto();
             _replay.Append(packet, signature);
-            _bufferRPCMarker.End();
         }
 
         public void AppendToBufferedRPCs(RPCPacket packet, RPCSignature signature)
         {
             if (!BeginBuffering(signature)) return;
+            using var marker = _bufferRPCMarker.Auto();
             _replay.Append(packet, signature);
-            _bufferRPCMarker.End();
         }
 
         [UsedByIL]
@@ -705,7 +710,10 @@ namespace PurrNet.Modules
         }
 
 
-        void ReceiveStaticRPC(PlayerID player, StaticRPCPacket data, bool asServer)
+        void ReceiveStaticRPC(PlayerID player, StaticRPCPacket data, bool asServer) =>
+            DispatchStaticRPC(player, data, asServer, false);
+
+        private void DispatchStaticRPC(PlayerID player, StaticRPCPacket data, bool asServer, bool immediate)
         {
             if (asServer)
                 data.header.senderId = player; // prevent client forged senderId
@@ -722,7 +730,7 @@ namespace PurrNet.Modules
                 manager = _manager,
                 sender = asServer ? player : data.header.senderId,
                 asServer = asServer,
-                receivedImmediate = _dispatch.receivingImmediate
+                receivedImmediate = immediate
             };
 
             if (rpcHandlerPtr != null)
@@ -750,7 +758,10 @@ namespace PurrNet.Modules
             else PurrLogger.LogError($"Can't find RPC handler for id {data.header.rpcId} on '{type.Name}'.");
         }
 
-        void ReceiveChildRPC(PlayerID player, ChildRPCPacket packet, bool asServer)
+        void ReceiveChildRPC(PlayerID player, ChildRPCPacket packet, bool asServer) =>
+            DispatchChildRPC(player, packet, asServer, false);
+
+        private void DispatchChildRPC(PlayerID player, ChildRPCPacket packet, bool asServer, bool immediate)
         {
             if (asServer)
                 packet.header.senderId = player; // prevent client forged senderId
@@ -760,7 +771,7 @@ namespace PurrNet.Modules
                 manager = _manager,
                 sender = asServer ? player : packet.header.senderId,
                 asServer = asServer,
-                receivedImmediate = _dispatch.receivingImmediate
+                receivedImmediate = immediate
             };
 
             if (_hierarchyModule.TryGetIdentity(packet.header.sceneId, packet.header.networkId, out var identity) && identity)
@@ -879,7 +890,10 @@ namespace PurrNet.Modules
             }
         }
 
-        void ReceiveRPC(PlayerID player, RPCPacket packet, bool asServer)
+        void ReceiveRPC(PlayerID player, RPCPacket packet, bool asServer) =>
+            DispatchIdentityRPC(player, packet, asServer, false);
+
+        private void DispatchIdentityRPC(PlayerID player, RPCPacket packet, bool asServer, bool immediate)
         {
             if (asServer)
                 packet.header.senderId = player; // prevent client forged senderId
@@ -889,7 +903,7 @@ namespace PurrNet.Modules
                 manager = _manager,
                 sender = asServer ? player : packet.header.senderId,
                 asServer = asServer,
-                receivedImmediate = _dispatch.receivingImmediate
+                receivedImmediate = immediate
             };
 
             if (_hierarchyModule.TryGetIdentity(packet.header.sceneId, packet.header.networkId, out var identity) && identity)

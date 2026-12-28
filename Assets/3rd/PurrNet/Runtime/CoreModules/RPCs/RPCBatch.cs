@@ -151,6 +151,9 @@ namespace PurrNet.Modules
         private readonly BatchIndexMap _batchIndexMap;
         private int _batchCount = 0;
         private ulong _nextStateVersion;
+        // Unlike a flush, a clear interrupts any delivery already on the stack.
+        private uint _clearVersion;
+        private bool _disposed;
         private CachedRPCEntry _entryCacheA;
         private CachedRPCEntry _entryCacheB;
         private SharedGroups _groups = new(InitialBatchCapacity);
@@ -212,12 +215,15 @@ namespace PurrNet.Modules
                         return true;
                 }
 
-                return _groups.hasPending;
+                // A solo entry can reset its encoder before its local copy is delivered.
+                return _local.hasPending || _groups.hasPending;
             }
         }
 
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
 #if UNITY_INCLUDE_TESTS
             if (_playersManager != null)
             {
@@ -764,7 +770,8 @@ namespace PurrNet.Modules
 
         internal unsafe void ProcessReceivedBatch(PlayerID player, Size count, BitData data, bool asServer)
         {
-            _batchReceivedMarker.Begin();
+            using var marker = _batchReceivedMarker.Auto();
+            uint version = _clearVersion;
 
             UnionRPCHeader lastHeader = default;
             Size lastLen = default;
@@ -786,11 +793,11 @@ namespace PurrNet.Modules
                     var bitData = new BitData(packer, pos, len);
                     _onRPCReceived.Invoke(player, lastHeader, bitData, asServer);
 
+                    if (version != _clearVersion)
+                        break;
                     packer.SetBitPosition(pos + len);
                 }
             }
-
-            _batchReceivedMarker.End();
         }
 
         public unsafe void Queue(DisposableList<PlayerID> targets, UnionRPCHeader header, BitData content, Channel channel,
@@ -983,6 +990,7 @@ namespace PurrNet.Modules
 
         public void Clear()
         {
+            ++_clearVersion;
             _groups.Clear(_batches);
 
             for (int i = 0; i < _batchCount; i++)

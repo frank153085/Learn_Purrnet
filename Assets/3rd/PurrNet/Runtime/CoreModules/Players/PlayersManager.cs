@@ -766,6 +766,8 @@ namespace PurrNet.Modules
             catch (Exception e) { PurrLogger.LogException(e); }
         }
 
+        internal WaitingConnectionAuth BeginValidation(Connection conn) => _authModule.BeginValidation(conn);
+
         public void OnConnected(Connection conn, bool asServer)
         {
             if (asServer)

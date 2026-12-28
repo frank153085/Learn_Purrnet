@@ -19,6 +19,8 @@ namespace PurrNet.Modules
             private List<LocalBatch> _delivering;
             private bool _inProgress;
 
+            public bool hasPending => _pending.Count > 0;
+
             public static LocalDeliveryQueue Create() => new LocalDeliveryQueue
             {
                 _pending = new List<LocalBatch>(),
@@ -52,6 +54,7 @@ namespace PurrNet.Modules
                 {
                     while (_pending.Count > 0)
                     {
+                        uint version = owner._clearVersion;
                         _delivering.AddRange(_pending);
                         _pending.Clear();
 
@@ -60,7 +63,10 @@ namespace PurrNet.Modules
                             var local = _delivering[i];
                             try
                             {
-                                owner.deliverLocally?.Invoke(local.count, local.payload, owner._sendAsImmediate);
+                                // The current callback can change sessions and flush new work.
+                                // Retire the rest of the old snapshot, still releasing every copy.
+                                if (version == owner._clearVersion)
+                                    owner.deliverLocally?.Invoke(local.count, local.payload, owner._sendAsImmediate);
                             }
                             catch (Exception e)
                             {

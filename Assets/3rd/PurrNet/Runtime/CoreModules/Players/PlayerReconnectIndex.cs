@@ -113,6 +113,11 @@ namespace PurrNet.Modules
 
         private void RememberCookieHash(PlayerID playerId, string hash)
         {
+            // A returning peer can receive a replacement cookie during a transfer.
+            // Retire the old reverse mapping before publishing the new pair.
+            ForgetCookieHash(playerId);
+            if (_cookieHashToPlayerId.TryGetValue(hash, out var previous))
+                _playerIdToCookieHash.Remove(previous);
             _playerIdToCookieHash[playerId] = hash;
             _cookieHashToPlayerId[hash] = playerId;
         }

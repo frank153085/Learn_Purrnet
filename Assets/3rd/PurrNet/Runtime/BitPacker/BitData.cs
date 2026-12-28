@@ -39,8 +39,16 @@ namespace PurrNet.Packing
             if (bitLength.value == 0 || packer == null)
                 return default;
             var newpacker = BitPackerPool.Get();
-            newpacker.WriteBitDataWithoutConsumingIt(this);
-            return new BitData(newpacker);
+            try
+            {
+                newpacker.WriteBitDataWithoutConsumingIt(this);
+                return new BitData(newpacker);
+            }
+            catch
+            {
+                newpacker.Dispose();
+                throw;
+            }
         }
 
         public bool Equals(BitData other)

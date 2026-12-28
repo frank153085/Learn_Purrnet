@@ -47,6 +47,21 @@ namespace PurrNet.Modules
             _children.RemoveScene(scene);
         }
 
+        public void Clear()
+        {
+            _instances.Clear();
+            _children.Clear();
+            Release(_staticOrder);
+            _staticKeys.Clear();
+        }
+
+        private static void Release<T>(List<RPC_DATA_BASE<T>> calls)
+        {
+            for (int i = 0; i < calls.Count; i++)
+                calls[i].stream.Dispose();
+            calls.Clear();
+        }
+
         public void Append(in RPCPacket packet, in RPCSignature signature)
             => _instances.Append(new RPC_ID(packet, Target(signature)), packet.header, packet.data, signature);
 
@@ -151,11 +166,16 @@ namespace PurrNet.Modules
                     return;
 
                 for (int i = 0; i < calls.Count; i++)
-                {
-                    var call = calls[i];
-                    call.stream.Dispose();
-                    _keys.Remove(call.rpcid);
-                }
+                    _keys.Remove(calls[i].rpcid);
+                Release(calls);
+            }
+
+            public void Clear()
+            {
+                foreach (var calls in _buckets.Values)
+                    Release(calls);
+                _buckets.Clear();
+                _keys.Clear();
             }
 
             public void RemoveScene(SceneID scene)

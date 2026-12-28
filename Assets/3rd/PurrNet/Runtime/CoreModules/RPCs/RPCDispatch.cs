@@ -11,7 +11,6 @@ namespace PurrNet.Modules
         public RPCBatch regular { get; private set; }
         private RPCBatch _immediate;
         private bool _pendingSend;
-        public bool receivingImmediate { get; private set; }
 
         public bool hasPending =>
             (regular != null && regular.hasPending) || (_immediate != null && _immediate.hasPending);
@@ -32,18 +31,8 @@ namespace PurrNet.Modules
         public RPCBatch Select(Channel channel, bool immediate) =>
             immediate && channel == Channel.Unreliable ? _immediate : regular;
 
-        public void ReceiveImmediate(PlayerID player, ImmediateRPCBatchPacket packet, bool asServer)
-        {
-            receivingImmediate = true;
-            try
-            {
-                _immediate.ProcessReceivedBatch(player, packet.count, packet.data, asServer);
-            }
-            finally
-            {
-                receivingImmediate = false;
-            }
-        }
+        public void ReceiveImmediate(PlayerID player, ImmediateRPCBatchPacket packet, bool asServer) =>
+            _immediate.ProcessReceivedBatch(player, packet.count, packet.data, asServer);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Flush()

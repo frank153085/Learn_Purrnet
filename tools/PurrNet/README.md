@@ -71,6 +71,20 @@ $probe = './tools/PurrNet/Udp/Run-UdpProbe.ps1'
 
 独立 UDP 验证沿用上一节的构建和五组组合，使用新的输出目录。探针的乱序场景作用于已生成对象。生成前的乱序、回绕和最终插值位置另见 [NetworkTransformDeferredPoseTests.cs](../../Assets/3rd/PurrNet/Tests/NetworkTransformDeferredPoseTests.cs) 和[阶段 3 第一批验收](../../doc/purrnet-phase3-rpc.md)。
 
+### 阶段 3、4、5 的并行回归
+
+以 3.01～3.03 的完整结果为上次通过记录，核对 RPC 分派、重连、切片和碰撞回滚。保留两轮专项及独立 UDP 验收，见[本批报告](../../doc/purrnet-phase345.md)。
+
+```powershell
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination obj/cross/tests -Stage Fixed `
+    -PreviousResults obj/purr-phase3/final-rpc -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/cross/game -Baseline obj/purr-phase0/game
+& ./tools/PurrNet/Protocol/Compare-PackerRegistration.ps1 -Baseline obj/purr-phase0/game `
+    -Candidate obj/cross/game -Destination obj/cross/registration
+```
+
+最后一条命令使用 Unity 随附的 Mono.Cecil，要求两份协议工程仍保留 `Project/Library/ScriptAssemblies`。它比较 PurrNet 和 Arena 等程序集中的注册入口与优先级、直接绑定和生成的读写方法签名，忽略记录排列，保留重复项。它不比较方法体行为、注册执行先后或发布版裁剪结果。缺失或新增记录均会报错，差异写在 `diff.csv`。
+
 ## 0.02、0.04　协议与游戏构建
 
 ```powershell
