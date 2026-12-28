@@ -8,11 +8,12 @@ namespace PurrNet.Modules
         // Incoming requests can precede their identity. Outgoing per-player updates
         // have different flush rules and never enter this queue.
         [DontPack]
-        private readonly struct PendingOwnershipQueue
+        private sealed class PendingOwnershipQueue
         {
             private const int ClientLimit = 1024;
             private const float TimeoutSeconds = 5f;
             private readonly List<Request> _requests;
+            private int _next = -1;
 
             // OwnershipChange owns a pooled list. Only retain this identity's values.
             private struct Request
@@ -46,33 +47,78 @@ namespace PurrNet.Modules
                 });
             }
 
-            public void Remove(SceneID scene, NetworkID id)
+            public void Clear()
             {
-                for (int i = 0; i < _requests.Count; ++i)
+                _requests.Clear();
+                if (_next >= 0)
+                    _next = 0;
+            }
+
+            public void Remove(SceneID scene, NetworkID? id = null)
+            {
+                for (int i = _requests.Count - 1; i >= 0; --i)
                 {
                     var request = _requests[i];
-                    if (request.scene == scene && request.change.identity == id)
-                        _requests.RemoveAt(i--);
+                    if (request.scene == scene && (!id.HasValue || request.change.identity == id.Value))
+                        RemoveAt(i);
                 }
+            }
+
+            public void RemoveClient(PlayerID player, SceneID? scene)
+            {
+                for (int i = _requests.Count - 1; i >= 0; --i)
+                {
+                    var request = _requests[i];
+                    if (request.fromClient && request.actor == player && (!scene.HasValue || request.scene == scene.Value))
+                        RemoveAt(i);
+                }
+            }
+
+            // A callback may remove a still unresolved identity earlier in the list.
+            // Keep the next unread entry aligned even in that case.
+            private void RemoveAt(int index)
+            {
+                _requests.RemoveAt(index);
+                if (index < _next)
+                    --_next;
             }
 
             public void Process(GlobalOwnershipModule owner)
             {
-                for (int i = 0; i < _requests.Count; ++i)
+                if (_next >= 0 || _requests.Count == 0)
+                    return;
+
+                _next = 0;
+                try
                 {
-                    var request = _requests[i];
+                    ProcessAvailable(owner);
+                }
+                finally
+                {
+                    _next = -1;
+                }
+            }
+
+            private void ProcessAvailable(GlobalOwnershipModule owner)
+            {
+                while (_next < _requests.Count)
+                {
+                    var request = _requests[_next];
                     if (Time.time - request.timeAdded > TimeoutSeconds)
                     {
-                        _requests.RemoveAt(i--);
+                        RemoveAt(_next);
                         continue;
                     }
 
                     if (!owner._hierarchy.TryGetIdentity(request.scene, request.change.identity, out _))
+                    {
+                        ++_next;
                         continue;
+                    }
 
                     // Remove before callbacks. They can cancel later entries or append
                     // new work that must remain eligible during this same pass.
-                    _requests.RemoveAt(i--);
+                    RemoveAt(_next);
                     var change = new OwnershipChange
                     {
                         sceneId = request.scene,

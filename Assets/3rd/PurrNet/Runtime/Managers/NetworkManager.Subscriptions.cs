@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using PurrNet.Transports;
 using UnityEngine;
 
 namespace PurrNet
@@ -16,43 +15,56 @@ namespace PurrNet
             private readonly Dictionary<Type, IBroadcastHandlers> _client = new();
             private bool _serverRegistered;
             private bool _clientRegistered;
-            private bool _started;
+            private int _dispatchDepth;
+            private readonly HashSet<(RegisterEventsDelegate callback, bool asServer)> _starting = new();
 
             public void Register(NetworkManager manager, RegisterEventsDelegate subscribe, RegisterEventsDelegate unsubscribe)
             {
-                if (subscribe != null)
-                {
-                    // Snapshot both roles before the first callback can stop the other one.
-                    bool server = manager.serverState == ConnectionState.Connected;
-                    bool client = manager.clientState == ConnectionState.Connected;
-                    _onStart.Add(subscribe);
-                    if (server) subscribe(manager, true);
-                    if (client) subscribe(manager, false);
-                }
-
+                // A live subscribe callback may immediately unregister its pair.
                 if (unsubscribe != null)
                     _onStop.Add(unsubscribe);
+
+                if (subscribe != null)
+                {
+                    _onStart.Add(subscribe);
+                    if (_serverRegistered) InvokeStart(subscribe, manager, true);
+                    if (_clientRegistered && _onStart.Contains(subscribe)) InvokeStart(subscribe, manager, false);
+                }
+            }
+
+            private void InvokeStart(RegisterEventsDelegate callback, NetworkManager manager, bool asServer)
+            {
+                // Re-registering from inside this callback only affects future starts.
+                var key = (callback, asServer);
+                if (!_starting.Add(key)) return;
+                try { callback(manager, asServer); }
+                finally { _starting.Remove(key); }
             }
 
             public void Unregister(RegisterEventsDelegate subscribe, RegisterEventsDelegate unsubscribe)
             {
-                if (subscribe != null) _onStart.Remove(subscribe);
-                if (unsubscribe != null) _onStop.Remove(unsubscribe);
+                if (subscribe != null) Remove(_onStart, subscribe);
+                if (unsubscribe != null) Remove(_onStop, unsubscribe);
+            }
+
+            private void Remove(List<RegisterEventsDelegate> callbacks, RegisterEventsDelegate callback)
+            {
+                int index = callbacks.IndexOf(callback);
+                if (index < 0) return;
+                // Preserve every active iterator's indices, including a nested shutdown.
+                if (_dispatchDepth == 0) callbacks.RemoveAt(index);
+                else callbacks[index] = null;
             }
 
             public void Start(NetworkManager manager, bool asServer)
             {
+                if (asServer ? _serverRegistered : _clientRegistered)
+                    return;
+                bool firstRole = !_serverRegistered && !_clientRegistered;
                 if (asServer) _serverRegistered = true;
                 else _clientRegistered = true;
 
-                if (!_started)
-                {
-                    _started = true;
-                    manager.onNetworkStartedSimple?.Invoke(manager);
-                }
-
-                manager.onNetworkStarted?.Invoke(manager, asServer);
-                Dispatch(_onStart, manager, asServer);
+                Dispatch(manager, asServer, true, firstRole);
             }
 
             public void Stop(NetworkManager manager, bool asServer)
@@ -62,35 +74,47 @@ namespace PurrNet
 
                 if (asServer) _serverRegistered = false;
                 else _clientRegistered = false;
-                NotifyShutdown(manager, asServer);
+
+                Dispatch(manager, asServer, false, !_serverRegistered && !_clientRegistered);
             }
 
-            // Module cleanup also sends this notification, independently of the transport's Stop call.
-            // Only the simple event is shared by both roles.
-            public void NotifyShutdown(NetworkManager manager, bool asServer)
+            private void Dispatch(NetworkManager manager, bool asServer, bool starting, bool notifySimple)
             {
-                if (_started)
+                var callbacks = starting ? _onStart : _onStop;
+                int count = callbacks.Count;
+                ++_dispatchDepth;
+                try
                 {
-                    _started = false;
-                    manager.onNetworkShutdownSimple?.Invoke(manager);
-                }
-
-                manager.onNetworkShutdown?.Invoke(manager, asServer);
-                Dispatch(_onStop, manager, asServer);
-            }
-
-            private static void Dispatch(List<RegisterEventsDelegate> callbacks, NetworkManager manager, bool asServer)
-            {
-                // Registration changes made by a callback take effect during this same dispatch.
-                for (var i = 0; i < callbacks.Count; i++)
-                {
-                    try
+                    if (starting)
                     {
-                        callbacks[i](manager, asServer);
+                        if (notifySimple) manager.onNetworkStartedSimple?.Invoke(manager);
+                        manager.onNetworkStarted?.Invoke(manager, asServer);
                     }
-                    catch (Exception e)
+                    else
                     {
-                        Debug.LogException(e);
+                        if (notifySimple) manager.onNetworkShutdownSimple?.Invoke(manager);
+                        manager.onNetworkShutdown?.Invoke(manager, asServer);
+                    }
+
+                    // Newly registered listeners already caught up in Register.
+                    for (var i = 0; i < count; i++)
+                    {
+                        var callback = callbacks[i];
+                        if (callback == null) continue;
+                        try
+                        {
+                            if (starting) InvokeStart(callback, manager, asServer);
+                            else callback(manager, asServer);
+                        }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                }
+                finally
+                {
+                    if (--_dispatchDepth == 0)
+                    {
+                        _onStart.RemoveAll(static callback => callback == null);
+                        _onStop.RemoveAll(static callback => callback == null);
                     }
                 }
             }

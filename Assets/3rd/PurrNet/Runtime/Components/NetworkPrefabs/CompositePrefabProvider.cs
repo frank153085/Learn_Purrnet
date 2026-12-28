@@ -19,7 +19,6 @@ namespace PurrNet
     {
         private readonly List<IPrefabProvider> _providers = new();
         private readonly List<int> _offsets = new();
-        private readonly List<int> _counts = new();
 
         // Only ids are kept here. The providers own the prefabs and can load or release them at any
         // time, so a copy of their PrefabData would go stale and keep a released prefab reachable.
@@ -83,7 +82,6 @@ namespace PurrNet
             _locations.Clear();
             _idByPrefabInstance.Clear();
             _offsets.Clear();
-            _counts.Clear();
 
             int offset = 0;
 
@@ -96,6 +94,9 @@ namespace PurrNet
 
                 foreach (var data in provider.allPrefabs)
                 {
+                    // Offsetting the invalid sentinel (-1) would steal the previous provider's last ID.
+                    if (!data.prefabId.isValid)
+                        continue;
                     int localId = (int)data.prefabId;
                     _locations[localId + offset] = (i, localId);
 
@@ -103,9 +104,7 @@ namespace PurrNet
                         localMax = localId;
                 }
 
-                int count = localMax + 1;
-                _counts.Add(count);
-                offset += count;
+                offset += localMax + 1;
             }
         }
 
@@ -131,7 +130,8 @@ namespace PurrNet
 
         public bool NeedsLoad(int prefabId)
         {
-            return TryGetPrefabData(prefabId, out var data) && data.prefab == null;
+            return TryGetProvider(prefabId, out int index, out int localId) &&
+                   _providers[index] is IAsyncPrefabProvider provider && provider.NeedsLoad(localId);
         }
 
         public async Task<PrefabData> LoadPrefabAsync(int prefabId)
@@ -156,7 +156,15 @@ namespace PurrNet
             try
             {
                 var loaded = await asyncProvider.LoadPrefabAsync(localId);
-                return loaded.prefab == null ? default : ToUnified(providerIndex, loaded);
+                // Refresh can shift the provider's offset while the load is in flight.
+                // Never return a different unified ID to a pending spawn.
+                if (!loaded.prefab || (int)loaded.prefabId != localId ||
+                    !TryGetProvider(prefabId, out int current, out int currentLocal) ||
+                    current != providerIndex || currentLocal != localId)
+                    return default;
+
+                loaded.prefabId = prefabId;
+                return loaded;
             }
             catch (Exception e)
             {
@@ -198,7 +206,8 @@ namespace PurrNet
 
             for (int i = 0; i < _providers.Count; i++)
             {
-                if (!_providers[i].TryGetPrefabData(prefab, out var local) || local.prefab == null)
+                if (!_providers[i].TryGetPrefabData(prefab, out var local) || !local.prefabId.isValid ||
+                    local.prefab == null)
                     continue;
 
                 prefabData = ToUnified(i, local);
@@ -247,7 +256,8 @@ namespace PurrNet
                 if (_providers[i] is not IPersistentPrefabProvider persistentProvider)
                     continue;
 
-                if (!persistentProvider.TryGetPrefabDataByPersistentId(persistentId, out var localData))
+                if (!persistentProvider.TryGetPrefabDataByPersistentId(persistentId, out var localData) ||
+                    !localData.prefabId.isValid)
                     continue;
 
                 prefabData = ToUnified(i, localData);

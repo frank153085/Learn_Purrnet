@@ -110,24 +110,34 @@ namespace PurrNet
         {
             _index.Clear();
 
-            if (_bakedAssets.Count == 0 &&
-                (assets.Count > 0 || linkedNetworkAssets is { Count: > 0 }))
+            if (_bakedIds.Count != _bakedAssets.Count || (_bakedAssets.Count == 0 &&
+                (assets.Count > 0 || linkedNetworkAssets is { Count: > 0 })))
             {
                 Refresh();
                 return;
             }
 
+            // Older bakes have integer IDs but no GUID column. Recover GUIDs by
+            // object, without compacting sparse IDs or changing scene offsets.
+            Dictionary<Object, string> legacyGuids = null;
+            if (_bakedPersistentIds.Count < _bakedAssets.Count)
+            {
+                legacyGuids = new Dictionary<Object, string>();
+                foreach (var entry in CollectSourceAssets())
+                    legacyGuids.TryAdd(entry.asset, entry.guid);
+            }
+
             for (int i = 0; i < _bakedAssets.Count; i++)
             {
                 var obj = _bakedAssets[i];
-                int id = _bakedIds[i];
-                string persistentId = i < _bakedPersistentIds.Count ? _bakedPersistentIds[i] : null;
                 if (!obj) continue;
-
-                _index.RegisterBaked(id, obj, persistentId);
+                string persistentId = i < _bakedPersistentIds.Count
+                    ? _bakedPersistentIds[i]
+                    : legacyGuids.GetValueOrDefault(obj);
+                _index.RegisterBaked(_bakedIds[i], obj, persistentId);
             }
 
-            if (IsBakeStale() || _bakedPersistentIds.Count != _bakedAssets.Count)
+            if (IsBakeStale())
                 Refresh();
         }
 
@@ -176,11 +186,7 @@ namespace PurrNet
             _bakedAssets.Clear();
             _bakedPersistentIds.Clear();
 
-            var visited = new HashSet<NetworkAssets>();
-            var seenObjectIds = new HashSet<ObjectId>();
-            var buffer = new List<(Object asset, string guid)>();
-
-            Collect(this);
+            var buffer = CollectSourceAssets();
 
             for (int i = 0; i < buffer.Count; i++)
             {
@@ -196,7 +202,15 @@ namespace PurrNet
             if (!Application.isPlaying)
                 UnityEditor.EditorUtility.SetDirty(this);
 #endif
-            return;
+        }
+
+        private List<(Object asset, string guid)> CollectSourceAssets()
+        {
+            var visited = new HashSet<NetworkAssets>();
+            var seenObjectIds = new HashSet<ObjectId>();
+            var buffer = new List<(Object asset, string guid)>();
+            Collect(this);
+            return buffer;
 
             void Collect(NetworkAssets na)
             {

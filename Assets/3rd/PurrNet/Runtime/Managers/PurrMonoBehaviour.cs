@@ -13,19 +13,24 @@ namespace PurrNet
 
         public virtual void OnEnable()
         {
-            NetworkManager.main.RegisterEvents(InternalSubscribe, InternalUnsubscribe);
+            if (_networkManager || !NetworkManager.main) return;
+            _networkManager = NetworkManager.main;
+            _networkManager.RegisterEvents(InternalSubscribe, InternalUnsubscribe);
         }
 
         public virtual void OnDisable()
         {
-            if (_isSubscribedClient) InternalUnsubscribe(_networkManager, false);
-            if (_isSubscribedServer) InternalUnsubscribe(_networkManager, true);
-            NetworkManager.main.UnregisterEvents(InternalSubscribe, InternalUnsubscribe);
+            var owner = _networkManager;
+            if (ReferenceEquals(owner, null)) return;
+            owner.UnregisterEvents(InternalSubscribe, InternalUnsubscribe);
+            InternalUnsubscribe(owner, false);
+            InternalUnsubscribe(owner, true);
+            _networkManager = null;
         }
 
         private void InternalSubscribe(NetworkManager manager, bool asServer)
         {
-            _networkManager = manager;
+            if (asServer ? _isSubscribedServer : _isSubscribedClient) return;
 
             if (asServer)
                 _isSubscribedServer = true;
@@ -35,6 +40,7 @@ namespace PurrNet
 
         private void InternalUnsubscribe(NetworkManager manager, bool asServer)
         {
+            if (!(asServer ? _isSubscribedServer : _isSubscribedClient)) return;
             if (asServer)
                 _isSubscribedServer = false;
             else _isSubscribedClient = false;

@@ -67,26 +67,38 @@ namespace PurrNet.Modules
 
             for (var i = _pendingAddressableOperations.Count - 1; i >= 0; i--)
             {
+                if (i >= _pendingAddressableOperations.Count)
+                    continue;
+
                 var op = _pendingAddressableOperations[i];
+
+                if (!op.handle.IsValid())
+                {
+                    _pendingAddressableOperations.RemoveAt(i);
+                    _registry.ForgetPendingAction(op.idToAssign);
+                    continue;
+                }
 
                 if (!op.handle.IsDone)
                     continue;
 
+                _pendingAddressableOperations.RemoveAt(i);
                 if (op.handle.Status == AsyncOperationStatus.Succeeded)
                 {
                     var scene = op.handle.Result.Scene;
                     _registry.MarkAction(op.idToAssign);
-                    AddScene(scene, op.settings, op.idToAssign);
                     RegisterAddressableSceneHandle(op.idToAssign, op.guid, op.handle);
-                    
-                    onAddressableSceneLoaded?.Invoke(op.idToAssign, op.guid, _asServer);
+                    AddScene(scene, op.settings, op.idToAssign);
+                    if (_registry.TryGetState(op.idToAssign, out var current) && current.scene == scene)
+                        onAddressableSceneLoaded?.Invoke(op.idToAssign, op.guid, _asServer);
                 }
                 else
                 {
+                    _registry.ForgetPendingAction(op.idToAssign);
                     PurrLogger.LogError($"Addressable scene load failed: {op.handle.OperationException}");
+                    if (op.ownsHandle)
+                        ReleaseAddressableSceneHandle(op.handle);
                 }
-
-                _pendingAddressableOperations.RemoveAt(i);
             }
         }
 
@@ -371,10 +383,10 @@ namespace PurrNet.Modules
                     continue;
                 }
 
-                if (operation.handle.IsValid())
-                    Addressables.UnloadSceneAsync(operation.handle, UnloadSceneOptions.None);
-
                 _pendingAddressableOperations.RemoveAt(i);
+                _registry.ForgetPendingAction(operation.idToAssign);
+                if (operation.ownsHandle)
+                    ReleaseAddressableSceneHandle(operation.handle);
             }
 
             var ids = new List<SceneID>(_addressableSceneIdToGuid.Keys);

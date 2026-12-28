@@ -134,6 +134,7 @@ namespace PurrNet.Modules
         private readonly int _maxTicksPerFrame;
 
         private readonly BroadcastModule _broadcaster;
+        private bool _subscribed;
 
         public TickManager(int tickRate, INetworkManager nm, BroadcastModule broadcaster, bool asServer,
             int maxTicksPerFrame = defaultMaxTicksPerFrame)
@@ -159,6 +160,12 @@ namespace PurrNet.Modules
 
         public void Enable(bool asServer)
         {
+            if (_subscribed && _asServer == asServer)
+                return;
+            if (_subscribed)
+                Disable(_asServer);
+
+            _asServer = asServer;
             _broadcaster.RegisterImmediateType<TickManagerRequestLocalTick>();
             _broadcaster.RegisterImmediateType<TickManagerResponseLocalTick>();
 
@@ -166,10 +173,14 @@ namespace PurrNet.Modules
                 _broadcaster.Subscribe<TickManagerRequestLocalTick>(OnClientRequestedPing);
             else
                 _broadcaster.Subscribe<TickManagerResponseLocalTick>(OnServerRespondedPing);
+            _subscribed = true;
         }
 
         public void Disable(bool asServer)
         {
+            if (!_subscribed || _asServer != asServer)
+                return;
+            _subscribed = false;
             if (asServer)
                 _broadcaster.Unsubscribe<TickManagerRequestLocalTick>(OnClientRequestedPing);
             else
@@ -179,12 +190,7 @@ namespace PurrNet.Modules
             _broadcaster.UnregisterImmediateType<TickManagerResponseLocalTick>();
         }
 
-        public void PromoteToServerModule()
-        {
-            Disable(false);
-            _asServer = true;
-            Enable(true);
-        }
+        public void PromoteToServerModule() => Enable(true);
 
         public void PostPromoteToServerModule() { }
 

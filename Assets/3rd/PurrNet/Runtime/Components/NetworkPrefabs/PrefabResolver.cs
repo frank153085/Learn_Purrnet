@@ -178,8 +178,8 @@ namespace PurrNet
         /// </summary>
         public bool NeedsLoad(PrefabID id)
         {
-            return !id.scope.HasValue && provider is IAsyncPrefabProvider &&
-                   TryGetPrefabData(id, out var prefabData) && !prefabData.prefab;
+            return !id.scope.HasValue && id.isValid &&
+                   provider is IAsyncPrefabProvider asyncProvider && asyncProvider.NeedsLoad((int)id);
         }
 
         public async Task<PrefabData> LoadPrefabAsync(PrefabID id)

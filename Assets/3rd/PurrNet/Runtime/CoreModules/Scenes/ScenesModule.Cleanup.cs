@@ -112,13 +112,14 @@ namespace PurrNet.Modules
 
             private void Begin(NetworkRules rules)
             {
-                if (rules.SceneCleanupModeOnDisconnect() == SceneCleanupMode.All)
+                if (rules && rules.SceneCleanupModeOnDisconnect() == SceneCleanupMode.All)
                 {
                     if (manager.originalSceneBuildIndex == -1)
                     {
                         PurrLogger.LogError("Unable to load original scene on cleanup because its index is invalid",
                             filePath: SceneLogSource);
-                        _stage = Stage.Skip;
+                        Finish();
+                        return;
                     }
                     else _stage = Stage.LoadOriginalSingle;
                 }
@@ -187,7 +188,7 @@ namespace PurrNet.Modules
 #endif
                         _pendingUnloads.Add(SceneManager.UnloadSceneAsync(scene));
                     }
-                    _owner._registry.ClearStatesOnDisconnect();
+                    _owner._registry.ClearStatesOnDisconnect(keepNetworkManager ? manager.gameObject.scene : default);
                 }
 
                 for (int i = 0; i < _pendingUnloads.Count; i++)

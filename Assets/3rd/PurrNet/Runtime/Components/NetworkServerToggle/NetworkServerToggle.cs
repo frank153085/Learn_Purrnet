@@ -32,28 +32,28 @@ namespace PurrNet
         [UsedImplicitly]
         public void Setup(bool asServer)
         {
-            for (var i = 0; i < _toActivate.Length; i++)
+            for (var i = 0; _toActivate != null && i < _toActivate.Length; i++)
             {
                 var go = _toActivate[i];
                 if (!go) continue;
                 go.SetActive(asServer);
             }
 
-            for (var i = 0; i < _toDeactivate.Length; i++)
+            for (var i = 0; _toDeactivate != null && i < _toDeactivate.Length; i++)
             {
                 var go = _toDeactivate[i];
                 if (!go) continue;
                 go.SetActive(!asServer);
             }
 
-            for (var i = 0; i < _toEnable.Length; i++)
+            for (var i = 0; _toEnable != null && i < _toEnable.Length; i++)
             {
                 var comp = _toEnable[i];
                 if (!comp) continue;
                 comp.enabled = asServer;
             }
 
-            for (var i = 0; i < _toDisable.Length; i++)
+            for (var i = 0; _toDisable != null && i < _toDisable.Length; i++)
             {
                 var comp = _toDisable[i];
                 if (!comp) continue;

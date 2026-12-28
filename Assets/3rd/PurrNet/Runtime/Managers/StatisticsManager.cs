@@ -53,8 +53,9 @@ namespace PurrNet
         [PublicAPI] public event ConnectionStalledChanged onConnectionStalledChanged;
 
         private NetworkManager _networkManager;
-        private PlayersBroadcaster _playersClientBroadcaster;
-        private PlayersBroadcaster _playersServerBroadcaster;
+        private PlayersManager _clientPlayers;
+        private PlayersManager _serverPlayers;
+        private ITransport _trafficSource;
         [NonSerialized] private StatisticsOverlay _overlay = StatisticsOverlay.Create();
         private float LineHeight => fontSize * 1.25f;
 
@@ -131,28 +132,11 @@ namespace PurrNet
             {
                 _networkManager.onServerConnectionState -= OnServerConnectionState;
                 _networkManager.onClientConnectionState -= OnClientConnectionState;
-                var rt = _networkManager.rawTransport;
-                if (rt != null)
-                {
-                    rt.onDataReceived -= OnDataReceived;
-                    rt.onDataSent -= OnDataSent;
-                }
             }
 
-            if (_playersServerBroadcaster != null)
-            {
-                _playersServerBroadcaster.Unsubscribe<PingMessage>(ReceivePing);
-                _playersServerBroadcaster.Unsubscribe<PacketMessage>(ReceivePacket);
-            }
-
-            if (_playersClientBroadcaster != null)
-            {
-                _playersClientBroadcaster.Unsubscribe<PingMessage>(ReceivePing);
-                _playersClientBroadcaster.Unsubscribe<PacketMessage>(ReceivePacket);
-            }
-
-            ServerUnsubscribe_ServerStats();
-            ClientUnsubscribe_ServerStats();
+            BindProbes(ref _serverPlayers, null, true);
+            BindProbes(ref _clientPlayers, null, false);
+            BindTraffic(null);
         }
 
         private void DrawStatisticsGUI() => _overlay.Draw(this);
@@ -180,99 +164,73 @@ namespace PurrNet
         private void OnServerConnectionState(ConnectionState state)
         {
             connectedServer = state == ConnectionState.Connected;
-
-            switch (state)
-            {
-                case ConnectionState.Disconnected:
-                    if (_playersServerBroadcaster == null)
-                        return;
-                    _playersServerBroadcaster.Unsubscribe<PingMessage>(ReceivePing);
-                    _playersServerBroadcaster.Unsubscribe<PacketMessage>(ReceivePacket);
-                    _playersServerBroadcaster = null;
-                    if (_networkManager.TryGetModule<PlayersManager>(true, out var serverPlayersCleanup))
-                    {
-                        serverPlayersCleanup.UnregisterImmediateType<PingMessage>();
-                        serverPlayersCleanup.UnregisterImmediateType<PacketMessage>();
-                    }
-                    var rt = _networkManager.rawTransport;
-                    if (rt != null)
-                    {
-                        rt.onDataReceived -= OnDataReceived;
-                        rt.onDataSent -= OnDataSent;
-                    }
-                    ServerUnsubscribe_ServerStats();
-                    return;
-                case ConnectionState.Connected:
-                    _playersServerBroadcaster = _networkManager.GetModule<PlayersBroadcaster>(true);
-                    _playersServerBroadcaster.Subscribe<PingMessage>(ReceivePing);
-                    _playersServerBroadcaster.Subscribe<PacketMessage>(ReceivePacket);
-                    if (_networkManager.TryGetModule<PlayersManager>(true, out var serverPlayers))
-                    {
-                        serverPlayers.RegisterImmediateType<PingMessage>();
-                        serverPlayers.RegisterImmediateType<PacketMessage>();
-                    }
-                    _networkManager.rawTransport.onDataReceived += OnDataReceived;
-                    _networkManager.rawTransport.onDataSent += OnDataSent;
-                    ServerSubscribe_ServerStats();
-                    break;
-                case ConnectionState.Connecting:
-                case ConnectionState.Disconnecting:
-                    break;
-                default: throw new ArgumentOutOfRangeException(nameof(state), state, null);
-            }
+            BindProbes(ref _serverPlayers, GetPlayers(connectedServer, true), true);
+            RefreshTrafficSource();
         }
 
         private void OnClientConnectionState(ConnectionState state)
         {
-            if (!_networkManager.TryGetModule<TickManager>(false, out var tickManager))
-                return;
-
-            _playersClientBroadcaster = _networkManager.GetModule<PlayersBroadcaster>(false);
-
             connectedClient = state == ConnectionState.Connected;
+            bool changed = BindProbes(ref _clientPlayers, GetPlayers(connectedClient, false), false);
+            RefreshTrafficSource();
+            if (!changed) return;
 
-            if (state != ConnectionState.Connected)
-            {
-                _playersClientBroadcaster.Unsubscribe<PingMessage>(ReceivePing);
-                _playersClientBroadcaster.Unsubscribe<PacketMessage>(ReceivePacket);
-                if (_networkManager.TryGetModule<PlayersManager>(false, out var clientPlayersCleanup))
-                {
-                    clientPlayersCleanup.UnregisterImmediateType<PingMessage>();
-                    clientPlayersCleanup.UnregisterImmediateType<PacketMessage>();
-                }
-                if (!connectedServer)
-                {
-                    var rt = _networkManager.rawTransport;
-                    if (rt != null)
-                    {
-                        rt.onDataReceived -= OnDataReceived;
-                        rt.onDataSent -= OnDataSent;
-                    }
-                }
-
-                ClientUnsubscribe_ServerStats();
-                ResetStatistics();
-                return;
-            }
-
-            _playersClientBroadcaster.Subscribe<PingMessage>(ReceivePing);
-            _playersClientBroadcaster.Subscribe<PacketMessage>(ReceivePacket);
-            if (_networkManager.TryGetModule<PlayersManager>(false, out var clientPlayers))
-            {
-                clientPlayers.RegisterImmediateType<PingMessage>();
-                clientPlayers.RegisterImmediateType<PacketMessage>();
-            }
-
-            if (!connectedServer)
-            {
-                _networkManager.rawTransport.onDataReceived += OnDataReceived;
-                _networkManager.rawTransport.onDataSent += OnDataSent;
-            }
-
-            _probes.SetTickRate(tickManager.tickRate);
-
-            ClientSubscribe_ServerStats();
+            if (_clientPlayers != null && _networkManager.TryGetModule<TickManager>(false, out var tickManager))
+                _probes.SetTickRate(tickManager.tickRate);
             ResetStatistics();
+        }
+
+        private PlayersManager GetPlayers(bool connected, bool asServer)
+        {
+            return connected && _networkManager && _networkManager.TryGetModule<PlayersManager>(asServer, out var players)
+                ? players : null;
+        }
+
+        // At disconnect the old role may already have disappeared from the module collection.
+        private bool BindProbes(ref PlayersManager source, PlayersManager next, bool asServer)
+        {
+            if (ReferenceEquals(source, next)) return false;
+            if (source != null)
+            {
+                source.Unsubscribe<PingMessage>(ReceivePing);
+                source.Unsubscribe<PacketMessage>(ReceivePacket);
+                if (!asServer) source.Unsubscribe<ServerStatsPacket>(ReceiveServerStats);
+                source.UnregisterImmediateType<PingMessage>();
+                source.UnregisterImmediateType<PacketMessage>();
+            }
+
+            source = next;
+            if (source != null)
+            {
+                source.RegisterImmediateType<PingMessage>();
+                source.RegisterImmediateType<PacketMessage>();
+                source.Subscribe<PingMessage>(ReceivePing);
+                source.Subscribe<PacketMessage>(ReceivePacket);
+                if (!asServer) source.Subscribe<ServerStatsPacket>(ReceiveServerStats);
+            }
+
+            return true;
+        }
+
+        // A host has two probe subscriptions but only one transport.
+        private void RefreshTrafficSource()
+        {
+            BindTraffic((connectedServer || connectedClient) && _networkManager ? _networkManager.rawTransport : null);
+        }
+
+        private void BindTraffic(ITransport next)
+        {
+            if (ReferenceEquals(_trafficSource, next)) return;
+            if (_trafficSource != null)
+            {
+                _trafficSource.onDataReceived -= OnDataReceived;
+                _trafficSource.onDataSent -= OnDataSent;
+            }
+
+            _trafficSource = next;
+            if (next == null) return;
+            next.onDataReceived += OnDataReceived;
+            next.onDataSent += OnDataSent;
         }
 
         private void ResetStatistics()
@@ -293,7 +251,7 @@ namespace PurrNet
 
         private void LateUpdate()
         {
-            if (!connectedClient || _playersClientBroadcaster == null)
+            if (!connectedClient || _clientPlayers == null)
                 return;
 
             float now = Time.unscaledTime;
@@ -312,7 +270,7 @@ namespace PurrNet
 
         private void SendPingCheck(float now)
         {
-            _playersClientBroadcaster.SendToServer(
+            _clientPlayers.SendToServer(
                 new PingMessage {
                     sendTime = NowMilliseconds(),
                     realSendTime = Time.realtimeSinceStartup
@@ -326,7 +284,7 @@ namespace PurrNet
         {
             if (asServer)
             {
-                _playersServerBroadcaster.Send(sender,
+                _serverPlayers.Send(sender,
                     new PingMessage {
                         sendTime = msg.sendTime,
                         realSendTime = msg.realSendTime
@@ -362,7 +320,7 @@ namespace PurrNet
         {
             // Local delivery can acknowledge the sequence before SendToServer returns.
             var sequence = _probes.RecordPacketSent(now);
-            _playersClientBroadcaster.SendToServer(new PacketMessage { sequenceId = sequence }, Channel.Unreliable);
+            _clientPlayers.SendToServer(new PacketMessage { sequenceId = sequence }, Channel.Unreliable);
         }
 
         private void UpdateNetworkQuality()
@@ -430,7 +388,7 @@ namespace PurrNet
         {
             if (asServer)
             {
-                _playersServerBroadcaster.Send(sender, new PacketMessage { sequenceId = msg.sequenceId }, Channel.Unreliable);
+                _serverPlayers.Send(sender, new PacketMessage { sequenceId = msg.sequenceId }, Channel.Unreliable);
                 return;
             }
 

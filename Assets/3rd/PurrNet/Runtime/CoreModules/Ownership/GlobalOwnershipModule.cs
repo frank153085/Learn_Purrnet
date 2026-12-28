@@ -46,7 +46,8 @@ namespace PurrNet.Modules
     }
 
     [PackerDependencies]
-    public partial class GlobalOwnershipModule : INetworkModule, IFixedUpdate, IPreFixedUpdate, IPromoteToServerModule
+    public partial class GlobalOwnershipModule : INetworkModule, IFixedUpdate, IPreFixedUpdate, IPromoteToServerModule,
+        ITransferToNewServer
     {
         readonly PlayersManager _playersManager;
         readonly ScenePlayersModule _scenePlayers;
@@ -57,6 +58,7 @@ namespace PurrNet.Modules
         readonly Dictionary<SceneID, SceneOwnership> _sceneOwnerships = new Dictionary<SceneID, SceneOwnership>();
 
         private bool _asServer;
+        private bool _enabled;
 
         public GlobalOwnershipModule(NetworkManager manager, HierarchyFactory hierarchy,
             PlayersManager players, ScenePlayersModule scenePlayers, ScenesModule scenes)
@@ -70,6 +72,7 @@ namespace PurrNet.Modules
 
         public void PromoteToServerModule()
         {
+            ClearPending();
             _asServer = true;
             foreach (var (scene, ownershipsValue) in _sceneOwnerships)
             {
@@ -85,6 +88,9 @@ namespace PurrNet.Modules
 
         public void Enable(bool asServer)
         {
+            if (_enabled)
+                return;
+            _enabled = true;
             _asServer = asServer;
 
             var scenes = _scenes.sceneStates;
@@ -102,6 +108,7 @@ namespace PurrNet.Modules
             _hierarchy.onObserverAdded += OnPlayerObserverAdded;
             _hierarchy.onPreFinishSpawn += HandlePendingChanges;
 
+            _scenePlayers.onPlayerLeftScene += DiscardPlayerSceneUpdates;
             _scenePlayers.onPlayerUnloadedScene += OnPlayerUnloadedScene;
             _scenePlayers.onPlayerLoadedScene += OnPlayerLoadedScene;
 
@@ -114,6 +121,9 @@ namespace PurrNet.Modules
 
         public void Disable(bool asServer)
         {
+            _enabled = false;
+            ClearPending();
+            _sceneOwnerships.Clear();
             _scenes.onPreSceneLoaded -= OnSceneLoaded;
             _scenes.onSceneUnloaded -= OnSceneUnloaded;
 
@@ -121,6 +131,7 @@ namespace PurrNet.Modules
             _hierarchy.onObserverAdded -= OnPlayerObserverAdded;
             _hierarchy.onPreFinishSpawn -= HandlePendingChanges;
 
+            _scenePlayers.onPlayerLeftScene -= DiscardPlayerSceneUpdates;
             _scenePlayers.onPlayerUnloadedScene -= OnPlayerUnloadedScene;
             _scenePlayers.onPlayerLoadedScene -= OnPlayerLoadedScene;
 
@@ -129,6 +140,40 @@ namespace PurrNet.Modules
 
             _playersManager.Unsubscribe<OwnershipChangeBatch>(OnOwnershipChange);
             _playersManager.Unsubscribe<OwnershipChange>(OnOwnershipChange);
+        }
+
+        void ITransferToNewServer.TransferToNewServer() => ClearPending();
+
+        private void ClearPending()
+        {
+            _pendingOwnership.Clear();
+            foreach (var changes in _pendingOwnershipChanges.Values)
+                changes.Dispose();
+            _pendingOwnershipChanges.Clear();
+        }
+
+        private DisposableList<PlayerSceneID> PendingRecipients(SceneID? scene, PlayerID? player)
+        {
+            var keys = DisposableList<PlayerSceneID>.Create(_pendingOwnershipChanges.Count);
+            foreach (var key in _pendingOwnershipChanges.Keys)
+            {
+                if ((!scene.HasValue || key.scene == scene.Value) && (!player.HasValue || key.player == player.Value))
+                    keys.Add(key);
+            }
+            return keys;
+        }
+
+        private void DiscardUpdates(SceneID? scene, PlayerID? player)
+        {
+            if (_pendingOwnershipChanges.Count == 0)
+                return;
+
+            using var keys = PendingRecipients(scene, player);
+            foreach (var key in keys)
+            {
+                if (_pendingOwnershipChanges.Remove(key, out var changes))
+                    changes.Dispose();
+            }
         }
 
         /// <summary>
@@ -327,7 +372,11 @@ namespace PurrNet.Modules
         private void OnPlayerLeft(PlayerID player, bool asServer)
         {
             if (asServer)
+            {
+                _pendingOwnership.RemoveClient(player, null);
+                DiscardUpdates(null, player);
                 return;
+            }
 
             foreach (var (scene, ownerships) in _sceneOwnerships)
                 NotifyOwnerConnection(player, scene, ownerships, asServer, false);
@@ -342,8 +391,18 @@ namespace PurrNet.Modules
                 NotifyOwnerConnection(player, scene, ownerships, asServer, true);
         }
 
+        // Membership can end before a load acknowledgement, in which case only Left fires.
+        private void DiscardPlayerSceneUpdates(PlayerID player, SceneID scene, bool asServer)
+        {
+            if (!asServer)
+                return;
+            _pendingOwnership.RemoveClient(player, scene);
+            DiscardUpdates(scene, player);
+        }
+
         private void OnPlayerUnloadedScene(PlayerID player, SceneID scene, bool asServer)
         {
+            DiscardPlayerSceneUpdates(player, scene, asServer);
             if (!_sceneOwnerships.TryGetValue(scene, out var ownerships)) return;
 
             NotifyOwnerConnection(player, scene, ownerships, asServer, false);
@@ -519,6 +578,8 @@ namespace PurrNet.Modules
 
         private void OnSceneUnloaded(SceneID scene, bool asServer)
         {
+            _pendingOwnership.Remove(scene);
+            DiscardUpdates(scene, null);
             _sceneOwnerships.Remove(scene);
         }
 
@@ -770,7 +831,8 @@ namespace PurrNet.Modules
 
         private void OnSceneLoaded(SceneID scene, bool asServer)
         {
-            _sceneOwnerships[scene] = new SceneOwnership(asServer);
+            if (!_sceneOwnerships.ContainsKey(scene))
+                _sceneOwnerships.Add(scene, new SceneOwnership(asServer));
         }
 
         private void HandlePendingChanges()
@@ -790,39 +852,31 @@ namespace PurrNet.Modules
 
             _manager.FlushBatchedRPCs();
 
-            using var keysToRemove = scopeScene.HasValue
-                ? DisposableList<PlayerSceneID>.Create(_pendingOwnershipChanges.Count)
-                : default;
-
-            foreach (var (player, changes) in _pendingOwnershipChanges)
+            // Sending can synchronously tear down the scene or queue another update.
+            // Detach each list before dispatch and leave newly queued lists for the next flush.
+            using var keys = PendingRecipients(scopeScene, null);
+            foreach (var player in keys)
             {
-                if (scopeScene.HasValue && player.scene != scopeScene.Value)
+                if (!_pendingOwnershipChanges.Remove(player, out var changes))
                     continue;
 
-                // TODO: ACTUAL RLE HERE
-
+                using var pending = changes;
                 if (!_sceneOwnerships.TryGetValue(player.scene, out var ownerships))
-                {
-                    changes.Dispose();
-                    if (scopeScene.HasValue) keysToRemove.Add(player);
                     continue;
-                }
 
-                using var resolved = DisposableList<OwnershipInfo>.Create(changes.Count);
+                using var resolved = DisposableList<OwnershipInfo>.Create(pending.Count);
 
-                for (var i = 0; i < changes.Count; i++)
+                for (var i = 0; i < pending.Count; i++)
                 {
-                    var id = changes[i].identity;
+                    var id = pending[i].identity;
                     if (!_hierarchy.TryGetIdentity(player.scene, id, out var identity))
+                        continue;
+                    if (!identity.IsObserverOrPending(player.player))
                         continue;
                     if (!ownerships.TryGetOwner(identity, out var currentOwner))
                         continue;
                     resolved.Add(new OwnershipInfo { identity = id, player = currentOwner });
                 }
-
-                changes.Dispose();
-
-                if (scopeScene.HasValue) keysToRemove.Add(player);
 
                 if (resolved.Count == 0)
                     continue;
@@ -832,16 +886,6 @@ namespace PurrNet.Modules
                     scene = player.scene,
                     state = resolved
                 });
-            }
-
-            if (scopeScene.HasValue)
-            {
-                for (int i = 0; i < keysToRemove.Count; i++)
-                    _pendingOwnershipChanges.Remove(keysToRemove[i]);
-            }
-            else
-            {
-                _pendingOwnershipChanges.Clear();
             }
         }
 

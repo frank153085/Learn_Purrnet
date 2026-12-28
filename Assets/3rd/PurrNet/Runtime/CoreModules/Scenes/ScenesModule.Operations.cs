@@ -19,6 +19,9 @@ namespace PurrNet.Modules
             private readonly List<PendingSceneOperation> _loads = new();
             private readonly List<SceneID> _unloads = new();
             private bool _transferring;
+            private bool _processing;
+            private bool _flushingUnloads;
+            private uint _batchVersion;
 
             public SceneOperations(ScenesModule owner) => _owner = owner;
 
@@ -36,6 +39,7 @@ namespace PurrNet.Modules
 
                 // Keep in-flight Unity loads for reconciliation, drop only queued actions.
                 _transferring = false;
+                ++_batchVersion;
                 _actions.Clear();
                 _owner.ReconcileTransferScenes(actions);
             }
@@ -50,19 +54,38 @@ namespace PurrNet.Modules
 
             public void ProcessNext()
             {
-                if (_actions.Count == 0)
+                if (_processing || _actions.Count == 0)
                     return;
 
-                var action = _actions.Peek();
-                bool consumed = action.type switch
+                _processing = true;
+                uint version = _batchVersion;
+                try
                 {
-                    SceneActionType.Load => TryLoad(action.loadSceneAction),
-                    SceneActionType.LoadAddressable => LoadAddressable(action.loadAddressableSceneAction),
-                    SceneActionType.Unload => TryUnload(action.unloadSceneAction),
-                    _ => false
-                };
-                if (consumed)
-                    _actions.Dequeue();
+                    var action = _actions.Peek();
+                    bool consumed = action.type switch
+                    {
+                        SceneActionType.Load => TryLoad(action.loadSceneAction),
+                        SceneActionType.LoadAddressable => LoadAddressable(action.loadAddressableSceneAction),
+                        SceneActionType.Unload => TryUnload(action.unloadSceneAction),
+                        SceneActionType.SetActive => TrySetActive(action.setActiveSceneAction.sceneID),
+                        _ => true
+                    };
+                    if (consumed && version == _batchVersion)
+                        _actions.Dequeue();
+                }
+                finally
+                {
+                    _processing = false;
+                }
+            }
+
+            private bool TrySetActive(SceneID id)
+            {
+                if (_owner.IsScenePending(id))
+                    return false;
+                if (_owner._registry.TryGetState(id, out var state) && state.scene.isLoaded)
+                    SceneManager.SetActiveScene(state.scene);
+                return true;
             }
 
             private bool TryLoad(LoadSceneAction action)
@@ -93,8 +116,11 @@ namespace PurrNet.Modules
                 catch (System.Exception e)
                 {
                     PurrLogger.LogError($"Error loading scene: {e}", filePath: SceneLogSource);
-                    return false;
+                    return true;
                 }
+
+                if (operation == null)
+                    return true;
 
                 if (action.parameters.mode == LoadSceneMode.Single)
                     _owner.RemoveScenesReplacedBySingleLoad();
@@ -127,28 +153,24 @@ namespace PurrNet.Modules
 
             private bool TryUnload(UnloadSceneAction action)
             {
-                if (_owner._registry.CountLoaded() == 1)
-                    return false;
-
                 var id = action.sceneID;
+                if (_owner.IsScenePending(id))
+                    return false;
+                // A repeated unload may already have been consumed by a single load.
+                if (!_owner._registry.TryGetState(id, out var state))
+                    return true;
                 if (_owner._networkManager.isHost && !_owner._asServer)
                 {
-                    DeferUnload(id);
+                    _owner.RemoveScene(state.scene);
                     return true;
                 }
 
-                if (_owner.IsScenePending(id))
+                if (_owner._registry.CountLoaded() == 1)
                     return false;
 #if ADDRESSABLES_PURRNET_SUPPORT
                 if (_owner.TryUnloadAddressableScene(id, action.options))
                     return true;
 #endif
-                if (!_owner._registry.TryGetState(id, out var state))
-                {
-                    PurrLogger.LogError($"Couldn't find scene with index {id} to unload", filePath: SceneLogSource);
-                    return false;
-                }
-
                 SceneManager.UnloadSceneAsync(state.scene, action.options);
                 _owner.RemoveScene(state.scene);
                 return true;
@@ -169,6 +191,9 @@ namespace PurrNet.Modules
 
             public void CompleteLoad(Scene scene, LoadSceneMode mode)
             {
+                if (_owner._registry.TryGetId(scene, out _))
+                    return;
+
                 var pathHash = Hash.Hash(scene.path);
                 for (int i = 0; i < _loads.Count; i++)
                 {
@@ -178,8 +203,15 @@ namespace PurrNet.Modules
 
                     // The matching load stays pending through all three load callbacks.
                     _owner._registry.MarkAction(load.idToAssign);
-                    _owner.AddScene(scene, load.settings, load.idToAssign);
-                    _loads.RemoveAt(i);
+                    try
+                    {
+                        _owner.AddScene(scene, load.settings, load.idToAssign);
+                    }
+                    finally
+                    {
+                        // Transfer or a nested load may have removed an earlier entry.
+                        _loads.Remove(load);
+                    }
                     return;
                 }
             }
@@ -190,7 +222,11 @@ namespace PurrNet.Modules
                 {
                     var load = _loads[i];
                     if (!targets.TryGetValue(load.idToAssign, out var pathHash) || load.scenePathHash != pathHash)
+                    {
                         _loads.RemoveAt(i);
+                        if (!targets.ContainsKey(load.idToAssign))
+                            _owner._registry.ForgetPendingAction(load.idToAssign);
+                    }
                 }
             }
 
@@ -199,13 +235,24 @@ namespace PurrNet.Modules
 
             public void FlushUnloadEvents()
             {
-                if (_unloads.Count == 0)
+                if (_flushingUnloads || _unloads.Count == 0)
                     return;
 
-                // An unload callback can append another event for this tick.
-                for (int i = 0; i < _unloads.Count; i++)
-                    _owner.PlayUnloadEventsForScene(_unloads[i]);
-                _unloads.Clear();
+                _flushingUnloads = true;
+                try
+                {
+                    // Consume before callbacks, which can flush recursively or cancel a later event.
+                    while (_unloads.Count > 0)
+                    {
+                        var id = _unloads[0];
+                        _unloads.RemoveAt(0);
+                        _owner.PlayUnloadEventsForScene(id);
+                    }
+                }
+                finally
+                {
+                    _flushingUnloads = false;
+                }
             }
         }
 
@@ -242,7 +289,8 @@ namespace PurrNet.Modules
                         }
                         break;
                     case SceneActionType.Unload:
-                        if (_registry.Contains(id) && server.TryGetSceneState(id, out var unloaded))
+                        // The server has already removed its mapping before broadcasting.
+                        if (_registry.TryGetState(id, out var unloaded))
                             RemoveScene(unloaded.scene);
                         break;
                 }

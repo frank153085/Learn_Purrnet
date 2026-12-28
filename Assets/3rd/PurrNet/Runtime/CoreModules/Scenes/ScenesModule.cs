@@ -114,7 +114,7 @@ namespace PurrNet.Modules
             for (var tries = 0; tries <= ushort.MaxValue; tries++)
             {
                 var id = _registry.NextCandidate();
-                if (_registry.Contains(id))
+                if (_registry.Contains(id) || _operations.IsBuildPending(id))
                     continue;
 #if ADDRESSABLES_PURRNET_SUPPORT
                 if (IsScenePendingAddressable(id))
@@ -579,7 +579,6 @@ namespace PurrNet.Modules
                         var loadAction = action.loadSceneAction;
                         targetScenes.Add(loadAction.sceneID);
                         targetBuildScenes[loadAction.sceneID] = loadAction.scenePathHash;
-                        _registry.MarkAction(loadAction.sceneID);
 
                         var buildIndex = BuildIndexFromScenePathHash(loadAction.scenePathHash);
                         if (buildIndex == -1)
@@ -600,7 +599,6 @@ namespace PurrNet.Modules
                     {
                         var loadAction = action.loadAddressableSceneAction;
                         targetScenes.Add(loadAction.sceneID);
-                        _registry.MarkAction(loadAction.sceneID);
 #if ADDRESSABLES_PURRNET_SUPPORT
                         var guid = loadAction.guid.value;
                         targetAddressableScenes[loadAction.sceneID] = guid;
@@ -893,11 +891,16 @@ namespace PurrNet.Modules
                                             " load a new scene with LoadSceneMode.Single");
                     }
                 }
-
-                RemoveScenesReplacedBySingleLoad();
             }
 
             var scenePathHash = ScenePathHashFromBuildIndex(sceneIndex);
+            // Publish the action only after Unity accepts the operation.
+            var op = SceneManager.LoadSceneAsync(sceneIndex, parameters);
+            if (op == null)
+                return null;
+
+            if (settings.mode == LoadSceneMode.Single)
+                RemoveScenesReplacedBySingleLoad();
 
             _history.AddLoadAction(new LoadSceneAction
             {
@@ -907,7 +910,6 @@ namespace PurrNet.Modules
             });
             _registry.MarkAction(idToAssign);
 
-            var op = SceneManager.LoadSceneAsync(sceneIndex, parameters);
             var operation = new PendingSceneOperation
             {
                 buildIndex = sceneIndex,

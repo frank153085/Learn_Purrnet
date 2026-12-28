@@ -53,6 +53,11 @@ namespace PurrNet.Modules
             public Scene GetSceneAt(int index) => _states[_order[index]].scene;
             public void MarkAction(SceneID id) => _actions.Add(id);
             public bool HasAction(SceneID id) => _actions.Contains(id);
+            public void ForgetPendingAction(SceneID id)
+            {
+                if (!_states.ContainsKey(id))
+                    _actions.Remove(id);
+            }
 
             public bool HasStateFor(Scene scene)
             {
@@ -163,8 +168,20 @@ namespace PurrNet.Modules
                     ContinueAfter(_order[i]);
             }
 
-            // Terminal cleanup historically retains the ordered IDs and reverse lookup.
-            public void ClearStatesOnDisconnect() => _states.Clear();
+            // Keep reverse lookups for surviving manager scenes through the final callbacks.
+            public void ClearStatesOnDisconnect(Scene retained = default)
+            {
+                foreach (var (id, state) in _states)
+                {
+                    var scene = state.scene;
+                    if (scene.IsValid() && (scene == retained || IsDontDestroyOnLoadScene(scene)))
+                        continue;
+                    _ids.Remove(scene);
+                    _order.Remove(id);
+                }
+                _actions.Clear();
+                _states.Clear();
+            }
         }
     }
 }

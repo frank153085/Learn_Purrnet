@@ -27,28 +27,28 @@ namespace PurrNet
         /// <summary>
         /// Event called when the network is started.
         /// This should be used to subscribe to network events.
-        /// This is called twice, once for the server and once for the client.
+        /// Each server or client role receives its own notification.
         /// </summary>
         public event OnSubscribeDelegate onNetworkStarted;
 
         /// <summary>
         /// Event called when the network is shutdown.
         /// This should be used to unsubscribe from network events.
-        /// This is called twice, once for the server and once for the client.
+        /// Each server or client role receives its own notification.
         /// </summary>
         public event OnSubscribeDelegate onNetworkShutdown;
 
         /// <summary>
         /// Event called when the network is started.
         /// This should be used to subscribe to network events.
-        /// This is called once even if the network is started as both server and client.
+        /// Called when the first role starts, including on a host.
         /// </summary>
         public event OnSubscribeSimpleDelegate onNetworkStartedSimple;
 
         /// <summary>
         /// Event called when the network is shutdown.
         /// This should be used to unsubscribe from network events.
-        /// This is called once even if the network is started as both server and client.
+        /// Called when the last active role stops, including on a host.
         /// </summary>
         public event OnSubscribeSimpleDelegate onNetworkShutdownSimple;
 

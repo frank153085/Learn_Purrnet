@@ -142,7 +142,7 @@ namespace PurrNet
         {
             _lastIsController = asOwner;
 
-            for (var i = 0; i < _components.Length; i++)
+            for (var i = 0; _components != null && i < _components.Length; i++)
             {
                 var target = _components[i].target;
                 if (!target) continue;
@@ -151,7 +151,7 @@ namespace PurrNet
                 SetComponentState(target, targetState);
             }
 
-            for (var i = 0; i < _gameObjects.Length; i++)
+            for (var i = 0; _gameObjects != null && i < _gameObjects.Length; i++)
             {
                 var target = _gameObjects[i].target;
                 if (!target) continue;
@@ -180,6 +180,11 @@ namespace PurrNet
                     r.enabled = targetState;
                     break;
             }
+        }
+
+        protected override void OnOwnerDisconnected(PlayerID ownerId)
+        {
+            RequestRefresh();
         }
 
         protected override void OnOwnerReconnected(PlayerID ownerId)

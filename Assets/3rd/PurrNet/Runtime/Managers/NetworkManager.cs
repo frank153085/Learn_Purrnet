@@ -1504,21 +1504,19 @@ namespace PurrNet
             {
                 StopClient();
                 StopServer();
+            }
 
-                if (clientState != ConnectionState.Disconnected)
-                {
-                    // drain while the PlayersBroadcaster bridge is still attached;
-                    // module Disable order would detach it before the broadcaster's own drain
-                    _clientBindings.broadcast?.DrainDeferred();
-                    _clientModules.UnregisterModules();
-                }
-
-                if (serverState != ConnectionState.Disconnected)
-                {
-                    _serverBindings.broadcast?.DrainDeferred();
-                    _isServerTicking = false;
-                    _serverModules.UnregisterModules();
-                }
+            // A preserved migration client can still own modules after its socket closes.
+            // Drain before Disable detaches the PlayersBroadcaster bridge.
+            if (_clientModules.hasModules)
+            {
+                _clientBindings.broadcast?.DrainDeferred();
+                _clientBindings.Unregister(this, in _clientModules);
+            }
+            if (_serverModules.hasModules)
+            {
+                _serverBindings.broadcast?.DrainDeferred();
+                _serverBindings.Unregister(this, in _serverModules);
             }
 
 #if ADDRESSABLES_PURRNET_SUPPORT
@@ -1622,8 +1620,7 @@ namespace PurrNet
             if (_migration.DeferStart(DeferredStart.Server))
                 return;
 
-            _messagePump.ResetSendClock();
-            _transport.StartServer(this);
+            _serverBindings.StartTransport(this);
         }
 
         /// <summary>
@@ -1720,9 +1717,8 @@ namespace PurrNet
             while (_clientBindings.cleanupPending)
                 yield return null;
             
-            _messagePump.ResetSendClock();
             _clientDisconnect.Reset();
-            _transport.StartClient(this);
+            _clientBindings.StartTransport(this);
         }
 
         private void OnNewConnection(Connection conn, bool asServer)
@@ -1847,6 +1843,7 @@ namespace PurrNet
         /// </summary>
         public void StopServer()
         {
+            if (_serverBindings.DeferStopDuringStart()) return;
             bool leaving = isPromotingToServer;
             if (leaving)
                 LeaveHostMigration();
@@ -1868,6 +1865,7 @@ namespace PurrNet
         /// </summary>
         public void StopClient()
         {
+            if (_clientBindings.DeferStopDuringStart()) return;
             if (isPromotingToServer || isTranferingToNewServer)
                 LeaveHostMigration();
             _migration.CancelStart(DeferredStart.Client);

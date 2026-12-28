@@ -1,5 +1,6 @@
+using System;
 using System.Collections.Generic;
-using PurrNet.Logging;
+using System.Runtime.ExceptionServices;
 
 namespace PurrNet.Modules
 {
@@ -12,6 +13,7 @@ namespace PurrNet.Modules
         readonly Dictionary<SceneID, T> _modules = new();
 
         protected bool asServer;
+        private bool _enabled;
 
         protected SceneScopedFactory(ScenesModule scenes)
         {
@@ -20,55 +22,89 @@ namespace PurrNet.Modules
 
         public void Enable(bool asServer)
         {
+            if (_enabled)
+                return;
+            _enabled = true;
             this.asServer = asServer;
-            var allScenes = this.scenes.sceneStates;
-
-            foreach (var (id, sceneState) in allScenes)
+            scenes.onPreSceneLoaded += OnPreSceneLoaded;
+            scenes.onSceneUnloaded += OnSceneUnloaded;
+            try
             {
-                if (sceneState.scene.isLoaded)
-                    OnPreSceneLoaded(id, asServer);
+                var allScenes = scenes.sceneStates;
+                foreach (var id in new List<SceneID>(allScenes.Keys))
+                {
+                    if (!_enabled)
+                        break;
+                    if (allScenes.TryGetValue(id, out var sceneState) && sceneState.scene.isLoaded)
+                        OnPreSceneLoaded(id, asServer);
+                }
             }
-
-            this.scenes.onPreSceneLoaded += OnPreSceneLoaded;
-            this.scenes.onSceneUnloaded += OnSceneUnloaded;
+            catch (Exception startup)
+            {
+                // Undo subscriptions and any scenes that started before the failure.
+                try { Disable(asServer); }
+                catch (Exception rollback) { throw new AggregateException(startup, rollback); }
+                throw;
+            }
         }
 
         public void Disable(bool asServer)
         {
-            for (var i = 0; i < modules.Count; i++)
-                modules[i].Disable(asServer);
-
+            if (!_enabled)
+                return;
+            _enabled = false;
             scenes.onPreSceneLoaded -= OnPreSceneLoaded;
             scenes.onSceneUnloaded -= OnSceneUnloaded;
+            var retiring = modules.ToArray();
+            modules.Clear();
+            _modules.Clear();
+            List<Exception> errors = null;
+            foreach (var module in retiring)
+            {
+                try { module.Disable(asServer); }
+                catch (Exception error) { (errors ??= new List<Exception>()).Add(error); }
+            }
+            if (errors == null)
+                return;
+            if (errors.Count == 1)
+                ExceptionDispatchInfo.Capture(errors[0]).Throw();
+            throw new AggregateException(errors);
         }
 
         protected abstract T CreateModule(SceneID scene, bool asServer);
 
         private void OnPreSceneLoaded(SceneID scene, bool asServer)
         {
-            if (_modules.ContainsKey(scene))
+            if (!_enabled || _modules.ContainsKey(scene))
                 return;
 
             var module = CreateModule(scene, asServer);
 
-            module.Enable(asServer);
-
             modules.Add(module);
             _modules.Add(scene, module);
+            try
+            {
+                module.Enable(asServer);
+            }
+            catch (Exception startup)
+            {
+                if (_modules.TryGetValue(scene, out var current) && EqualityComparer<T>.Default.Equals(current, module))
+                {
+                    modules.Remove(module);
+                    _modules.Remove(scene);
+                    try { module.Disable(asServer); }
+                    catch (Exception rollback) { throw new AggregateException(startup, rollback); }
+                }
+                throw;
+            }
         }
 
         private void OnSceneUnloaded(SceneID scene, bool asServer)
         {
-            if (!_modules.TryGetValue(scene, out var hierarchy))
-            {
-                PurrLogger.LogError($"Hierarchy module for scene {scene} doesn't exist; trying to remove it?");
+            if (!_modules.Remove(scene, out var module))
                 return;
-            }
-
-            hierarchy.Disable(asServer);
-
-            modules.Remove(hierarchy);
-            _modules.Remove(scene);
+            modules.Remove(module);
+            module.Disable(asServer);
         }
 
         public bool TryGetModule(SceneID sceneId, out T module)

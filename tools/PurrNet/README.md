@@ -99,6 +99,21 @@ $probe = './tools/PurrNet/Udp/Run-UdpProbe.ps1'
 
 该对照补充[标准五组 UDP 场景](Udp/README.md)，不改变原夹具、位置容差和超时。收敛算法在 PlayMode 中还按固定 20 Hz 输入单独验证。详见[本轮验收](../../doc/purrnet-phase307.md)。
 
+### 4.02～4.05　角色、场景、资源和所有权
+
+用 [3.05～3.07](../../doc/purrnet-phase307.md) 的完整结果检查回归。以下命令需要独立的空输出目录。协议、资源和注册清单仍以阶段 0 为准。
+
+```powershell
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination obj/roles/tests -Stage Fixed `
+    -PreviousResults obj/purr-phase307/final-batch -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/roles/game -Baseline obj/purr-phase0/game
+& ./tools/PurrNet/Protocol/Compare-PackerRegistration.ps1 -Baseline obj/purr-phase0/game `
+    -Candidate obj/roles/game -Destination obj/roles/registration
+& ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/roles/udp -WorkingTree
+```
+
+在测试窗口中按 `RoleLifetime`、`SceneLifecycle`、`AssetRegistryLifecycleTests` 和 `Ownership` 筛选定向回归。独立进程沿用[五组 UDP 场景及性能采样](Udp/README.md)。[本批验收](../../doc/purrnet-phase405.md)列出已验证的配置和可选依赖限制。
+
 ## 0.02、0.04　协议与游戏构建
 
 ```powershell

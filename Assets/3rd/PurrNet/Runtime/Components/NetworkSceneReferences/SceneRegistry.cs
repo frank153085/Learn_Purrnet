@@ -10,43 +10,55 @@ namespace PurrNet
 {
     public abstract class SceneRegistry<T> : MonoBehaviour
     {
-        private static readonly Dictionary<SceneHandle, List<T>> _entries = new();
+        private sealed class SceneEntries
+        {
+            public readonly List<T> values = new();
+            public readonly List<SceneRegistry<T>> owners = new();
+        }
+
+        private static readonly Dictionary<SceneHandle, SceneEntries> _entries = new();
 
         public abstract T Me();
 
+        /// <summary>Returns the live registration order. Callers must not modify the list.</summary>
         public static bool TryGetEntries(SceneHandle sceneHandle, out List<T> entries)
         {
-            return _entries.TryGetValue(sceneHandle, out entries);
+            bool found = _entries.TryGetValue(sceneHandle, out var scene);
+            entries = scene?.values;
+            return found;
         }
 
-        private T _cached;
+        private SceneHandle _registeredScene;
 
         private void OnEnable()
         {
-            _cached = Me();
-
-            if (_cached == null)
+            var value = Me();
+            if (value == null)
                 return;
 
-            var handle = gameObject.scene.handle;
-            if (_entries.TryGetValue(handle, out var entries))
-                entries.Add(_cached);
-            else _entries.Add(handle, new List<T> { _cached });
+            _registeredScene = gameObject.scene.handle;
+            if (!_entries.TryGetValue(_registeredScene, out var entries))
+                _entries.Add(_registeredScene, entries = new SceneEntries());
+            entries.owners.Add(this);
+            entries.values.Add(value);
         }
 
         private void OnDisable()
         {
-            if (_cached == null)
+            // Moving an enabled root to another scene need not disable it first.
+            if (!_entries.TryGetValue(_registeredScene, out var entries))
                 return;
 
-            var handle = gameObject.scene.handle;
-            if (_entries.TryGetValue(handle, out var entries))
-            {
-                if (entries.Remove(_cached) && entries.Count == 0)
-                    _entries.Remove(handle);
-            }
+            // Several components can reference the same value. Removing the first
+            // equal value would change the scene IDs of unrelated registrations.
+            int index = entries.owners.IndexOf(this);
+            if (index < 0)
+                return;
 
-            _cached = default;
+            entries.owners.RemoveAt(index);
+            entries.values.RemoveAt(index);
+            if (entries.values.Count == 0)
+                _entries.Remove(_registeredScene);
         }
     }
 }

@@ -221,7 +221,7 @@ namespace PurrNet
             prefabIdToPersistentId[(int)prefabData.prefabId] = persistentId;
 
             if (prefabData.prefab)
-                prefabToPersistentId[prefabData.prefab] = persistentId;
+                prefabToPersistentId.TryAdd(prefabData.prefab, persistentId);
         }
 
 #if UNITY_EDITOR

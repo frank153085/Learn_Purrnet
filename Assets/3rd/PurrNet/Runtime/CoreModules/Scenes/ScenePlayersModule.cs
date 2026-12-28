@@ -43,6 +43,7 @@ namespace PurrNet.Modules
         public event OnPlayerSceneEvent onPlayerUnloadedScene;
 
         private bool _asServer;
+        private bool _enabled;
         private bool _reportedScenesOnLogin;
 
         private readonly NetworkManager _manager;
@@ -92,6 +93,9 @@ namespace PurrNet.Modules
 
         public void Enable(bool asServer)
         {
+            if (_enabled)
+                return;
+            _enabled = true;
             _asServer = asServer;
 
             if (asServer)
@@ -139,6 +143,12 @@ namespace PurrNet.Modules
 
         public void Disable(bool asServer)
         {
+            if (!_enabled)
+                return;
+            _enabled = false;
+            _reportedScenesOnLogin = false;
+            _scenePlayers.Clear();
+            _sceneLoadedPlayers.Clear();
             if (asServer)
             {
                 _scenes.onSceneLoaded -= OnSceneLoaded;
@@ -203,56 +213,8 @@ namespace PurrNet.Modules
 
         private void RemoteClientLoadedScene(PlayerID player, ClientFinishedLoadingScene data, bool asServer)
         {
-            if (!_scenePlayers.TryGetValue(data.scene, out var playersInScene))
-                return;
-
-            if (!playersInScene.Contains(player))
-                return;
-
-            if (_sceneLoadedPlayers.TryGetValue(data.scene, out var loadedPlayers))
-            {
-                if (loadedPlayers.Contains(player))
-                    return;
-
-                loadedPlayers.Add(player);
-            }
-            else
-            {
-                PurrLogger.LogError($"SceneID '{data.scene}' not found in scene loaded players dictionary");
-            }
-
-            onPrePlayerLoadedScene?.Invoke(player, data.scene, asServer);
-            onPlayerLoadedScene?.Invoke(player, data.scene, asServer);
-            onPostPlayerLoadedScene?.Invoke(player, data.scene, asServer);
-        }
-
-        /// <summary>
-        /// Notify bot has loaded in a scene (matches RemoteClientLoadedScene behavior)
-        /// </summary>
-        private void NotifyBotSceneLoaded(PlayerID bot, SceneID scene)
-        {
-            if (!_asServer)
-            {
-                PurrLogger.LogError("NotifyBotSceneLoaded can only be called on server");
-                return;
-            }
-
-            if (_sceneLoadedPlayers.TryGetValue(scene, out var loadedPlayers))
-            {
-                if (loadedPlayers.Contains(bot))
-                    return;
-
-                loadedPlayers.Add(bot);
-            }
-            else
-            {
-                PurrLogger.LogError($"SceneID '{scene}' not found in scene loaded players dictionary");
-                return;
-            }
-
-            onPrePlayerLoadedScene?.Invoke(bot, scene, _asServer);
-            onPlayerLoadedScene?.Invoke(bot, scene, _asServer);
-            onPostPlayerLoadedScene?.Invoke(bot, scene, _asServer);
+            if (asServer)
+                MarkPlayerLoadedInScene(player, data.scene);
         }
 
         /// <summary>
@@ -292,20 +254,13 @@ namespace PurrNet.Modules
             if (!_scenePlayers.TryGetValue(scene, out var playersInScene))
                 return;
 
-            // if the scene is public, add all connected players to the scene
-            int connectedPlayersCount = _players.players.Count;
-
-            for (int i = 0; i < connectedPlayersCount; i++)
+            // Joining can synchronously remove another player or unload the scene.
+            foreach (var player in new List<PlayerID>(_players.players))
             {
-                var player = _players.players[i];
-
-                if (!playersInScene.Contains(player))
-                    playersInScene.Add(player);
-
-                onPlayerJoinedScene?.Invoke(player, scene, asServer);
-
-                if(player.isBot)
-                    NotifyBotSceneLoaded(player, scene);
+                if (!_scenePlayers.TryGetValue(scene, out var current) || current != playersInScene)
+                    break;
+                if (_players.IsValidPlayer(player) && !playersInScene.Contains(player))
+                    AddPlayerToScene(player, scene);
             }
         }
 
@@ -394,9 +349,7 @@ namespace PurrNet.Modules
 
             playersInScene.Add(player);
             onPlayerJoinedScene?.Invoke(player, scene, _asServer);
-            if(player.isBot)
-                NotifyBotSceneLoaded(player, scene);
-            else if (IsLoadedOnHostClient(player, scene))
+            if (player.isBot || IsLoadedOnHostClient(player, scene))
                 MarkPlayerLoadedInScene(player, scene);
         }
 
@@ -429,6 +382,8 @@ namespace PurrNet.Modules
 
         private void MarkPlayerLoadedInScene(PlayerID player, SceneID scene)
         {
+            if (!IsPlayerInScene(player, scene))
+                return;
             if (!_sceneLoadedPlayers.TryGetValue(scene, out var loadedPlayers))
             {
                 PurrLogger.LogError($"SceneID '{scene}' not found in scene loaded players dictionary");
@@ -440,8 +395,11 @@ namespace PurrNet.Modules
 
             loadedPlayers.Add(player);
             onPrePlayerLoadedScene?.Invoke(player, scene, _asServer);
+            if (!IsPlayerLoadedInScene(player, scene))
+                return;
             onPlayerLoadedScene?.Invoke(player, scene, _asServer);
-            onPostPlayerLoadedScene?.Invoke(player, scene, _asServer);
+            if (IsPlayerLoadedInScene(player, scene))
+                onPostPlayerLoadedScene?.Invoke(player, scene, _asServer);
         }
 
         public bool TryGetScenesForPlayer(PlayerID playerId, out SceneID[] scenes)
@@ -505,6 +463,8 @@ namespace PurrNet.Modules
                 return;
             }
 
+            if (_scenePlayers.ContainsKey(scene))
+                return;
             _scenePlayers.Add(scene, new List<PlayerID>());
             _sceneLoadedPlayers.Add(scene, new List<PlayerID>());
 
@@ -513,17 +473,15 @@ namespace PurrNet.Modules
 
         private void OnSceneUnloaded(SceneID scene, bool asServer)
         {
-            if (_scenePlayers.TryGetValue(scene, out var playersInScene))
+            if (_scenePlayers.Remove(scene, out var playersInScene))
             {
-                // remove all players from the scene
+                _sceneLoadedPlayers.Remove(scene, out var loaded);
                 foreach (var player in playersInScene)
                 {
                     onPlayerLeftScene?.Invoke(player, scene, asServer);
-                    onPlayerUnloadedScene?.Invoke(player, scene, asServer);
+                    if (loaded != null && loaded.Contains(player))
+                        onPlayerUnloadedScene?.Invoke(player, scene, asServer);
                 }
-
-                _scenePlayers.Remove(scene);
-                _sceneLoadedPlayers.Remove(scene);
             }
         }
     }

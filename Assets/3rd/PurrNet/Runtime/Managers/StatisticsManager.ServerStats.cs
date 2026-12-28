@@ -7,24 +7,9 @@ namespace PurrNet
     {
         [System.NonSerialized] private ServerFrameRateWindow _frameRate = ServerFrameRateWindow.Create();
 
-        private void ServerSubscribe_ServerStats()
-        {
-            
-        }
-
-        private void ClientSubscribe_ServerStats()
-        {
-            _playersClientBroadcaster?.Subscribe<ServerStatsPacket>(ReceiveServerStats);
-        }
-
-        private void ServerUnsubscribe_ServerStats()
-        {
-            
-        }
-
         private void ServerStatsUpdate()
         {
-            if (!_networkManager.isServer)
+            if (!_networkManager || !_networkManager.isServer)
                 return;
 
             float now = Time.unscaledTime;
@@ -32,12 +17,7 @@ namespace PurrNet
             if (!_frameRate.TrySample(now, fps, out var avg, out var maxInt, out var minInt))
                 return;
 
-            _playersServerBroadcaster?.SendToAll(new ServerStatsPacket { avgFps = avg, maxFps = maxInt, minFpx = minInt }, Channel.Unreliable);
-        }
-
-        private void ClientUnsubscribe_ServerStats()
-        {
-            _playersClientBroadcaster?.Unsubscribe<ServerStatsPacket>(ReceiveServerStats);
+            _serverPlayers?.SendToAll(new ServerStatsPacket { avgFps = avg, maxFps = maxInt, minFpx = minInt }, Channel.Unreliable);
         }
 
         private void ReceiveServerStats(PlayerID player, ServerStatsPacket data, bool asServer)

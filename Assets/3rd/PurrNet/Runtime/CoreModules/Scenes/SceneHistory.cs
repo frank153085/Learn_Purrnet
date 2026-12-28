@@ -169,51 +169,41 @@ namespace PurrNet.Modules
             hasUnflushedActions = false;
         }
 
-        private readonly List<SceneID> _sceneIds = new List<SceneID>();
+        private readonly HashSet<SceneID> _sceneIds = new();
 
         private void OptimizeHistory()
         {
             _sceneIds.Clear();
 
-            for (int i = 0; i < _actions.Count; i++)
-            {
-                var action = _actions[i];
-                switch (action.type)
-                {
-                    case SceneActionType.Load:
-                        if (action.loadSceneAction.parameters.mode == LoadSceneMode.Single)
-                            _sceneIds.Clear();
-                        _sceneIds.Add(action.loadSceneAction.sceneID);
-                        break;
-                    case SceneActionType.LoadAddressable:
-                        if (action.loadAddressableSceneAction.parameters.mode == LoadSceneMode.Single)
-                            _sceneIds.Clear();
-                        _sceneIds.Add(action.loadAddressableSceneAction.sceneID);
-                        break;
-                    case SceneActionType.Unload:
-                        _sceneIds.Remove(action.unloadSceneAction.sceneID);
-                        break;
-                }
-            }
-
+            // A late joiner needs the latest live binding for each ID. Older
+            // bindings may name a different path after a migration or ID wrap.
             for (int i = _actions.Count - 1; i >= 0; i--)
             {
                 var action = _actions[i];
+                bool single;
                 switch (action.type)
                 {
                     case SceneActionType.Load:
-                        if (!_sceneIds.Contains(action.loadSceneAction.sceneID))
+                        single = action.loadSceneAction.parameters.mode == LoadSceneMode.Single;
+                        if (!_sceneIds.Add(action.loadSceneAction.sceneID))
                             _actions.RemoveAt(i);
                         break;
                     case SceneActionType.LoadAddressable:
-                        if (!_sceneIds.Contains(action.loadAddressableSceneAction.sceneID))
+                        single = action.loadAddressableSceneAction.parameters.mode == LoadSceneMode.Single;
+                        if (!_sceneIds.Add(action.loadAddressableSceneAction.sceneID))
                             _actions.RemoveAt(i);
                         break;
                     case SceneActionType.Unload:
-                        if (!_sceneIds.Contains(action.unloadSceneAction.sceneID))
-                            _actions.RemoveAt(i);
-                        break;
+                        _sceneIds.Add(action.unloadSceneAction.sceneID);
+                        _actions.RemoveAt(i);
+                        continue;
+                    default:
+                        continue;
                 }
+                if (!single)
+                    continue;
+                _actions.RemoveRange(0, i);
+                break;
             }
         }
 

@@ -70,13 +70,11 @@ namespace PurrNet.Modules
             if (identity.id == null)
                 return false;
 
-            _owners[identity.id.Value] = player;
-
-            var oldOwner = identity.GetOwner(_asServer);
-
-            // Remove from old owner's owned list
-            if (oldOwner.HasValue && oldOwner.Value != player && _playerOwnedIds.TryGetValue(oldOwner.Value, out var owned))
-                owned.Remove(identity.id.Value);
+            var id = identity.id.Value;
+            // An identity can have been rebound before the scene index is updated.
+            if (_owners.TryGetValue(id, out var previous) && previous != player)
+                RemoveFromPlayer(previous, id);
+            _owners[id] = player;
 
             // Add to new owner's owned list
             if (!_playerOwnedIds.TryGetValue(player, out var ownedIds))
@@ -107,19 +105,18 @@ namespace PurrNet.Modules
         {
             if (identity.id.HasValue && _owners.Remove(identity.id.Value, out var oldOwner))
             {
-                if (_playerOwnedIds.TryGetValue(oldOwner, out var ownedIds))
-                {
-                    ownedIds.Remove(identity.id.Value);
-
-                    if (ownedIds.Count == 0)
-                        _playerOwnedIds.Remove(oldOwner);
-                }
-
+                RemoveFromPlayer(oldOwner, identity.id.Value);
                 identity.SetOwnerForRole(_asServer, null);
                 return true;
             }
 
             return false;
+        }
+
+        private void RemoveFromPlayer(PlayerID player, NetworkID id)
+        {
+            if (_playerOwnedIds.TryGetValue(player, out var ids) && ids.Remove(id) && ids.Count == 0)
+                _playerOwnedIds.Remove(player);
         }
     }
 }

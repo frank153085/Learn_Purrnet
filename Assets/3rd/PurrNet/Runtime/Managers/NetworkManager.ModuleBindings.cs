@@ -28,6 +28,40 @@ namespace PurrNet
                 _asServer = asServer;
             }
 
+            // GenericTransport registers modules before starting the socket. A stop
+            // requested during registration must also stop the socket it is about to open.
+            private bool _startingTransport;
+            private bool _stopAfterStart;
+
+            public void StartTransport(NetworkManager manager)
+            {
+                if (_startingTransport) return;
+                _startingTransport = true;
+                try
+                {
+                    manager._messagePump.ResetSendClock();
+                    if (_asServer) manager._transport.StartServer(manager);
+                    else manager._transport.StartClient(manager);
+                }
+                finally
+                {
+                    _startingTransport = false;
+                    if (_stopAfterStart)
+                    {
+                        _stopAfterStart = false;
+                        if (_asServer) manager.StopServer();
+                        else manager.StopClient();
+                    }
+                }
+            }
+
+            public bool DeferStopDuringStart()
+            {
+                if (!_startingTransport) return false;
+                _stopAfterStart = true;
+                return true;
+            }
+
             private void BindTicks(NetworkManager manager, TickManager next)
             {
                 Action preTick = _asServer ? manager.OnServerPreTick : manager.OnClientPreTick;
@@ -102,29 +136,36 @@ namespace PurrNet
                 if (!modules.Cleanup())
                     return;
 
-                if (_asServer)
-                    manager._isServerTicking = false;
-
-                modules.UnregisterModules();
-                ClearAfterDisconnect(manager);
-
-                // Shutdown listeners still see Disconnecting until all cleanup has finished.
-                manager._subscriptions.NotifyShutdown(manager, _asServer);
-                cleanupPending = false;
+                Unregister(manager, in modules);
             }
 
-            private void ClearAfterDisconnect(NetworkManager manager)
+            public void Unregister(NetworkManager manager, in ModulesCollection modules)
             {
+                if (_asServer)
+                {
+                    manager._isServerTicking = false;
+                    if (modules.TryGetModule(out HierarchyFactory hierarchy))
+                        foreach (var validate in manager._clientSpawnValidators)
+                            hierarchy.onClientSpawnValidate -= validate;
+                }
+
+                modules.UnregisterModules();
                 BindTicks(manager, null);
                 BindPlayers(manager, null);
-                // Ordinary teardown drops the scene references without rebinding
-                // their events and keeps both broadcasters until the next start.
-                scenePlayers = null;
+                BindScenePlayers(manager, null);
+                BindServerAuth(manager, null);
                 ClearSessionReferences();
+
+                // Explicit stops and transport losses converge here. Stop consumes
+                // the role once, even if the transport already sent its notification.
+                try { manager._subscriptions.Stop(manager, _asServer); }
+                finally { cleanupPending = false; }
             }
 
             private void ClearSessionReferences()
             {
+                broadcast = null;
+                playersBroadcast = null;
                 scenes = null;
                 rpc = null;
                 lod = null;
@@ -165,8 +206,6 @@ namespace PurrNet
             private void ClearAfterPromotion()
             {
                 // Tick, player and scene player handlers have already moved to the server.
-                broadcast = null;
-                playersBroadcast = null;
                 ClearSessionReferences();
                 cleanupPending = false;
             }

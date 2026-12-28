@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using PurrNet.Pooling;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -10,8 +11,6 @@ namespace PurrNet.Modules
         public static event Action<Scene> onPreSceneLoad;
 
         public static event Action<Scene> onPostSceneLoad;
-
-        private static readonly List<NetworkIdentity> _sceneIdentities = new List<NetworkIdentity>();
 
         public static void GetSceneIdentities(Scene scene, List<NetworkIdentity> networkIdentities, bool includeInstantiated = false)
         {
@@ -50,6 +49,8 @@ namespace PurrNet.Modules
                 rootGameObjects = orderedRoot;
             }
 
+            // Awake can synchronously enumerate another scene.
+            var identities = ListPool<NetworkIdentity>.Instantiate();
             try
             {
                 for (var i = 0; i < rootGameObjects.Count; i++)
@@ -59,17 +60,17 @@ namespace PurrNet.Modules
                     if (!rootObject || rootObject.scene.handle != scene.handle) continue;
                     if (rootObject.TryGetComponent<PurrNetPoolRoot>(out _)) continue;
 
-                    rootObject.gameObject.GetComponentsInChildren(true, _sceneIdentities);
+                    rootObject.gameObject.GetComponentsInChildren(true, identities);
 
-                    if (_sceneIdentities.Count == 0) continue;
+                    if (identities.Count == 0) continue;
 
                     rootObject.gameObject.MakeSureAwakeIsCalled();
-                    networkIdentities.AddRange(_sceneIdentities);
+                    networkIdentities.AddRange(identities);
                 }
             }
             finally
             {
-                _sceneIdentities.Clear();
+                ListPool<NetworkIdentity>.Destroy(identities);
             }
 
             onPostSceneLoad?.Invoke(scene);
