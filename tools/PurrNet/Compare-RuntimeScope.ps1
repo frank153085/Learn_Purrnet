@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Candidate,
     [Parameter(Mandatory)][string]$BaselineTypes,
     [Parameter(Mandatory)][string]$CandidateTypes,
-    [Parameter(Mandatory)][string]$Destination
+    [Parameter(Mandatory)][string]$Destination,
+    [ValidateSet('eadd859','f74359a')][string]$BaselineRevision = 'eadd859'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -25,13 +26,19 @@ $after = Read-Inventory $Candidate Path
 $oldTypes = Read-Inventory $BaselineTypes Type
 $newTypes = Read-Inventory $CandidateTypes Type
 $prefix = 'Runtime/'
-if ($scope.Count -ne 503 -or @($before.Keys | Where-Object { $_.StartsWith($prefix) }).Count -ne 503) {
-    throw 'Expected the 503-file eadd859 baseline'
+if ($scope.Count -ne 503) { throw 'Expected the frozen 503-file eadd859 inventory' }
+$additions = @{ 'CoreModules/HierarchyV2/HierarchyV2.Lifecycle.cs' = '1.01' }
+if ($BaselineRevision -eq 'f74359a') {
+    foreach ($file in $additions.Keys) {
+        $scope.Add($file, [pscustomobject]@{ Task = $additions[$file] })
+    }
+}
+if (@($before.Keys | Where-Object { $_.StartsWith($prefix) }).Count -ne $scope.Count) {
+    throw "Expected the $($scope.Count)-file $BaselineRevision baseline"
 }
 foreach ($file in $scope.Keys) {
     if (!$before.ContainsKey("$prefix$file")) { throw "Missing baseline file $file" }
 }
-$additions = @{ 'CoreModules/HierarchyV2/HierarchyV2.Lifecycle.cs' = '1.01' }
 $paths = [Collections.Generic.SortedSet[string]]::new($before.Keys, [StringComparer]::Ordinal)
 $paths.UnionWith($after.Keys)
 $files = foreach ($path in $paths) {

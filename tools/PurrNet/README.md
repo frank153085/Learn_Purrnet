@@ -181,3 +181,28 @@ $capacity = Get-ChildItem "$game/obj/ArenaQA" -Directory -Filter 'Capacity-*' | 
 ```
 
 回退演练使用全新输出目录，把检查点与 `-PreviousResults` 同时换成要恢复的版本及其验收输出，必要时加 `-NoCoverage`。逐名核对三份 XML 与输入摘要，无须切换当前工作区或删除后续提交。
+
+## 复现 [Runtime 瘦身复核](../../doc/purrnet-slim.md)
+
+从上一轮完成时的 `f74359a` 开始，沿用原始专项和迁移记录。候选用 [Migrations-slim.csv](Migrations-slim.csv) 另外核对 6 项原先直接操作旧位姿分组的测试。新用例验证真实发送路径上的玩家隔离、补发和确认窗口。所有输出目录需为空或尚未创建，具体以各脚本为准。
+
+```powershell
+$root = 'obj/verify-slim'
+$base = "$root/base"
+$new = "$root/current"
+$revision = 'b463d79'
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination $base -Stage Fixed -Checkpoint f74359a `
+    -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination $new -Stage Fixed -Checkpoint $revision `
+    -PreviousResults $base -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations-slim.csv
+foreach ($run in $base,$new) {
+    & ./tools/PurrNet/Get-ReviewMetrics.ps1 -ProjectPath "$run/Project" -Destination "$run/metrics"
+    & ./tools/PurrNet/Get-RuntimeCoverage.ps1 -Lcov "$run/Coverage/Report/lcov.info" `
+        -Manifest "$run/source-files.csv" -Output "$run/lines.csv"
+}
+& ./tools/PurrNet/Compare-RuntimeScope.ps1 -BaselineRevision f74359a `
+    -Baseline "$base/source-files.csv" -Candidate "$new/source-files.csv" `
+    -BaselineTypes "$base/metrics/types.csv" -CandidateTypes "$new/metrics/types.csv" -Destination "$root/scope"
+```
+
+`-BaselineRevision f74359a` 在内存中把 `HierarchyV2.Lifecycle.cs` 归入 1.01，逐条检查基线 504 条路径。省略参数仍校验原始 503 条。用 `scope/files.csv` 的 Task 和 Path 关联 `methods.csv` 的 Source（去行号）和覆盖表的 RuntimeFile（去路径前缀 `Runtime/` 后连接）。协议对照分别导出 `eadd859`、`f74359a` 和 `$revision`，按上一节运行游戏构建、注册、双向读写、联机和容量检查。
