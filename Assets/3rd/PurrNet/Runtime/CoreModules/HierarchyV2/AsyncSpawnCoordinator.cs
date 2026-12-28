@@ -382,7 +382,7 @@ namespace PurrNet.Modules
             }
 
             var createdNids = DisposableList<NetworkIdentity>.Create(16);
-            if (!HierarchyV2.TryApplyPrototypeToExisting(state.result, state.packet.prototype, createdNids.list,
+            if (!state.packet.prototype.TryApplyToExisting(state.result, createdNids.list,
                     out var shouldActivate))
             {
                 createdNids.Dispose();

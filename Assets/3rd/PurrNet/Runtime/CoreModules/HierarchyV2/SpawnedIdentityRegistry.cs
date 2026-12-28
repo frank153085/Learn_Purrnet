@@ -14,6 +14,33 @@ namespace PurrNet.Modules
         private NetworkIdentity _destroying;
         private HashSet<NetworkIdentity> _nestedDestructions;
         private int _holes;
+        private ulong _nextId;
+
+        public void ResetAllocation() => _nextId = 0;
+
+        public void Observe(NetworkID id)
+        {
+            if (id.id.value >= _nextId)
+                _nextId = id.id.value + 1;
+        }
+
+        public NetworkID Reserve(PlayerID scope, int count = 1)
+        {
+            if (count < 1)
+                throw new System.ArgumentOutOfRangeException(nameof(count));
+
+            var start = new NetworkID(_nextId, scope);
+            _nextId += (ulong)count;
+            return start;
+        }
+
+        // Local prefab traversal reserves the root first, then steps past each sibling
+        // group. The next group starts at the resulting cursor, even after reentry.
+        public NetworkID AdvanceGroup(PlayerID scope, int siblings)
+        {
+            _nextId += (uint)siblings;
+            return new NetworkID(_nextId, scope);
+        }
 
         private sealed class ReferenceIdentityComparer : IEqualityComparer<NetworkIdentity>
         {

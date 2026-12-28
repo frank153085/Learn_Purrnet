@@ -49,6 +49,17 @@ namespace PurrNet.Modules
         public bool IsPending(NetworkIdentity identity) =>
             _pending.Contains(identity) || (_flushingLocal && _draining.Contains(identity));
 
+        public bool TryBeginHostCatchup(NetworkIdentity identity)
+        {
+            if (identity is null || !identity.isSpawned || identity.IsSpawned(false) ||
+                !identity.id.HasValue || IsPending(identity))
+                return false;
+
+            identity.SetIsSpawned(true, false);
+            identity.TriggerEarlySpawnEvent(false);
+            return true;
+        }
+
         public void CancelLocal(NetworkIdentity identity)
         {
             _pending.Remove(identity);

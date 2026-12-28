@@ -190,7 +190,7 @@ namespace PurrNet.Modules
 
                     result = FinalizePrototypeInstance(result, prototype, shouldActivate);
                     var actual = HierarchyPool.GetFullPrototype(result.transform, null, true);
-                    bool shapeMatches = HaveMatchingNetworkFramework(prototype, actual);
+                    bool shapeMatches = prototype.HasSameFramework(actual);
                     actual.Dispose();
                     if (!shapeMatches)
                     {

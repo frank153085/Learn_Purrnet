@@ -47,7 +47,13 @@ namespace PurrNet.Modules
         /// <summary>Identities spawned in this scene, in spawn order (entries can be null or destroyed).</summary>
         internal List<NetworkIdentity> spawnedIdentities => _registry.ordered;
 
-        private ulong _nextId;
+        private readonly SpawnLifecycle _lifecycle;
+
+        private NetworkID? RegisteredId(NetworkIdentity identity)
+        {
+            var id = identity.GetNetworkID(_asServer) ?? identity.id;
+            return id.HasValue && _registry.IsRegistered(id.Value, identity) ? id : null;
+        }
 
         /// <summary>
         /// Invoked to validate the spawning of a client-side object before it is instantiated.
@@ -87,8 +93,8 @@ namespace PurrNet.Modules
         /// </summary>
         public event IdentityAction onEarlyIdentityAdded
         {
-            add => _earlyAdded.Add(value);
-            remove => _earlyAdded.Remove(value);
+            add => _lifecycle.early.Add(value);
+            remove => _lifecycle.early.Remove(value);
         }
 
         /// <summary>
@@ -98,8 +104,8 @@ namespace PurrNet.Modules
         /// </summary>
         public event IdentityAction onIdentityAdded
         {
-            add => _added.Add(value);
-            remove => _added.Remove(value);
+            add => _lifecycle.added.Add(value);
+            remove => _lifecycle.added.Remove(value);
         }
 
         /// <summary>
@@ -159,6 +165,7 @@ namespace PurrNet.Modules
             _asServer = asServer;
             _playersManager = playersManager;
             _parentChanges = new ParentChanges(this);
+            _lifecycle = new SpawnLifecycle(RegisteredId, ManualDespawn, Despawn);
             _observerEvents = new ObserverEventBatch((player, nid) => onLateObserverAdded?.Invoke(player, nid),
                 (player, nid) => onObserverAdded?.Invoke(player, nid));
             _spawnBatches = new SpawnPacketBatcher(sceneId, playersManager, ProcessSpawnBatch,
@@ -180,7 +187,7 @@ namespace PurrNet.Modules
         public void PromoteToServerModule()
         {
             _asServer = true;
-            _nextId = default;
+            _registry.ResetAllocation();
             _isDisposed = false;
 
             // Enable() only does this for a hierarchy that started as the server's.
@@ -194,8 +201,8 @@ namespace PurrNet.Modules
                 if (identity is null)
                     continue;
 
-                if (identity.id.HasValue && identity.id.Value.id.value >= _nextId)
-                    _nextId = identity.id.Value.id.value + 1;
+                if (identity.id.HasValue)
+                    _registry.Observe(identity.id.Value);
 
                 // A player that comes back keeps counting after the objects it already spawned.
                 if (identity.id.HasValue && !identity.id.Value.scope.isServer)
@@ -207,7 +214,7 @@ namespace PurrNet.Modules
 
         public void PostPromoteToServerModule()
         {
-            using var callbacks = BeginLifecycleBatch();
+            using var callbacks = _lifecycle.BeginBatch();
             for (var i = 0; i < spawnedIdentities.Count; i++)
             {
                 var identity = spawnedIdentities[i];
@@ -380,7 +387,7 @@ namespace PurrNet.Modules
             ClearAsyncSpawnState();
             _receiver.pending.ClearLocalEchoes();
             isReadyToSpawn = false;
-            _nextId = default;
+            _registry.ResetAllocation();
             _isPlayerReady = false;
 
             var hash = HashSetPool<NetworkIdentity>.Instantiate();
@@ -488,8 +495,7 @@ namespace PurrNet.Modules
 
         private void OnNetworkIDReceived(NetworkID nid)
         {
-            if (nid.id >= _nextId)
-                _nextId = nid.id.value + 1;
+            _registry.Observe(nid);
 
             isReadyToSpawn = true;
         }
@@ -550,7 +556,7 @@ namespace PurrNet.Modules
                 _observerEvents.DrainFor(list);
             }
 
-            using var callbacks = BeginLifecycleBatch();
+            using var callbacks = _lifecycle.BeginBatch();
             bool isHost = IsServerHost();
 
             for (var i = 0; i < count; i++)
@@ -562,7 +568,7 @@ namespace PurrNet.Modules
                 if (!nid || !nid.IsSpawned(_asServer)) continue;
                 if (_asServer && isHost)
                     nid.TriggerSpawnEvent(false);
-                _added.Notify(nid);
+                _lifecycle.added.Notify(nid);
             }
         }
 
@@ -710,7 +716,9 @@ namespace PurrNet.Modules
             }
         }
 
-        void IRemoteSpawnScene.RollbackFailedIdentity(NetworkIdentity identity)
+        void IRemoteSpawnScene.RollbackFailedIdentity(NetworkIdentity identity) => RollbackFailedIdentity(identity);
+
+        private void RollbackFailedIdentity(NetworkIdentity identity)
         {
             if (!identity)
                 return;
@@ -721,7 +729,7 @@ namespace PurrNet.Modules
             if (!_registry.Rollback(identity))
                 return;
 
-            CancelDeferredDespawn(identity);
+            _lifecycle.Cancel(identity);
             try
             {
                 onIdentityRemoved?.Invoke(identity);
@@ -1440,61 +1448,13 @@ namespace PurrNet.Modules
         internal void InternalSpawn(GameObject gameObject, bool instantiateRemotelyAsync = false)
         {
             using var spawnScope = _internalSpawnMarker.Auto();
-            if (!isReadyToSpawn)
-            {
-                PurrLogger.LogError("Failed to spawn object. Hierarchy module is not ready.\n" +
-                                    "Use scene events to check when ready before spawning on client.", gameObject);
+            if (!TryPrepareLocalSpawn(gameObject, out var id, out var scope))
                 return;
-            }
-
-            if (!gameObject)
-                return;
-
-            if (!gameObject.TryGetComponent<NetworkIdentity>(out var id))
-            {
-                PurrLogger.LogError($"Failed to spawn object '{gameObject.name}'. No NetworkIdentity found.",
-                    gameObject);
-                return;
-            }
-
-            if (id.isSpawned || id.isDestroyingAsync)
-                return;
-
-            if (!id.isSetup)
-            {
-                PurrLogger.LogError($"Failed to spawn object '{gameObject.name}'. It has no prefab info, " +
-                                    "so peers could not recreate it. Register its prefab in a NetworkPrefabs asset " +
-                                    "(global or scene scoped) and instantiate it through PurrNet.", gameObject);
-                return;
-            }
-
-            if (!id.HasSpawnAuthority(_manager, _asServer))
-            {
-                PurrLogger.LogError($"Spawn failed from for '{gameObject.name}' due to lack of permissions.",
-                    gameObject);
-                return;
-            }
-
-            PlayerID scope = default;
-
-            if (!_asServer)
-            {
-                if (!_playersManager.localPlayerId.HasValue)
-                {
-                    PurrLogger.LogError($"Failed to spawn object '{gameObject.name}'. No local player id found.",
-                        gameObject);
-                    return;
-                }
-
-                scope = _playersManager.localPlayerId.Value;
-            }
 
             onPreSpawn?.Invoke(gameObject, false);
 
-            var baseNid = new NetworkID(_nextId++, scope);
             using (_setupIdentitiesMarker.Auto())
-                SetupIdsLocally(id, ref baseNid);
-            ParentChanges.Apply(id, id.parent, id.invertedPathToNearestParentArray, applyToTransform: false);
+                new LocalSpawn(this).RegisterTree(id, scope);
 
             if (!_asServer)
             {
@@ -1502,45 +1462,103 @@ namespace PurrNet.Modules
                 var prototype = HierarchyPool.GetFullPrototype(gameObject.transform, children);
                 SendSpawnPacket(default, prototype, children, false, instantiateRemotelyAsync);
             }
-            else if (_scenePlayers.TryGetPlayersInScene(_sceneId, out var players))
-            {
-                if (instantiateRemotelyAsync)
-                    ++_asyncVisibilityDepth;
-
-                try
-                {
-                    var visible = ListPool<PlayerID>.Instantiate();
-                    if (!instantiateRemotelyAsync && _asyncVisibilityDepth == 0 &&
-                        _visibility.TryRefreshSpawnForAll(players, id, visible))
-                    {
-                        if (visible.Count > 0)
-                            OnVisibleToPlayers(id.transform, visible);
-                    }
-                    else
-                    {
-                        for (var i = 0; i < players.Count; i++)
-                        {
-                            var player = players[i];
-                            _visibility.RefreshVisibilityForGameObject(player, id);
-                        }
-                    }
-
-                    ListPool<PlayerID>.Destroy(visible);
-                }
-                finally
-                {
-                    if (instantiateRemotelyAsync)
-                        --_asyncVisibilityDepth;
-                }
-
-                // Spawns of one tick go out as one batch per observer: the reliable window counts
-                // messages, so a message per spawn stalls behind it on high-latency links. Anything
-                // sent reliable-ordered before the tick's flush flushes these first (see
-                // FlushDeferredSpawns), so nothing referencing the new objects can overtake them.
-                _spawnBatches.DeferFlush();
-            }
+            else RefreshSpawnObservers(id, instantiateRemotelyAsync);
 
             AutoAssignOwnership(id);
+        }
+
+        private bool TryPrepareLocalSpawn(GameObject gameObject, out NetworkIdentity id, out PlayerID scope)
+        {
+            id = null;
+            scope = default;
+            if (!isReadyToSpawn)
+            {
+                PurrLogger.LogError("Failed to spawn object. Hierarchy module is not ready.\n" +
+                                    "Use scene events to check when ready before spawning on client.", gameObject);
+                return false;
+            }
+
+            if (!gameObject)
+                return false;
+
+            if (!gameObject.TryGetComponent<NetworkIdentity>(out id))
+            {
+                PurrLogger.LogError($"Failed to spawn object '{gameObject.name}'. No NetworkIdentity found.",
+                    gameObject);
+                return false;
+            }
+
+            if (id.isSpawned || id.isDestroyingAsync)
+                return false;
+
+            if (!id.isSetup)
+            {
+                PurrLogger.LogError($"Failed to spawn object '{gameObject.name}'. It has no prefab info, " +
+                                    "so peers could not recreate it. Register its prefab in a NetworkPrefabs asset " +
+                                    "(global or scene scoped) and instantiate it through PurrNet.", gameObject);
+                return false;
+            }
+
+            if (!id.HasSpawnAuthority(_manager, _asServer))
+            {
+                PurrLogger.LogError($"Spawn failed from for '{gameObject.name}' due to lack of permissions.",
+                    gameObject);
+                return false;
+            }
+
+            if (!_asServer)
+            {
+                if (!_playersManager.localPlayerId.HasValue)
+                {
+                    PurrLogger.LogError($"Failed to spawn object '{gameObject.name}'. No local player id found.",
+                        gameObject);
+                    return false;
+                }
+
+                scope = _playersManager.localPlayerId.Value;
+            }
+
+            return true;
+        }
+
+        private void RefreshSpawnObservers(NetworkIdentity id, bool instantiateRemotelyAsync)
+        {
+            if (!_scenePlayers.TryGetPlayersInScene(_sceneId, out var players))
+                return;
+
+            if (instantiateRemotelyAsync)
+                ++_asyncVisibilityDepth;
+
+            var visible = ListPool<PlayerID>.Instantiate();
+            try
+            {
+                if (!instantiateRemotelyAsync && _asyncVisibilityDepth == 0 &&
+                    _visibility.TryRefreshSpawnForAll(players, id, visible))
+                {
+                    if (visible.Count > 0)
+                        OnVisibleToPlayers(id.transform, visible);
+                }
+                else
+                {
+                    for (var i = 0; i < players.Count; i++)
+                    {
+                        var player = players[i];
+                        _visibility.RefreshVisibilityForGameObject(player, id);
+                    }
+                }
+            }
+            finally
+            {
+                ListPool<PlayerID>.Destroy(visible);
+                if (instantiateRemotelyAsync)
+                    --_asyncVisibilityDepth;
+            }
+
+            // Spawns of one tick go out as one batch per observer: the reliable window counts
+            // messages, so a message per spawn stalls behind it on high-latency links. Anything
+            // sent reliable-ordered before the tick's flush flushes these first (see
+            // FlushDeferredSpawns), so nothing referencing the new objects can overtake them.
+            _spawnBatches.DeferFlush();
         }
 
         private static int _supressAutoOwner;
@@ -1647,12 +1665,12 @@ namespace PurrNet.Modules
                     return;
                 }
 
-                if (TryDeferDespawn(root, gameObject, children, bypassPermissions, bypassBroadcast, destroyAsync, msPerFrame))
+                if (_lifecycle.TryDefer(root, gameObject, children, bypassPermissions, bypassBroadcast, destroyAsync, msPerFrame))
                     return;
 
                 // CompleteBeforeDespawn can run user callbacks too. Keep their requests
                 // pending until this entire tree has been unregistered and returned.
-                using var callbacks = BeginLifecycleBatch();
+                using var callbacks = _lifecycle.BeginBatch();
                 DespawnTree(gameObject, children, bypassBroadcast, destroyAsync, msPerFrame);
             }
             finally
@@ -1685,65 +1703,36 @@ namespace PurrNet.Modules
 
             bool wasDestroyAsync = _despawnDestroyAsync;
             _despawnDestroyAsync = destroyAsync;
-
-            if (_asServer)
+            try
             {
-                using (_despawnClearVisibilityMarker.Auto())
-                    _visibility.ClearVisibilityForGameObject(children[0]);
+                if (_asServer)
+                {
+                    using (_despawnClearVisibilityMarker.Auto())
+                        _visibility.ClearVisibilityForGameObject(children[0]);
+                }
 
                 using (_despawnEventsMarker.Auto())
                 {
                     for (var i = 0; i < c; i++)
                     {
                         var child = children[i];
-
                         TriggerDespawnEvent(child, child.shouldBePooled);
                     }
                 }
 
-                using (_despawnFlushMarker.Auto())
+                if (_asServer)
+                    FlushDespawnAfterRpcs(children, c);
+                else if (!bypassBroadcast)
                 {
-                    // RPCs already queued for these identities must reach observers before the
-                    // despawn. Without any, the despawn rides in this tick's spawn batch, unless
-                    // one of its ids is spawned again first (see SendSpawnPacket).
-                    for (var i = 0; i < c; i++)
-                    {
-                        var despawnedId = children[i].id;
-                        if (despawnedId.HasValue)
-                            _spawnBatches.RecordDespawn(despawnedId.Value);
-                    }
-
-                    if (_manager.HasPendingBatchedRPCs())
-                    {
-                        _manager.FlushBatchedRPCs();
-                        _spawnBatches.Flush();
-                    }
+                    _manager.FlushBatchedRPCs();
+                    if (localDespawnId.HasValue)
+                        SendDespawnPacket(default, localDespawnId.Value, false);
                 }
             }
-            else if (!bypassBroadcast)
+            finally
             {
-                for (var i = 0; i < c; i++)
-                {
-                    var child = children[i];
-
-                    TriggerDespawnEvent(child, child.shouldBePooled);
-                }
-
-                _manager.FlushBatchedRPCs();
-                if (localDespawnId.HasValue)
-                    SendDespawnPacket(default, localDespawnId.Value, false);
+                _despawnDestroyAsync = wasDestroyAsync;
             }
-            else
-            {
-                for (var i = 0; i < c; i++)
-                {
-                    var child = children[i];
-
-                    TriggerDespawnEvent(child, child.shouldBePooled);
-                }
-            }
-
-            _despawnDestroyAsync = wasDestroyAsync;
 
             using (_despawnUnregisterMarker.Auto())
             {
@@ -1763,41 +1752,94 @@ namespace PurrNet.Modules
                 HierarchyPool.PutBackInPool(pair, gameObject, false, destroyAsync, msPerFrame);
         }
 
-        private void SetupIdsLocally(NetworkIdentity root, ref NetworkID baseNid)
+        private void FlushDespawnAfterRpcs(List<NetworkIdentity> children, int c)
         {
-            bool isHost = IsServerHost();
-            using var siblings = DisposableList<NetworkIdentity>.Create(16);
-            root.GetComponents(siblings.list);
-
-            // handle root
-            for (var i = 0; i < siblings.Count; i++)
+            using (_despawnFlushMarker.Auto())
             {
-                var sibling = siblings[i];
-                sibling.SetID(new NetworkID(baseNid, (uint)i));
-                sibling.SetIdentity(_manager, this, _sceneId, _asServer, isHost);
-                RegisterIdentity(sibling, true);
-            }
+                // RPCs already queued for these identities must reach observers before the
+                // despawn. Without any, the despawn rides in this tick's spawn batch, unless
+                // one of its ids is spawned again first (see SendSpawnPacket).
+                for (var i = 0; i < c; i++)
+                {
+                    var despawnedId = children[i].id;
+                    if (despawnedId.HasValue)
+                        _spawnBatches.RecordDespawn(despawnedId.Value);
+                }
 
-            // update next id
-            _nextId += (uint)siblings.list.Count;
-            baseNid = new NetworkID(_nextId, baseNid.scope);
-
-            // handle children
-            if (root.directChildren == null)
-                return;
-
-            for (var i = 0; i < root.directChildren.Count; i++)
-            {
-                SetupIdsLocally(root.directChildren[i], ref baseNid);
+                if (_manager.HasPendingBatchedRPCs())
+                {
+                    _manager.FlushBatchedRPCs();
+                    _spawnBatches.Flush();
+                }
             }
         }
 
-        public NetworkID ReserveNetworkID()
+        // One invocation owns only the identities it initialized. A nested spawn has
+        // its own list, and a replacement with a new id survives rollback.
+        private readonly struct LocalSpawn
         {
-            if (_asServer)
-                return new NetworkID(_nextId++, default);
-            return new NetworkID(_nextId++, _playersManager.localPlayerId ?? default);
+            private readonly HierarchyV2 _scene;
+            private readonly List<(NetworkIdentity identity, NetworkID id)> _prepared;
+
+            public LocalSpawn(HierarchyV2 scene)
+            {
+                _scene = scene;
+                _prepared = ListPool<(NetworkIdentity, NetworkID)>.Instantiate();
+            }
+
+            public void RegisterTree(NetworkIdentity root, PlayerID scope)
+            {
+                try
+                {
+                    var next = _scene._registry.Reserve(scope);
+                    RegisterGroup(root, ref next);
+                    ParentChanges.Apply(root, root.parent, root.invertedPathToNearestParentArray, applyToTransform: false);
+                }
+                catch
+                {
+                    for (int i = _prepared.Count - 1; i >= 0; --i)
+                    {
+                        var (identity, id) = _prepared[i];
+                        if (!identity || !identity.id.HasValue || !identity.id.Value.Equals(id))
+                            continue;
+
+                        _scene.RollbackFailedIdentity(identity);
+                        if (identity && identity.id.HasValue && identity.id.Value.Equals(id))
+                            identity.ResetIdentity();
+                    }
+                    throw;
+                }
+                finally
+                {
+                    ListPool<(NetworkIdentity, NetworkID)>.Destroy(_prepared);
+                }
+            }
+
+            private void RegisterGroup(NetworkIdentity root, ref NetworkID next)
+            {
+                bool isHost = _scene.IsServerHost();
+                using var siblings = DisposableList<NetworkIdentity>.Create(16);
+                root.GetComponents(siblings.list);
+                for (int i = 0; i < siblings.Count; ++i)
+                {
+                    var sibling = siblings[i];
+                    var id = new NetworkID(next, (uint)i);
+                    _prepared.Add((sibling, id));
+                    sibling.SetID(id);
+                    sibling.SetIdentity(_scene._manager, _scene, _scene._sceneId, _scene._asServer, isHost);
+                    _scene.RegisterIdentity(sibling, true);
+                }
+
+                next = _scene._registry.AdvanceGroup(next.scope, siblings.Count);
+                if (root.directChildren == null)
+                    return;
+
+                for (int i = 0; i < root.directChildren.Count; ++i)
+                    RegisterGroup(root.directChildren[i], ref next);
+            }
         }
+
+        public NetworkID ReserveNetworkID() => ReserveNetworkIDs(1);
 
         /// <summary>
         /// Reserves <paramref name="count"/> consecutive network IDs and returns the first one.
@@ -1806,12 +1848,7 @@ namespace PurrNet.Modules
         [PublicAPI]
         public NetworkID ReserveNetworkIDs(int count)
         {
-            if (count <= 0)
-                throw new ArgumentOutOfRangeException(nameof(count));
-
-            var first = ReserveNetworkID();
-            _nextId += (ulong)(count - 1);
-            return first;
+            return _registry.Reserve(_asServer ? default : _playersManager.localPlayerId ?? default, count);
         }
 
         private void SpawnSceneObject(List<NetworkIdentity> children)
@@ -1823,7 +1860,7 @@ namespace PurrNet.Modules
                 var child = children[i];
                 if (child.isSceneObject)
                 {
-                    var id = new NetworkID(default, _nextId++);
+                    var id = _registry.Reserve(default);
                     child.SetID(id);
                     if (_asServer)
                     {
@@ -1920,7 +1957,7 @@ namespace PurrNet.Modules
             _manager.FlushBatchedRPCs();
             onPreFinishSpawn?.Invoke(_sceneId);
             _completions.FlushFinishes(_asServer, _asyncObservers);
-            using (BeginLifecycleBatch())
+            using (_lifecycle.BeginBatch())
                 _completions.FlushLocal(IsServerHost());
             _spawnBatches.KickFailedPlayers();
         }
@@ -1935,83 +1972,57 @@ namespace PurrNet.Modules
                 identity.TriggerSpawnEvent(false);
             }
 
-            _added.Notify(identity);
+            _lifecycle.added.Notify(identity);
         }
 
         private void CatchupClient(PlayerID playerId)
         {
-            using var callbacks = BeginLifecycleBatch();
+            using var callbacks = _lifecycle.BeginBatch();
             HashSet<NetworkIdentity> hostViewRoots = null;
             if (_playersManager.keepsHostView)
                 hostViewRoots = HashSetPool<NetworkIdentity>.Instantiate();
 
-            for (var i = 0; i < spawnedIdentities.Count; i++)
-            {
-                var identity = spawnedIdentities[i];
-                if (identity is null)
-                    continue;
-
-                if (!identity.isSpawned)
-                    continue;
-
-                if (identity.IsSpawned(false))
-                    continue;
-
-                if (!identity.id.HasValue)
-                    continue;
-
-                if (_completions.IsPending(identity))
-                    continue;
-
-                identity.SetIsSpawned(true, false);
-                identity.TriggerEarlySpawnEvent(false);
-
-                onSentSpawnPacket?.Invoke(playerId, _sceneId, identity.id.Value);
-
-                if (identity.TryAddObserver(playerId))
-                    _observerEvents.Add(playerId, identity, false);
-
-                identity.TriggerSpawnEvent(false);
-                if (!identity || !identity.IsSpawned(false)) continue;
-                _added.Notify(identity);
-
-                if (hostViewRoots != null)
-                {
-                    var root = identity.GetRootIdentity();
-                    if (root)
-                        hostViewRoots.Add(root);
-                }
-            }
-
-            if (hostViewRoots == null)
-                return;
-
-            foreach (var root in hostViewRoots)
-            {
-                if (root)
-                    SpawnForHostView(playerId, root);
-            }
-
-            HashSetPool<NetworkIdentity>.Destroy(hostViewRoots);
-
-            if (!_spawnBatches.TryTakeHostView(out var batch))
-                return;
-
             try
             {
-                _playersManager.Send(PlayerID.hostView, batch);
+                for (var i = 0; i < spawnedIdentities.Count; i++)
+                {
+                    var identity = spawnedIdentities[i];
+                    if (!_completions.TryBeginHostCatchup(identity))
+                        continue;
 
-                for (var i = 0; i < batch.spawnPackets.Count; i++)
-                    _completions.EnqueueFinish(batch.spawnPackets[i].packetIdx);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
+                    onSentSpawnPacket?.Invoke(playerId, _sceneId, identity.id.Value);
+
+                    if (identity.TryAddObserver(playerId))
+                        _observerEvents.Add(playerId, identity, false);
+
+                    identity.TriggerSpawnEvent(false);
+                    if (!identity || !identity.IsSpawned(false)) continue;
+                    _lifecycle.added.Notify(identity);
+
+                    if (hostViewRoots != null)
+                    {
+                        var root = identity.GetRootIdentity();
+                        if (root)
+                            hostViewRoots.Add(root);
+                    }
+                }
+
+                if (hostViewRoots == null)
+                    return;
+
+                foreach (var root in hostViewRoots)
+                {
+                    if (root)
+                        SpawnForHostView(playerId, root);
+                }
             }
             finally
             {
-                batch.Dispose();
+                if (hostViewRoots != null)
+                    HashSetPool<NetworkIdentity>.Destroy(hostViewRoots);
             }
+
+            _spawnBatches.FlushHostView(_completions);
         }
 
         private void SpawnForHostView(PlayerID observer, NetworkIdentity root)
@@ -2083,111 +2094,6 @@ namespace PurrNet.Modules
         public GameObject CreatePrototype(GameObjectPrototype prototype, List<NetworkIdentity> createdNids) =>
             _prototypes.CreatePrototype(prototype, createdNids);
 
-        internal static bool TryApplyPrototypeToExisting(GameObject result, GameObjectPrototype prototype,
-            List<NetworkIdentity> createdNids, out bool shouldActivate)
-        {
-            shouldActivate = false;
-            if (!result || prototype.framework.Count == 0 ||
-                !result.TryGetComponent<NetworkIdentity>(out var root))
-                return false;
-
-            var actual = HierarchyPool.GetFullPrototype(result.transform, null, true);
-            try
-            {
-                if (!HaveMatchingNetworkFramework(prototype, actual))
-                    return false;
-            }
-            finally
-            {
-                actual.Dispose();
-            }
-
-            var queue = new Queue<NetworkIdentity>();
-            queue.Enqueue(root);
-
-            for (var i = 0; i < prototype.framework.Count; i++)
-            {
-                if (queue.Count == 0)
-                    return false;
-
-                var pieceRoot = queue.Dequeue();
-                if (!pieceRoot)
-                    return false;
-
-                var current = prototype.framework[i];
-                var siblings = ListPool<NetworkIdentity>.Instantiate();
-                pieceRoot.gameObject.GetComponents(siblings);
-
-                if (siblings.Count == 0)
-                {
-                    ListPool<NetworkIdentity>.Destroy(siblings);
-                    return false;
-                }
-
-                for (var siblingIndex = 0; siblingIndex < siblings.Count; siblingIndex++)
-                {
-                    var sibling = siblings[siblingIndex];
-                    sibling.SetID(new NetworkID(current.id, (ulong)siblingIndex));
-                    sibling.parent = i == 0 ? null : sibling.GetNearestParent();
-                    sibling.invertedPathToNearestParentArray = current.inversedRelativePath;
-                }
-                ListPool<NetworkIdentity>.Destroy(siblings);
-
-                var directChildren = pieceRoot.directChildren;
-                for (var childIndex = 0; childIndex < directChildren.Count; childIndex++)
-                    queue.Enqueue(directChildren[childIndex]);
-
-                current.localTransform.Apply(pieceRoot.transform);
-                if (i != 0 && pieceRoot.gameObject.activeSelf != current.isActive)
-                    pieceRoot.gameObject.SetActive(current.isActive);
-            }
-
-            if (queue.Count != 0)
-                return false;
-
-            shouldActivate = prototype.framework[0].isActive;
-            if (!shouldActivate && result.activeSelf)
-                result.SetActive(false);
-
-            if (createdNids != null)
-            {
-                var ordered = HierarchyPool.GetFullPrototype(result.transform, createdNids, true);
-                ordered.Dispose();
-            }
-            return true;
-        }
-
-        private static bool HaveMatchingNetworkFramework(GameObjectPrototype expected, GameObjectPrototype actual)
-        {
-            if (expected.framework.Count != actual.framework.Count)
-                return false;
-
-            for (var i = 0; i < expected.framework.Count; i++)
-            {
-                var a = expected.framework[i];
-                var b = actual.framework[i];
-                if (!a.pid.Equals(b.pid) || a.childCount != b.childCount ||
-                    !HaveMatchingPath(a.inversedRelativePath, b.inversedRelativePath))
-                    return false;
-            }
-            return true;
-        }
-
-        private static bool HaveMatchingPath(int[] a, int[] b)
-        {
-            int aLength = a?.Length ?? 0;
-            int bLength = b?.Length ?? 0;
-            if (aLength != bLength)
-                return false;
-
-            for (var i = 0; i < aLength; i++)
-            {
-                if (a![i] != b![i])
-                    return false;
-            }
-            return true;
-        }
-
         /// <summary>
         /// For manual spawning of identities with custom spawn data.
         /// Custom data is deserialized after identity setup and before early-spawn callbacks.
@@ -2214,7 +2120,7 @@ namespace PurrNet.Modules
             identity.TriggerEarlySpawnEvent(_asServer);
             if (isHost) identity.TriggerEarlySpawnEvent(false);
 
-            _earlyAdded.Notify(identity);
+            _lifecycle.early.Notify(identity);
         }
 
         /// <summary>
@@ -2226,7 +2132,7 @@ namespace PurrNet.Modules
             if (!_asServer && !identity.IsSpawned(false))
                 return;
 
-            if (TryDeferDespawn(identity, null, null))
+            if (_lifecycle.TryDefer(identity, null, null))
                 return;
 
             var id = identity.GetNetworkID(_asServer) ?? identity.id;
@@ -2287,7 +2193,7 @@ namespace PurrNet.Modules
                 !identity.IsSpawned(_asServer) || identity.HasCompletedSpawn(_asServer))
                 return;
 
-            using var callbacks = BeginLifecycleBatch();
+            using var callbacks = _lifecycle.BeginBatch();
             bool isHost = IsServerHost();
 
             identity.TriggerOnSpawnReceived();
@@ -2297,7 +2203,7 @@ namespace PurrNet.Modules
             if (!identity || !identity.IsSpawned(_asServer)) return;
             if (isHost) identity.TriggerSpawnEvent(false);
 
-            _added.Notify(identity);
+            _lifecycle.added.Notify(identity);
         }
 
         /// <summary>
@@ -2404,7 +2310,7 @@ namespace PurrNet.Modules
             if (_asServer && _manager.isClient)
                 identity.TriggerEarlySpawnEvent(false);
 
-            _earlyAdded.Notify(identity);
+            _lifecycle.early.Notify(identity);
         }
 
         private void TriggerDespawnEvent(NetworkIdentity identity, bool preserveModules = false)
@@ -2426,7 +2332,7 @@ namespace PurrNet.Modules
         {
             _observerEvents.Remove(identity);
             _asyncObservers.RemoveFailedRoot(id);
-            CancelDeferredDespawn(identity);
+            _lifecycle.Cancel(identity);
             _registry.Remove(id, identity);
             using (UnregisterCallbacksMarker.Auto())
                 onIdentityRemoved?.Invoke(identity);
@@ -2456,7 +2362,7 @@ namespace PurrNet.Modules
             if (!_registry.IsRegistered(id.Value, identity))
                 return;
 
-            CancelDeferredDespawn(identity);
+            _lifecycle.Cancel(identity);
             _registry.Remove(id.Value, identity);
             onIdentityRemoved?.Invoke(identity);
         }

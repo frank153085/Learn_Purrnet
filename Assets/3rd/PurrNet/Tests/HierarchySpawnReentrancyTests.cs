@@ -23,6 +23,9 @@ namespace PurrNet.Tests
         {
             public readonly List<string> calls = new();
             public Action duringServerSpawn;
+            public Action initialize;
+
+            protected override void OnInitializeModules() => initialize?.Invoke();
             public Action duringSharedSpawn;
 
             protected override void OnSpawned(bool asServer)
@@ -163,6 +166,31 @@ namespace PurrNet.Tests
             Assert.IsTrue(probe.isInPool, probe.name);
             Assert.IsFalse(probe.IsSpawned(true) || probe.IsSpawned(false) || probe.isFullySpawned, probe.name);
             Assert.IsNull(probe.networkManager, probe.name);
+        }
+
+        [UnityTest]
+        public IEnumerator FailedChildInitializationRollsBackOnlyItsOwnTree()
+        {
+            yield return StartNetwork();
+            var root = CreateProbe("Root");
+            var child = CreateProbe("Failing child", root);
+            var other = CreateProbe("Nested spawn");
+            NetworkID rootId = default, nestedId = default;
+            child.initialize = () =>
+            {
+                rootId = root.id.Value;
+                nestedId = Spawn(other);
+                throw new InvalidOperationException("child failed");
+            };
+
+            Assert.Throws<InvalidOperationException>(() => Spawn(root));
+            _server.PostNetworkMessages();
+            Assert.IsFalse(_server.TryGetIdentity(rootId, out _));
+            Assert.IsFalse(root.isSpawned);
+            Assert.IsFalse(child.isSpawned);
+            Assert.IsTrue(_server.TryGetIdentity(nestedId, out var survivor));
+            Assert.AreSame(other, survivor);
+            Assert.IsTrue(other.isFullySpawned);
         }
 
         [UnityTest]

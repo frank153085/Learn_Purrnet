@@ -567,6 +567,14 @@ namespace PurrNet.Modules
             var traversal = traversalLease.list;
             nodes.Add(new PrototypeNode { transform = root, identity = rootId, parent = -1 });
             traversal.Add(0);
+            CollectPrototypeNodes(components, rootEnd, observer, includeUnspawnedChildren, allChildren, nodes, traversal);
+            WritePrototypeBreadthFirst(framework, nodes, traversal);
+            return true;
+        }
+
+        private static void CollectPrototypeNodes(List<NetworkIdentity> components, int rootEnd, PlayerID? observer,
+            bool includeUnspawnedChildren, List<NetworkIdentity> allChildren, List<PrototypeNode> nodes, List<int> traversal)
+        {
             Transform excludedRoot = null;
 
             // Unity returns components depth-first. Group siblings on the same GameObject and
@@ -623,7 +631,11 @@ namespace PurrNet.Modules
                 AppendComponents(components, start, end, allChildren);
                 start = end;
             }
+        }
 
+        private static void WritePrototypeBreadthFirst(DisposableList<GameObjectFrameworkPiece> framework,
+            List<PrototypeNode> nodes, List<int> traversal)
+        {
             // The wire framework is breadth-first; custom serialization follows the depth-first
             // component order appended above. Reuse the ancestry stack as the breadth-first queue.
             traversal.Clear();
@@ -640,7 +652,6 @@ namespace PurrNet.Modules
                     child = nodes[child].nextSibling;
                 }
             }
-            return true;
         }
 
         private static int SkipExcludedSubtree(List<NetworkIdentity> components, int start, ref Transform root)

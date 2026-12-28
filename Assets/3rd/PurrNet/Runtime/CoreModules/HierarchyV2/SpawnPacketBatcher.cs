@@ -86,6 +86,28 @@ namespace PurrNet.Modules
         }
 
         // Catch-up sends this batch directly and assumes responsibility for disposal.
+        public void FlushHostView(ISpawnFinishQueue finishes)
+        {
+            if (!TryTakeHostView(out var batch))
+                return;
+
+            try
+            {
+                _players.Send(PlayerID.hostView, batch);
+
+                for (var i = 0; i < batch.spawnPackets.Count; i++)
+                    finishes.EnqueueFinish(batch.spawnPackets[i].packetIdx);
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogException(e);
+            }
+            finally
+            {
+                batch.Dispose();
+            }
+        }
+
         public bool TryTakeHostView(out SpawnPacketBatch batch) =>
             _spawnPackets.Remove(PlayerID.hostView, out batch);
 

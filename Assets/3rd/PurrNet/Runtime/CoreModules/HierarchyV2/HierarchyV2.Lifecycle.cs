@@ -4,12 +4,26 @@ using UnityEngine;
 
 namespace PurrNet.Modules
 {
-    public partial class HierarchyV2
+    // Only the outermost callback batch may release deferred objects.
+    [DontPack]
+    internal sealed class SpawnLifecycle
     {
+        private readonly Func<NetworkIdentity, NetworkID?> _registeredId;
+        private readonly Action<NetworkIdentity> _manual;
+        private readonly Action<GameObject, bool, bool, bool, float> _despawn;
+
+        public SpawnLifecycle(Func<NetworkIdentity, NetworkID?> registeredId, Action<NetworkIdentity> manual,
+            Action<GameObject, bool, bool, bool, float> despawn)
+        {
+            _registeredId = registeredId;
+            _manual = manual;
+            _despawn = despawn;
+        }
+
         // Cache a stable snapshot on subscription changes, not once per identity.
         // A failed listener must not prevent other modules from observing the spawn.
         [DontPack]
-        private struct SpawnListeners
+        internal struct SpawnListeners
         {
             private IdentityAction _listeners;
             private Delegate[] _snapshot;
@@ -39,8 +53,8 @@ namespace PurrNet.Modules
             }
         }
 
-        private SpawnListeners _earlyAdded;
-        private SpawnListeners _added;
+        public SpawnListeners early;
+        public SpawnListeners added;
 
         // A shared spawn callback may run between the two host roles. Returning
         // the object here would let the second role write into the next lifetime.
@@ -48,14 +62,14 @@ namespace PurrNet.Modules
         private List<DespawnRequest> _deferredDespawns;
         private bool _drainingDespawns;
 
-        private LifecycleBatch BeginLifecycleBatch() => new(this);
+        public LifecycleBatch BeginBatch() => new(this);
 
         [DontPack]
-        private readonly struct LifecycleBatch : IDisposable
+        public readonly struct LifecycleBatch : IDisposable
         {
-            private readonly HierarchyV2 _owner;
+            private readonly SpawnLifecycle _owner;
 
-            public LifecycleBatch(HierarchyV2 owner)
+            public LifecycleBatch(SpawnLifecycle owner)
             {
                 _owner = owner;
                 ++owner._lifecycleDepth;
@@ -80,15 +94,15 @@ namespace PurrNet.Modules
             public float msPerFrame;
         }
 
-        private bool TryDeferDespawn(NetworkIdentity identity, GameObject tree, List<NetworkIdentity> children,
+        public bool TryDefer(NetworkIdentity identity, GameObject tree, List<NetworkIdentity> children,
             bool bypassPermissions = false, bool bypassBroadcast = false, bool destroyAsync = false, float msPerFrame = 0)
         {
             if (_lifecycleDepth == 0)
                 return false;
 
             // During callbacks an obsolete or duplicate request is consumed, never run inline.
-            var id = identity.GetNetworkID(_asServer) ?? identity.id;
-            if (!id.HasValue || !_registry.IsRegistered(id.Value, identity))
+            var id = _registeredId(identity);
+            if (!id.HasValue)
                 return true;
 
             _deferredDespawns ??= new List<DespawnRequest>();
@@ -115,7 +129,7 @@ namespace PurrNet.Modules
 
         // Called before removal listeners. A listener may re-register even the
         // same object with the same ID, so an ID check at drain time isn't enough.
-        private void CancelDeferredDespawn(NetworkIdentity identity)
+        public void Cancel(NetworkIdentity identity)
         {
             if (_deferredDespawns == null)
                 return;
@@ -141,14 +155,13 @@ namespace PurrNet.Modules
                     var request = _deferredDespawns[0];
                     _deferredDespawns.RemoveAt(0);
                     var identity = request.identity;
-                    if (!identity || !_registry.IsRegistered(request.id, identity) ||
-                        (identity.GetNetworkID(_asServer) ?? identity.id) != request.id)
+                    if (!identity || _registeredId(identity) != request.id)
                         continue;
 
                     if (request.tree is null)
-                        ManualDespawn(identity);
+                        _manual(identity);
                     else if (request.tree)
-                        Despawn(request.tree, request.bypassPermissions, request.bypassBroadcast,
+                        _despawn(request.tree, request.bypassPermissions, request.bypassBroadcast,
                             request.destroyAsync, request.msPerFrame);
                 }
             }

@@ -28,6 +28,20 @@ namespace PurrNet.Tests
         }
 
         [Test]
+        public void AllocationKeepsScopeAndOnlyAdvancesPastNewerObservedIds()
+        {
+            var player = new PlayerID(6, false);
+            Assert.AreEqual(new NetworkID(0, player), _registry.Reserve(player, 3));
+            Assert.Throws<System.ArgumentOutOfRangeException>(() => _registry.Reserve(player, 0));
+            Assert.AreEqual(new NetworkID(3, player), _registry.Reserve(player));
+            _registry.Observe(new NetworkID(7));
+            _registry.Observe(new NetworkID(2));
+            Assert.AreEqual(new NetworkID(8), _registry.Reserve(default));
+            _registry.ResetAllocation();
+            Assert.AreEqual(new NetworkID(0), _registry.Reserve(default));
+        }
+
+        [Test]
         public void DestroyingOneInstanceDoesNotBlockItsReplacementWithTheSameId()
         {
             var id = new NetworkID(10);

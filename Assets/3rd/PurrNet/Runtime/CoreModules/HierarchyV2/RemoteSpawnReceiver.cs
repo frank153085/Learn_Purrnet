@@ -161,12 +161,13 @@ namespace PurrNet.Modules
         private async void LoadThenSpawn(SpawnPacket data, bool flushData, PrefabID prefabId)
         {
             int session = _session;
+            bool asServer = _scene.isServer;
             try
             {
                 using var prototype = data.prototype.Clone();
                 using var customData = data.customData.Duplicate();
                 var loaded = await _manager.prefabResolver.LoadPrefabAsync(prefabId);
-                if (session != _session || !_scene.isActive)
+                if (session != _session || !_scene.isActive || _scene.isServer != asServer)
                     return;
                 if (!loaded.prefab)
                 {
