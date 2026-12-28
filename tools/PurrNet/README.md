@@ -137,3 +137,47 @@ $old = & ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/baseline/udp
 性能测试串行运行。默认 3 轮正常网络和 3 轮模拟弱网，各取 300 个服务端 tick。`runs.csv` 保留逐轮数值，`summary.csv` 给出各指标的最小值、中位数和最大值。P95 的汇总是各轮 P95 的中位数。客户端收到的数组首项与队列长度在基线为 0 和 1，而服务端为 7 和 0。完成 S1、S2 后将期望改为 `Fixed`。混版命令和采样边界见 [UDP 说明](Udp/README.md)。
 
 Arena 分 1、2、4、8 房运行。每档等所有客户端准备完毕，预热 30 秒、采样 120 秒。把输出中的 Capacity 目录传给 `Test-ArenaCapacity.ps1 -Results <目录>`，按原始时间戳和逐 tick 数据复核席位、P99 不超过 1000/30 毫秒、频率至少 29.5 Hz。容量结果与最小 UDP 场景的耗时分列。里程碑 A、B、C 使用配套构建所在副本的 `RunRegression.ps1 -Tier Release`，其中已包含 Capacity。
+
+## 冻结重建与最终核对
+
+[任务索引](../../doc/purrnet-plan-index.md)关联 53 项任务和分项记录。[原问题复验](../../doc/purrnet-final-findings.md)列出专项断言迁移。以下命令在仓库根目录运行，每次使用新的输出目录。隔离脚本只接受十六进制提交号或 Git 树号。树号用来在提交前冻结工作，长期复跑推荐使用已提交的版本。隔离工程从指定版本导出，未纳入 Git 的必要输入仍从本机复制并检查摘要。
+
+```powershell
+$old = 'obj/verify/old'
+$candidate = 'obj/verify/current'
+$revision = 'd63e9a3'
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination $old
+& ./tools/PurrNet/Run-PlayMode.ps1 -Destination $candidate -Checkpoint $revision -Stage Fixed `
+    -PreviousResults $old -ReviewCases tools/PurrNet/CurrentCases -Migrations tools/PurrNet/Migrations.csv
+& ./tools/PurrNet/Test-Diagnostics.ps1 -Destination obj/verify/diagnostics -Checkpoint $revision
+& ./tools/PurrNet/Run-ArenaSceneReload.ps1 -Destination obj/verify/reload -Checkpoint $revision
+& ./tools/PurrNet/Protocol/Test-CrossCodec.ps1 -Destination obj/verify/cross -Checkpoint $revision
+& ./tools/PurrNet/Get-ReviewMetrics.ps1 -ProjectPath "$old/Project" -Destination obj/verify/base-metrics
+& ./tools/PurrNet/Get-ReviewMetrics.ps1 -ProjectPath "$candidate/Project" -Destination obj/verify/metrics
+& ./tools/PurrNet/Compare-RuntimeScope.ps1 -Baseline "$old/source-files.csv" -Candidate "$candidate/source-files.csv" `
+    -BaselineTypes obj/verify/base-metrics/types.csv -CandidateTypes obj/verify/metrics/types.csv -Destination obj/verify/scope
+& ./tools/PurrNet/Get-RuntimeCoverage.ps1 -Lcov "$candidate/Coverage/Report/lcov.info" `
+    -Manifest "$candidate/source-files.csv" -Output obj/verify/lines.csv
+```
+
+- `Test-Diagnostics` 在副本中定义 PURRNET_NO_TELEMETRY，检查 6 个测试、编译标志和统计开关的配对耗时。默认编译的同组耗时在 suite.log 内。
+- `Run-ArenaSceneReload` 在完整工程副本中使用现有本地服夹具，检查真实 DuelMap 两次自动烘焙的根顺序、网络身份、预测对象与卸载登记。测试期间会修改副本的测试程序集配置，原场景文件应保持原始哈希。
+- `Test-CrossCodec` 单独构建两个版本的编辑器夹具，原版回读新样本。最终一次调用故意翻转 1 位，需返回失败并指向预定字段。以脚本退出码与 result.json 判断整组结果。
+- `Get-ReviewMetrics` 使用 PowerShell 自带的 Roslyn 和唯一的 Editor 编译响应文件。请使用能解析 C# 9 的 PowerShell 7 环境。统计普通方法的分支、嵌套及局部认知复杂度估计，不含生成后的 IL。每个类、结构体或接口按符号合并分部，枚举和委托不计入类型表。CBO 只计项目内源类型。Groups 使用实例状态及方法调用连通分组。样本重叠的重复行只算一次。
+- `Compare-RuntimeScope` 以原始 503 条路径为约束，按相对路径和换行归一后的哈希统计文件差异。新增 Runtime 文件必须有明确归属。types.csv 对比类型名，重命名计为删除和新增。范围表反映落盘差异，分项文档另记审查理由。
+
+同一检查点可用于 `Run-Compatibility.ps1 -Baseline obj/baseline/game -BuildArena -Checkpoint $revision` 和 `Udp/Build-UdpProbe.ps1 -Checkpoint $revision`，两者都需要提供不同的 `-Destination`。构建后执行编译注册对照、五组 UDP 与单独的性能采样，再执行候选副本中的 Arena Release。容量测量与 UDP 性能采样串行，结果目录使用本次生成的实际路径。
+
+```powershell
+& ./tools/PurrNet/Run-Compatibility.ps1 -Destination obj/verify/game -Baseline obj/baseline/game -Checkpoint $revision -BuildArena
+& ./tools/PurrNet/Protocol/Compare-PackerRegistration.ps1 -Baseline obj/baseline/game -Candidate obj/verify/game -Destination obj/verify/registration
+& ./tools/PurrNet/Protocol/Test-ProtocolComparison.ps1 -Baseline obj/verify/game/first -Destination obj/verify/negative
+& ./tools/PurrNet/Udp/Build-UdpProbe.ps1 -Destination obj/verify/udp -Checkpoint $revision
+# 运行 Udp/README.md 的五组组合与性能采样，此处使用独立的 Arena 工程
+$game = 'obj/verify/game/Project'
+& "$game/Assets/Demos/Arena/Tests/RunRegression.ps1" -Tier Release -Port 22820
+$capacity = Get-ChildItem "$game/obj/ArenaQA" -Directory -Filter 'Capacity-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+& ./tools/PurrNet/Test-ArenaCapacity.ps1 -Results $capacity.FullName
+```
+
+回退演练使用全新输出目录，把检查点与 `-PreviousResults` 同时换成要恢复的版本及其验收输出，必要时加 `-NoCoverage`。逐名核对三份 XML 与输入摘要，无须切换当前工作区或删除后续提交。
