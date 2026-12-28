@@ -66,6 +66,7 @@ namespace PurrNet.Tests
         [Test]
         public void RepeatedFileProfilerCallbacksDoNotLeakOrCloseAnotherCapture()
         {
+            NetworkManager.LoadOrGenerateHashes();
             var go = new GameObject("File profiler test");
             go.SetActive(false);
             var path = Path.Combine(Application.temporaryCachePath, Guid.NewGuid().ToString("N") + ".data");
