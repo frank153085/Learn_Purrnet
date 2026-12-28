@@ -3,21 +3,24 @@
 param(
     [Parameter(Mandatory)][string]$Lcov,
     [Parameter(Mandatory)][string]$Manifest,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [ValidateSet('eadd859','f74359a','0646e97')][string]$BaselineRevision = 'eadd859',
+    [string]$Extractions = "$PSScriptRoot/RuntimeExtractions.csv"
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $Output) { throw "Preserve the existing coverage report: $Output" }
-$scope = @{}
-foreach ($row in Import-Csv -LiteralPath "$PSScriptRoot/RuntimeScope-eadd859.csv") {
-    $scope[$row.RuntimeFile] = $row.Task
-}
-# New source files have no entry in the frozen 503-file inventory.
-$scope['CoreModules/HierarchyV2/HierarchyV2.Lifecycle.cs'] = '1.01'
+. "$PSScriptRoot/RuntimeInventory.ps1"
+$inventory = Get-RuntimeInventory -Revision $BaselineRevision -Extractions $Extractions
+$scope = $inventory.Baseline
+foreach ($entry in $inventory.Additions.GetEnumerator()) { $scope.Add($entry.Key, $entry.Value) }
 $paths = @(Import-Csv -LiteralPath $Manifest | Where-Object Path -like 'Runtime/*' |
     ForEach-Object { $_.Path.Substring(8) })
 if (!$paths.Count) { throw "Missing Runtime inputs in $Manifest" }
-$lines = @{}
-foreach ($path in $paths) { $lines[$path] = @{} }
+$lines = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+foreach ($path in $paths) {
+    if (!$scope.ContainsKey($path)) { throw "No task assigned to $path" }
+    $lines.Add($path, @{})
+}
 # LCOV can contain several records for one source file, including nested classes.
 # A line counts once and is covered if any of those records was hit.
 $current = $null
@@ -42,7 +45,7 @@ $results = foreach ($path in $paths) {
     $covered = 0
     foreach ($hit in $file.Values) { if ($hit) { ++$covered } }
     [pscustomobject]@{
-        Task = $scope[$path] ?? 'Unassigned'
+        Task = $scope[$path]
         RuntimeFile = $path
         Covered = $covered
         Coverable = $file.Count

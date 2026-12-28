@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$BaselineTypes,
     [Parameter(Mandatory)][string]$CandidateTypes,
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateSet('eadd859','f74359a')][string]$BaselineRevision = 'eadd859'
+    [ValidateSet('eadd859','f74359a','0646e97')][string]$BaselineRevision = 'eadd859',
+    [string]$Extractions = "$PSScriptRoot/RuntimeExtractions.csv"
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -20,19 +21,14 @@ function Read-Inventory([string]$Path, [string]$Key) {
     return $rows
 }
 
-$scope = Read-Inventory "$PSScriptRoot/RuntimeScope-eadd859.csv" RuntimeFile
+. "$PSScriptRoot/RuntimeInventory.ps1"
+$inventory = Get-RuntimeInventory -Revision $BaselineRevision -Extractions $Extractions
+$scope = $inventory.Baseline
 $before = Read-Inventory $Baseline Path
 $after = Read-Inventory $Candidate Path
 $oldTypes = Read-Inventory $BaselineTypes Type
 $newTypes = Read-Inventory $CandidateTypes Type
 $prefix = 'Runtime/'
-if ($scope.Count -ne 503) { throw 'Expected the frozen 503-file eadd859 inventory' }
-$additions = @{ 'CoreModules/HierarchyV2/HierarchyV2.Lifecycle.cs' = '1.01' }
-if ($BaselineRevision -eq 'f74359a') {
-    foreach ($file in $additions.Keys) {
-        $scope.Add($file, [pscustomobject]@{ Task = $additions[$file] })
-    }
-}
 if (@($before.Keys | Where-Object { $_.StartsWith($prefix) }).Count -ne $scope.Count) {
     throw "Expected the $($scope.Count)-file $BaselineRevision baseline"
 }
@@ -52,7 +48,7 @@ $files = foreach ($path in $paths) {
     $task = ''
     if ($path.StartsWith($prefix)) {
         $name = $path.Substring($prefix.Length)
-        $task = if ($old) { $scope[$name].Task } else { $additions[$name] }
+        $task = if ($old) { $scope[$name] } else { $inventory.Additions[$name] }
         if (!$task) { throw "No task assigned to $name" }
     }
     [pscustomobject]@{
