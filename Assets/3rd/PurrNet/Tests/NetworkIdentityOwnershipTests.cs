@@ -176,6 +176,7 @@ namespace PurrNet.Tests
             yield break;
         }
 
+        [DontPack]
         private sealed class OwnerVisibilityProbe : NetworkModule
         {
             public override bool ownerOnly => true;

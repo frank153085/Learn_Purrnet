@@ -16,7 +16,7 @@ namespace PurrNet
         private readonly List<IDataListener> _dataListeners;
         private readonly List<IFixedUpdate> _fixedUpdatesListeners;
         private readonly List<IPreFixedUpdate> _preFixedUpdatesListeners;
-        private readonly List<IPostFixedUpdate> _posteFixedUpdatesListeners;
+        private readonly List<IPostFixedUpdate> _postFixedUpdatesListeners;
         private readonly List<IBatch> _batchListeners;
         private readonly List<IPostBatch> _postBatchListeners;
         private readonly List<IDrawGizmos> _drawGizmosListeners;
@@ -24,9 +24,9 @@ namespace PurrNet
         private readonly List<ICleanup> _cleanupListeners;
         private readonly List<IFlushBatchedRPCs> _preBroadcastSentListeners;
         private readonly List<IFlushImmediateRPCs> _immediateFlushListeners;
-        private readonly List<IPromoteToServerModule> _IPromoteToServerModule;
-        private readonly List<ITransferToNewServer> _ITransferToNewServer;
-        private readonly List<IPostTransferToNewServer> _IPostTransferToNewServer;
+        private readonly List<IPromoteToServerModule> _promotionListeners;
+        private readonly List<ITransferToNewServer> _transferListeners;
+        private readonly List<IPostTransferToNewServer> _postTransferListeners;
 
         private readonly IRegisterModules _manager;
         private readonly bool _asServer;
@@ -37,7 +37,7 @@ namespace PurrNet
             _connectionListeners = new List<IConnectionListener>();
             _connectionStateListeners = new List<IConnectionStateListener>();
             _preFixedUpdatesListeners = new List<IPreFixedUpdate>();
-            _posteFixedUpdatesListeners = new List<IPostFixedUpdate>();
+            _postFixedUpdatesListeners = new List<IPostFixedUpdate>();
             _dataListeners = new List<IDataListener>();
             _updateListeners = new List<IUpdate>();
             _fixedUpdatesListeners = new List<IFixedUpdate>();
@@ -47,9 +47,9 @@ namespace PurrNet
             _postBatchListeners = new List<IPostBatch>();
             _preBroadcastSentListeners = new List<IFlushBatchedRPCs>();
             _immediateFlushListeners = new List<IFlushImmediateRPCs>();
-            _IPromoteToServerModule = new List<IPromoteToServerModule>();
-            _ITransferToNewServer = new List<ITransferToNewServer>();
-            _IPostTransferToNewServer = new List<IPostTransferToNewServer>();
+            _promotionListeners = new List<IPromoteToServerModule>();
+            _transferListeners = new List<ITransferToNewServer>();
+            _postTransferListeners = new List<IPostTransferToNewServer>();
             _modulesMap = new Dictionary<Type, INetworkModule>();
             _manager = manager;
             _asServer = asServer;
@@ -94,75 +94,53 @@ namespace PurrNet
                 return;
             }
 
-            bool isClientTransfering = !_asServer && _manager.isTranferingToNewServer;
-            bool transferExistingClientModules = isClientTransfering && hasModules;
+            bool isClientTransferring = !_asServer && _manager.isTranferingToNewServer;
+            bool transferExistingClientModules = isClientTransferring && hasModules;
 
             if (!transferExistingClientModules)
                 UnregisterModules();
 
             _manager.RegisterModules(this, _asServer);
 
-            if (_manager.isPromotingToServer)
-                return;
-
-            if (transferExistingClientModules)
+            if (_manager.isPromotingToServer || transferExistingClientModules)
                 return;
 
             for (int i = 0; i < _modules.Count; i++)
             {
                 _modules[i].Enable(_asServer);
-
-                if (_modules[i] is IConnectionListener connectionListener)
-                    _connectionListeners.Add(connectionListener);
-
-                if (_modules[i] is IConnectionStateListener connectionStateListener)
-                    _connectionStateListeners.Add(connectionStateListener);
-
-                if (_modules[i] is IDataListener dataListener)
-                    _dataListeners.Add(dataListener);
-
-                if (_modules[i] is IFixedUpdate fixedUpdate)
-                    _fixedUpdatesListeners.Add(fixedUpdate);
-
-                if (_modules[i] is IUpdate update)
-                    _updateListeners.Add(update);
-
-                if (_modules[i] is ICleanup cleanup)
-                    _cleanupListeners.Add(cleanup);
-
-                if (_modules[i] is IPreFixedUpdate preFixedUpdate)
-                    _preFixedUpdatesListeners.Add(preFixedUpdate);
-
-                if (_modules[i] is IPostFixedUpdate postFixedUpdate)
-                    _posteFixedUpdatesListeners.Add(postFixedUpdate);
-
-                if (_modules[i] is IDrawGizmos drawGizmos)
-                    _drawGizmosListeners.Add(drawGizmos);
-
-                if (_modules[i] is IBatch batch)
-                    _batchListeners.Add(batch);
-
-                if (_modules[i] is IPostBatch postBatch)
-                    _postBatchListeners.Add(postBatch);
-
-                if (_modules[i] is IFlushBatchedRPCs preBroadcastSent)
-                    _preBroadcastSentListeners.Add(preBroadcastSent);
-
-                if (_modules[i] is IFlushImmediateRPCs immediateFlush)
-                    _immediateFlushListeners.Add(immediateFlush);
-
-                if (_modules[i] is IPromoteToServerModule promoteToServerModule)
-                    _IPromoteToServerModule.Add(promoteToServerModule);
-
-                if (_modules[i] is ITransferToNewServer TransferToNewServer)
-                    _ITransferToNewServer.Add(TransferToNewServer);
-
-                if (_modules[i] is IPostTransferToNewServer PostTransferToNewServer)
-                    _IPostTransferToNewServer.Add(PostTransferToNewServer);
+                Subscribe(_modules[i]);
             }
 
-            if (isClientTransfering)
+            if (isClientTransferring)
                 TransferToNewServer();
+        }
+
+        // Capabilities are independent: e.g. the same module can both tick and flush RPCs.
+        // Promotion moves subscriptions intact; only freshly enabled modules register here.
+        private void Subscribe(INetworkModule module)
+        {
+            AddIfImplemented(module, _connectionListeners);
+            AddIfImplemented(module, _connectionStateListeners);
+            AddIfImplemented(module, _dataListeners);
+            AddIfImplemented(module, _fixedUpdatesListeners);
+            AddIfImplemented(module, _preFixedUpdatesListeners);
+            AddIfImplemented(module, _postFixedUpdatesListeners);
+            AddIfImplemented(module, _batchListeners);
+            AddIfImplemented(module, _postBatchListeners);
+            AddIfImplemented(module, _drawGizmosListeners);
+            AddIfImplemented(module, _updateListeners);
+            AddIfImplemented(module, _cleanupListeners);
+            AddIfImplemented(module, _preBroadcastSentListeners);
+            AddIfImplemented(module, _immediateFlushListeners);
+            AddIfImplemented(module, _promotionListeners);
+            AddIfImplemented(module, _transferListeners);
+            AddIfImplemented(module, _postTransferListeners);
+        }
+
+        private static void AddIfImplemented<T>(INetworkModule module, List<T> listeners)
+        {
+            if (module is T listener)
+                listeners.Add(listener);
         }
 
         public void OnNewConnection(Connection conn, bool asServer)
@@ -209,8 +187,8 @@ namespace PurrNet
 
         public void TriggerOnPostFixedUpdate()
         {
-            for (int i = 0; i < _posteFixedUpdatesListeners.Count; i++)
-                _posteFixedUpdatesListeners[i].PostFixedUpdate();
+            for (int i = 0; i < _postFixedUpdatesListeners.Count; i++)
+                _postFixedUpdatesListeners[i].PostFixedUpdate();
         }
 
         public void TriggerOnBatch()
@@ -249,26 +227,26 @@ namespace PurrNet
 
         public void PromoteToServer()
         {
-            for (int i = 0; i < _IPromoteToServerModule.Count; i++)
-                _IPromoteToServerModule[i].PromoteToServerModule();
+            for (int i = 0; i < _promotionListeners.Count; i++)
+                _promotionListeners[i].PromoteToServerModule();
         }
 
         public void PostPromoteToServer()
         {
-            for (int i = 0; i < _IPromoteToServerModule.Count; i++)
-                _IPromoteToServerModule[i].PostPromoteToServerModule();
+            for (int i = 0; i < _promotionListeners.Count; i++)
+                _promotionListeners[i].PostPromoteToServerModule();
         }
 
         public void TransferToNewServer()
         {
-            for (int i = 0; i < _ITransferToNewServer.Count; i++)
-                _ITransferToNewServer[i].TransferToNewServer();
+            for (int i = 0; i < _transferListeners.Count; i++)
+                _transferListeners[i].TransferToNewServer();
         }
 
         public void PostTransferToNewServer()
         {
-            for (int i = 0; i < _IPostTransferToNewServer.Count; i++)
-                _IPostTransferToNewServer[i].PostTransferToNewServer();
+            for (int i = 0; i < _postTransferListeners.Count; i++)
+                _postTransferListeners[i].PostTransferToNewServer();
         }
 
         public bool Cleanup()
@@ -305,15 +283,15 @@ namespace PurrNet
             _fixedUpdatesListeners.Clear();
             _cleanupListeners.Clear();
             _preFixedUpdatesListeners.Clear();
-            _posteFixedUpdatesListeners.Clear();
+            _postFixedUpdatesListeners.Clear();
             _drawGizmosListeners.Clear();
             _batchListeners.Clear();
             _postBatchListeners.Clear();
             _preBroadcastSentListeners.Clear();
             _immediateFlushListeners.Clear();
-            _IPromoteToServerModule.Clear();
-            _ITransferToNewServer.Clear();
-            _IPostTransferToNewServer.Clear();
+            _promotionListeners.Clear();
+            _transferListeners.Clear();
+            _postTransferListeners.Clear();
         }
 
         public void AddModule(INetworkModule module)
@@ -334,15 +312,15 @@ namespace PurrNet
             _fixedUpdatesListeners.AddRange(other._fixedUpdatesListeners);
             _cleanupListeners.AddRange(other._cleanupListeners);
             _preFixedUpdatesListeners.AddRange(other._preFixedUpdatesListeners);
-            _posteFixedUpdatesListeners.AddRange(other._posteFixedUpdatesListeners);
+            _postFixedUpdatesListeners.AddRange(other._postFixedUpdatesListeners);
             _drawGizmosListeners.AddRange(other._drawGizmosListeners);
             _batchListeners.AddRange(other._batchListeners);
             _postBatchListeners.AddRange(other._postBatchListeners);
             _preBroadcastSentListeners.AddRange(other._preBroadcastSentListeners);
             _immediateFlushListeners.AddRange(other._immediateFlushListeners);
-            _IPromoteToServerModule.AddRange(other._IPromoteToServerModule);
-            _ITransferToNewServer.AddRange(other._ITransferToNewServer);
-            _IPostTransferToNewServer.AddRange(other._IPostTransferToNewServer);
+            _promotionListeners.AddRange(other._promotionListeners);
+            _transferListeners.AddRange(other._transferListeners);
+            _postTransferListeners.AddRange(other._postTransferListeners);
             other.Clear();
 
             PromoteToServer();

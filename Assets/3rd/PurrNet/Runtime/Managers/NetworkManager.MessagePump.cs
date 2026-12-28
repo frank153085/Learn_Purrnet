@@ -74,11 +74,9 @@ namespace PurrNet
                 bool sendAll = _flushAll;
                 _flushAll = false;
 
-                if (manager.serverState == ConnectionState.Connected)
-                    sendAll |= manager._serverModules.FlushImmediateRPCs();
-
-                if (manager.clientState == ConnectionState.Connected && !manager.isLoggingInToNewServer)
-                    sendAll |= manager._clientModules.FlushImmediateRPCs();
+                // Unlike a tick, the server flush can change whether the client is eligible.
+                sendAll |= manager.activeServer?.modules.FlushImmediateRPCs() == true;
+                sendAll |= manager.activeClient?.modules.FlushImmediateRPCs() == true;
 
                 if (!sendAll && _connections.Count == 0)
                     return;

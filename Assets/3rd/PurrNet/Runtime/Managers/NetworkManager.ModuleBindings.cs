@@ -7,11 +7,14 @@ namespace PurrNet
 {
     public sealed partial class NetworkManager
     {
-        // ModulesCollection owns the modules. These bindings cache frequently used
-        // modules and forward their events to the manager for one role.
+        // A role owns its collection, callback bindings and shutdown together. A client
+        // retained for migration keeps all three until it is promoted or released.
         private sealed partial class ModuleBindings
         {
             private readonly bool _asServer;
+            private ModulesCollection _modules;
+            public ref readonly ModulesCollection modules => ref _modules;
+            public bool isTicking { get; private set; }
 
             public TickManager ticks { get; private set; }
             public PlayersManager players { get; private set; }
@@ -27,6 +30,16 @@ namespace PurrNet
             public ModuleBindings(bool asServer)
             {
                 _asServer = asServer;
+            }
+
+            // Bindings exist before Awake so callers can register spawn validators first.
+            public void Initialize(IRegisterModules owner) => _modules = new ModulesCollection(owner, _asServer);
+
+            public void StartModules(NetworkManager manager)
+            {
+                isTicking = false;
+                _modules.RegisterModules();
+                manager._subscriptions.Start(manager, _asServer);
             }
 
             // GenericTransport registers modules before starting the socket. A stop
@@ -77,6 +90,7 @@ namespace PurrNet
                 }
 
                 ticks = next;
+                isTicking = ticks != null;
                 if (ticks == null)
                     return;
 
@@ -158,6 +172,13 @@ namespace PurrNet
             // queues its own teardown, even when both roles use the same transport.
             public void OnDisconnected(bool preserveClient = false) => cleanupPending = _asServer || !preserveClient;
 
+            // A migration can fail before a socket ever emits Disconnected.
+            public void CleanupIfDisconnected(ConnectionState state)
+            {
+                if (state == ConnectionState.Disconnected && _modules.hasModules)
+                    OnDisconnected();
+            }
+
             public void CancelCleanup() => cleanupPending = false;
 
             public ConnectionState GetConnectionState(ConnectionState transportState) =>
@@ -165,7 +186,7 @@ namespace PurrNet
                     ? ConnectionState.Disconnecting
                     : transportState;
 
-            public void Cleanup(NetworkManager manager, in ModulesCollection modules, bool destroying)
+            public void Cleanup(NetworkManager manager, bool destroying)
             {
                 if (destroying)
                 {
@@ -185,11 +206,8 @@ namespace PurrNet
                     if (!modules.Cleanup()) return;
                 }
 
-                if (_asServer)
-                {
-                    manager._isServerTicking = false;
-                    BindServerHierarchy(null);
-                }
+                isTicking = false;
+                if (_asServer) BindServerHierarchy(null);
 
                 modules.UnregisterModules();
                 BindTicks(manager, null);

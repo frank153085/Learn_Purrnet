@@ -12,8 +12,6 @@ namespace PurrNet
                 var tickManager = new TickManager(manager._tickRate, manager, connBroadcaster, _asServer, manager._maxTicksPerFrame);
 
                 BindTicks(manager, tickManager);
-                if (_asServer)
-                    manager._isServerTicking = true;
 
                 broadcast = connBroadcaster;
 
@@ -96,41 +94,42 @@ namespace PurrNet
 #endif
             }
 
-            public void AdoptPromoted(NetworkManager manager, in ModulesCollection modules, ModuleBindings client)
+            public void PromoteFrom(NetworkManager manager, in ModulesCollection target, ModuleBindings client)
             {
+                target.MigrateFrom(client._modules);
                 // Promotion moves the same instances between collections. Detach the
                 // client role first. A migrated module can also carry an old listener
                 // even when it is no longer in either role's cache.
                 client.BindTicks(manager, null);
-                modules.TryGetModule(out TickManager ticks);
+                target.TryGetModule(out TickManager ticks);
                 BindTicks(manager, ticks);
-                manager._isServerTicking = ticks != null;
 
                 client.BindPlayers(manager, null);
-                modules.TryGetModule(out PlayersManager players);
+                target.TryGetModule(out PlayersManager players);
                 UnsubscribePlayerModuleEvents(manager, players);
                 BindPlayers(manager, players);
 
                 client.BindScenePlayers(manager, null);
-                modules.TryGetModule(out ScenePlayersModule scenePlayers);
+                target.TryGetModule(out ScenePlayersModule scenePlayers);
                 UnsubscribeScenePlayersModuleEvents(manager, scenePlayers);
                 BindScenePlayers(manager, scenePlayers);
 
-                modules.TryGetModule(out AuthModule auth);
+                target.TryGetModule(out AuthModule auth);
                 BindServerAuth(manager, auth);
 
-                modules.TryGetModule(out broadcast);
-                modules.TryGetModule(out playersBroadcast);
-                modules.TryGetModule(out scenes);
-                modules.TryGetModule(out delta);
-                modules.TryGetModule(out rpc);
-                modules.TryGetModule(out lod);
+                target.TryGetModule(out broadcast);
+                target.TryGetModule(out playersBroadcast);
+                target.TryGetModule(out scenes);
+                target.TryGetModule(out delta);
+                target.TryGetModule(out rpc);
+                target.TryGetModule(out lod);
 
-                modules.TryGetModule(out HierarchyFactory hierarchy);
+                target.TryGetModule(out HierarchyFactory hierarchy);
                 BindServerHierarchy(hierarchy, promoted: true);
 
                 client.ClearSessionReferences();
                 client.CancelCleanup();
+                manager._subscriptions.Promote(manager);
             }
         }
     }

@@ -11,6 +11,20 @@ namespace PurrNet.Utils
         public static HashSet<Assembly> Find(Assembly[] loaded, Assembly target)
         {
             var names = new Dictionary<Assembly, string>();
+            var references = ReadReferences(loaded, names);
+            var eligible = FindDependents(references, target.GetName().Name);
+            var result = new HashSet<Assembly>();
+            foreach (var assembly in loaded)
+            {
+                if (assembly == null) continue;
+                if (assembly == target || !names.TryGetValue(assembly, out var name) || eligible.Contains(name))
+                    result.Add(assembly);
+            }
+            return result;
+        }
+
+        private static Dictionary<string, string[]> ReadReferences(Assembly[] loaded, Dictionary<Assembly, string> names)
+        {
             var references = new Dictionary<string, string[]>(StringComparer.Ordinal);
             for (int i = 0; i < loaded.Length; i++)
             {
@@ -39,6 +53,11 @@ namespace PurrNet.Utils
                 catch { references[name] = null; }
             }
 
+            return references;
+        }
+
+        private static HashSet<string> FindDependents(Dictionary<string, string[]> references, string target)
+        {
             // Walk the reverse graph once, including unresolved and ambiguous names.
             // A closed cycle with no path to the target remains ineligible.
             var dependents = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -49,7 +68,7 @@ namespace PurrNet.Utils
                 if (eligible.Add(name)) pending.Enqueue(name);
             }
 
-            Include(target.GetName().Name);
+            Include(target);
             foreach (var pair in references)
             {
                 if (pair.Value == null)
@@ -77,14 +96,7 @@ namespace PurrNet.Utils
                 foreach (var name in list) Include(name);
             }
 
-            var result = new HashSet<Assembly>();
-            foreach (var assembly in loaded)
-            {
-                if (assembly == null) continue;
-                if (assembly == target || !names.TryGetValue(assembly, out var name) || eligible.Contains(name))
-                    result.Add(assembly);
-            }
-            return result;
+            return eligible;
         }
     }
 }

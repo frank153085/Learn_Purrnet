@@ -100,6 +100,95 @@ namespace PurrNet.Tests
             AssertSpawnValidators(promoted, local, first, second);
         }
 
+        private ModulesCollection RoleModules(bool server)
+        {
+            var role = PrivateRoleField<object>(manager, server ? "_serverBindings" : "_clientBindings");
+            return PrivateRoleField<ModulesCollection>(role, "_modules");
+        }
+
+        private sealed class PhaseProbe : INetworkModule, IRegisterModules, IPreFixedUpdate, IFixedUpdate,
+            IPostFixedUpdate, IBatch, IPostBatch, IPromoteToServerModule
+        {
+            public readonly List<string> events;
+            public Action before;
+            private readonly string _role;
+
+            public PhaseProbe(List<string> events, string role)
+            {
+                this.events = events;
+                _role = role;
+            }
+
+            public bool isPromotingToServer => false;
+            public bool isTranferingToNewServer => false;
+            public void RegisterModules(ModulesCollection modules, bool asServer) => modules.AddModule(this);
+            public void Enable(bool asServer) => events.Add(_role + "enable");
+            public void Disable(bool asServer) => events.Add(_role + "disable");
+            public void PromoteToServerModule() => events.Add(_role + "promote");
+            public void PostPromoteToServerModule() => events.Add(_role + "promoted");
+
+            public void PreFixedUpdate()
+            {
+                events.Add(_role + "pre");
+                before?.Invoke();
+            }
+
+            public void FixedUpdate() => events.Add(_role + "fixed");
+            public void PostFixedUpdate() => events.Add(_role + "post");
+            public void BatchNetworkMessages() => events.Add(_role + "batch");
+            public void PostBatchNetworkMessages() => events.Add(_role + "sent");
+        }
+
+        [Test]
+        public void RoleLifetimePromotionMovesAllCapabilitiesWithoutEnablingTwice()
+        {
+            var events = new List<string>();
+            var probe = new PhaseProbe(events, "");
+            var client = new ModulesCollection(probe, false);
+            var server = new ModulesCollection(probe, true);
+            client.RegisterModules();
+            server.MigrateFrom(client);
+            server.PostPromoteToServer();
+            foreach (var role in new[] { client, server })
+            {
+                role.TriggerOnPreFixedUpdate();
+                role.TriggerOnFixedUpdate();
+                role.TriggerOnPostFixedUpdate();
+                role.TriggerOnBatch();
+                role.TriggerOnPostBatch();
+                role.UnregisterModules();
+            }
+            CollectionAssert.AreEqual(new[]
+            {
+                "enable", "promote", "promoted", "pre", "fixed", "post", "batch", "sent", "disable"
+            }, events);
+        }
+
+        [UnityTest]
+        public IEnumerator RoleLifetimeDisconnectInPreTickFinishesTheCapturedClientPhases()
+        {
+            manager.StartHost();
+            yield return WaitForHost("role phase snapshot");
+            var events = new List<string>();
+            var server = new PhaseProbe(events, "s.");
+            var client = new PhaseProbe(events, "c.");
+            // Observe the real dispatch without tearing down the host to rebuild its module lists.
+            var subscribe = typeof(ModulesCollection).GetMethod("Subscribe", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(subscribe);
+            subscribe.Invoke(RoleModules(true), new object[] { server });
+            subscribe.Invoke(RoleModules(false), new object[] { client });
+            server.before = () =>
+            {
+                server.before = null;
+                manager.StopClient();
+            };
+            yield return WaitFor(manager, () => events.Count >= 10, "client finished its last tick");
+            CollectionAssert.AreEqual(new[]
+            {
+                "s.pre", "c.pre", "s.fixed", "c.fixed", "s.post", "c.post", "s.batch", "c.batch", "s.sent", "c.sent"
+            }, events.GetRange(0, 10));
+        }
+
         private sealed class RoleReleaseProbe : INetworkModule
         {
             public readonly List<bool> released = new();
@@ -113,8 +202,8 @@ namespace PurrNet.Tests
             manager.StartHost();
             yield return WaitForHost("forced module release");
             var probe = new RoleReleaseProbe();
-            PrivateRoleField<ModulesCollection>(manager, "_clientModules").AddModule(probe);
-            PrivateRoleField<ModulesCollection>(manager, "_serverModules").AddModule(probe);
+            RoleModules(false).AddModule(probe);
+            RoleModules(true).AddModule(probe);
             manager.PreserveClientStateForHostMigration();
             manager.StopClient();
             yield return WaitFor(manager, () => manager.clientState == ConnectionState.Disconnected, "preserved client");

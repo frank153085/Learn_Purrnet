@@ -4,7 +4,6 @@ using UnityEditor;
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Reflection;
 using JetBrains.Annotations;
 using PurrNet.Authentication;
 using PurrNet.Logging;
@@ -458,9 +457,6 @@ namespace PurrNet
         /// </summary>
         public NetworkRules networkRules => _networkRules;
 
-        private ModulesCollection _serverModules;
-        private ModulesCollection _clientModules;
-
         /// <summary>
         /// Sets the main instance of the network manager.
         /// This is used for convinience but also for static RPCs and other static functionality.
@@ -570,168 +566,9 @@ namespace PurrNet
             }
         }
 
-        static bool ReferencesAssembly(Assembly asm, string targetSimpleName)
-        {
-            try
-            {
-                if (asm == null) return false;
+        public static void CallAllRegisters() => PackerRegistration.RegisterAll();
 
-                // If it's the same assembly
-                if (string.Equals(asm.GetName().Name, targetSimpleName,
-                        StringComparison.Ordinal)) return true;
-
-                // Check direct references
-                var refs = asm.GetReferencedAssemblies();
-                for (int i = 0; i < refs.Length; i++)
-                {
-                    if (string.Equals(refs[i].Name, targetSimpleName,
-                            StringComparison.Ordinal))
-                        return true;
-                }
-
-                return false;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        static string GetSimpleNameOf(Type t) => t.Assembly.GetName().Name;
-
-        struct TypeRegistrer
-        {
-            public MethodInfo method;
-            public int priority;
-        }
-
-        public static void CallAllRegisters()
-        {
-            var allAssemblies = AppDomain.CurrentDomain.GetAssemblies();
-            var attrAssemblyName = GetSimpleNameOf(typeof(RegisterPackersAttribute));
-            using var methodsToCall = DisposableList<TypeRegistrer>.Create(128);
-
-            for (var index = 0; index < allAssemblies.Length; index++)
-            {
-                var assembly = allAssemblies[index];
-
-                if (!ReferencesAssembly(assembly, attrAssemblyName))
-                    continue;
-
-                var registrationIndex = assembly.GetType(PackerRegistrationEntry.IndexTypeName, false);
-                if (registrationIndex != null)
-                {
-                    var getRegistrations = registrationIndex.GetMethod(PackerRegistrationEntry.IndexMethodName,
-                        BindingFlags.Public | BindingFlags.Static);
-                    var entries = (PackerRegistrationEntry[])getRegistrations.Invoke(null, null);
-                    for (int i = 0; i < entries.Length; i++)
-                    {
-                        var entry = entries[i];
-                        methodsToCall.Add(new TypeRegistrer
-                        {
-                            method = (MethodInfo)MethodBase.GetMethodFromHandle(entry.method, entry.declaringType),
-                            priority = entry.priority
-                        });
-                    }
-                    continue;
-                }
-
-                Type[] types;
-
-                try
-                {
-                    types = assembly.GetTypes();
-                }
-                catch (ReflectionTypeLoadException ex)
-                {
-                    types = ex.Types ?? Array.Empty<Type>();
-                }
-                catch
-                {
-                    continue;
-                }
-
-                for (var j = 0; j < types.Length; j++)
-                {
-                    var type = types[j];
-                    if (type == null)
-                        continue;
-
-                    if (!type.IsAbstract || !type.IsSealed)
-                        continue;
-
-                    MethodInfo[] methods;
-
-                    try
-                    {
-                        methods = type.GetMethods(BindingFlags.Static |
-                                                  BindingFlags.Public |
-                                                  BindingFlags.NonPublic);
-                    }
-                    catch
-                    {
-                        continue; // skip bad type
-                    }
-
-                    for (var m = 0; m < methods.Length; m++)
-                    {
-                        var method = methods[m];
-                        if (!method.IsStatic)
-                            continue;
-
-                        try
-                        {
-                            var attributes = method.GetCustomAttributes(false);
-                            for (var i = 0; i < attributes.Length; i++)
-                            {
-                                var attribute = attributes[i];
-
-                                if (attribute is not RegisterPackersAttribute registerPackersAttribute)
-                                    continue;
-
-                                methodsToCall.Add(new TypeRegistrer
-                                {
-                                    method = method,
-                                    priority = registerPackersAttribute.priority
-                                });
-
-                                // method.Invoke(null, null);
-                                break;
-                            }
-                        }
-                        catch
-                        {
-                            // ignored
-                        }
-                    }
-                }
-            }
-
-            methodsToCall.list.Sort((a, b) => a.priority.CompareTo(b.priority));
-
-            for (var i = 0; i < methodsToCall.Count; i++)
-                methodsToCall[i].method.Invoke(null, null);
-        }
-
-        private static bool _hasGeneratedAlready;
-
-        public static void LoadOrGenerateHashes()
-        {
-            CalculateHashes();
-        }
-
-        [UsedImplicitly]
-        static void CalculateHashes()
-        {
-            if (_hasGeneratedAlready)
-                return;
-
-            _hasGeneratedAlready = true;
-
-            Hasher.ClearState();
-            Manifest.Clear();
-            CallAllRegisters();
-        }
+        public static void LoadOrGenerateHashes() => PackerRegistration.Initialize();
 
 #if !UNITY_EDITOR
         private void OnApplicationQuit()
@@ -805,8 +642,8 @@ namespace PurrNet
             if (!_transportBinding.subscribed)
                 transport = _transport;
 
-            _serverModules = new ModulesCollection(this, true);
-            _clientModules = new ModulesCollection(this, false);
+            _serverBindings.Initialize(this);
+            _clientBindings.Initialize(this);
             UnityLatestUpdate.onPostLatestUpdate += FlushImmediateRPCsLate;
             _ready = true;
 
@@ -852,7 +689,7 @@ namespace PurrNet
         /// <param name="asServer">Whether to get the server module or the client module.</param>
         public bool TryGetModule<T>(out T module, bool asServer) where T : INetworkModule
         {
-            return asServer ? _serverModules.TryGetModule(out module) : _clientModules.TryGetModule(out module);
+            return TryGetModule(asServer, out module);
         }
 
         /// <summary>
@@ -1120,8 +957,6 @@ namespace PurrNet
         void OnPlayerLeftScene(PlayerID player, SceneID scene, bool asServer) =>
             onPlayerLeftScene?.Invoke(player, scene, asServer);
 
-        private bool _isServerTicking;
-
         public event ValidateSpawnAction onClientSpawnValidate
         {
             add => _serverBindings.onClientSpawnValidate += value;
@@ -1133,25 +968,18 @@ namespace PurrNet
             switch (asServer)
             {
                 case true when isPromotingToServer:
-                    RegisterPromotedServerModules(modules);
+                    _serverBindings.PromoteFrom(this, in modules, _clientBindings);
                     return;
                 case false when isTranferingToNewServer && modules.hasModules:
                     // Applied once the new server accepts the login, so an attempt that fails before that leaves
                     // the old session's state in place.
-                    _migration.resetOnLogin = true;
+                    _migration.AwaitLogin(true);
                     return;
             }
 
             var bindings = asServer ? _serverBindings : _clientBindings;
             bindings.Register(this, in modules);
             _subscriptions.Replay(this, asServer);
-        }
-
-        private void RegisterPromotedServerModules(ModulesCollection modules)
-        {
-            modules.MigrateFrom(_clientModules);
-            _serverBindings.AdoptPromoted(this, in _serverModules, _clientBindings);
-            _subscriptions.Promote(this);
         }
 
         private void OnServerPreTick() => onPreTick?.Invoke(true);
@@ -1168,7 +996,7 @@ namespace PurrNet
 
         private void OnClientTick()
         {
-            if (!_isServerTicking)
+            if (!_serverBindings.isTicking)
                 OnTick();
             onTick?.Invoke(false);
         }
@@ -1319,8 +1147,8 @@ namespace PurrNet
 
         private void Update()
         {
-            _serverModules.TriggerOnUpdate();
-            _clientModules.TriggerOnUpdate();
+            _serverBindings.modules.TriggerOnUpdate();
+            _clientBindings.modules.TriggerOnUpdate();
 #if ADDRESSABLES_PURRNET_SUPPORT
             _addressableUsage?.Update();
 #endif
@@ -1353,10 +1181,10 @@ namespace PurrNet
             bool clientConnected = clientState == ConnectionState.Connected;
 
             if (serverConnected)
-                _serverModules.TriggerOnDrawGizmos();
+                _serverBindings.modules.TriggerOnDrawGizmos();
 
             if (clientConnected)
-                _clientModules.TriggerOnDrawGizmos();
+                _clientBindings.modules.TriggerOnDrawGizmos();
         }
 
         static readonly ProfilerMarker _preFixedUpdateMarker = new ProfilerMarker($"NetworkManager.OnPreFixedUpdate");
@@ -1373,23 +1201,25 @@ namespace PurrNet
         private void CleanupModules(bool destroying = false)
         {
             // A client shutdown callback can also request server cleanup in this tick.
-            _clientBindings.Cleanup(this, in _clientModules, destroying);
-            _serverBindings.Cleanup(this, in _serverModules, destroying);
+            _clientBindings.Cleanup(this, destroying);
+            _serverBindings.Cleanup(this, destroying);
         }
+
+        private ModuleBindings activeServer => serverState == ConnectionState.Connected ? _serverBindings : null;
+        private ModuleBindings activeClient =>
+            clientState == ConnectionState.Connected && !_migration.resetOnLogin ? _clientBindings : null;
 
         private void OnTick()
         {
             var delta = tickModule?.tickDelta ?? Time.fixedUnscaledDeltaTime;
-            bool serverConnected = serverState == ConnectionState.Connected;
-            bool clientConnected = clientState == ConnectionState.Connected && !isLoggingInToNewServer;
-
+            // Membership is fixed at tick entry. A receive callback can disconnect
+            // a role, but that role must complete its phases before cleanup.
+            var server = activeServer;
+            var client = activeClient;
             using (_preFixedUpdateMarker.Auto())
             {
-                if (serverConnected)
-                    _serverModules.TriggerOnPreFixedUpdate();
-
-                if (clientConnected)
-                    _clientModules.TriggerOnPreFixedUpdate();
+                server?.modules.TriggerOnPreFixedUpdate();
+                client?.modules.TriggerOnPreFixedUpdate();
             }
 
             using (_receiveMessagesMarker.Auto())
@@ -1397,38 +1227,26 @@ namespace PurrNet
 
             using (_receiveFixedUpdateMarker.Auto())
             {
-                if (serverConnected)
-                    _serverModules.TriggerOnFixedUpdate();
-
-                if (clientConnected)
-                    _clientModules.TriggerOnFixedUpdate();
+                server?.modules.TriggerOnFixedUpdate();
+                client?.modules.TriggerOnFixedUpdate();
             }
 
             using (_receivePostFixedUpdateMarker.Auto())
             {
-                if (serverConnected)
-                    _serverModules.TriggerOnPostFixedUpdate();
-
-                if (clientConnected)
-                    _clientModules.TriggerOnPostFixedUpdate();
+                server?.modules.TriggerOnPostFixedUpdate();
+                client?.modules.TriggerOnPostFixedUpdate();
             }
 
             using (_onBatchMarker.Auto())
             {
-                if (serverConnected)
-                    _serverModules.TriggerOnBatch();
-
-                if (clientConnected)
-                    _clientModules.TriggerOnBatch();
+                server?.modules.TriggerOnBatch();
+                client?.modules.TriggerOnBatch();
             }
 
             using (_onPostBatchMarker.Auto())
             {
-                if (serverConnected)
-                    _serverModules.TriggerOnPostBatch();
-
-                if (clientConnected)
-                    _clientModules.TriggerOnPostBatch();
+                server?.modules.TriggerOnPostBatch();
+                client?.modules.TriggerOnPostBatch();
             }
 
             _messagePump.Send(this, delta);
@@ -1460,14 +1278,10 @@ namespace PurrNet
 
         public void FlushBatchedRPCs()
         {
-            bool serverConnected = serverState == ConnectionState.Connected;
-            bool clientConnected = clientState == ConnectionState.Connected && !isLoggingInToNewServer;
-
-            if (serverConnected)
-                _serverModules.FlushBatchRPCs();
-
-            if (clientConnected)
-                _clientModules.FlushBatchRPCs();
+            var server = activeServer;
+            var client = activeClient;
+            server?.modules.FlushBatchRPCs();
+            client?.modules.FlushBatchRPCs();
         }
 
         private void OnDestroy()
@@ -1612,9 +1426,7 @@ namespace PurrNet
             if (!_ready)
                 Awake();
 
-            _isServerTicking = false;
-            _serverModules.RegisterModules();
-            _subscriptions.Start(this, true);
+            _serverBindings.StartModules(this);
         }
 
         /// <summary>
@@ -1626,15 +1438,12 @@ namespace PurrNet
             if (!_ready)
                 Awake();
 
-            _clientModules.RegisterModules();
-            _subscriptions.Start(this, false);
+            _clientBindings.StartModules(this);
         }
 
         internal void TriggerConnectionLeft(Connection connection, bool asServer)
         {
-            if (asServer)
-                _serverModules.OnLostConnection(connection, true);
-            else _clientModules.OnLostConnection(connection, false);
+            (asServer ? _serverBindings : _clientBindings).modules.OnLostConnection(connection, asServer);
         }
 
         public void InternalUnregisterServerModules()
@@ -1689,13 +1498,8 @@ namespace PurrNet
             if (IsProbeEvent(asServer))
                 return;
 
-            if (asServer)
-                _serverModules.OnNewConnection(conn, true);
-            else
-            {
-                clientToServerConn = conn;
-                _clientModules.OnNewConnection(conn, false);
-            }
+            if (!asServer) clientToServerConn = conn;
+            (asServer ? _serverBindings : _clientBindings).modules.OnNewConnection(conn, asServer);
         }
 
         private void OnLostConnection(Connection conn, DisconnectReason reason, bool asServer)
@@ -1706,17 +1510,17 @@ namespace PurrNet
             if (asServer)
             {
                 _serverBindings.broadcast?.DrainDeferred(conn);
-                _serverModules.OnLostConnection(conn, true);
+                _serverBindings.modules.OnLostConnection(conn, true);
             }
             else
             {
                 // Some transports report the lost connection before the Disconnected state.
                 // Retire the session before draining any queued responses from that connection.
-                if (_clientModules.TryGetModule(out RpcRequestResponseModule requests))
+                if (_clientBindings.modules.TryGetModule(out RpcRequestResponseModule requests))
                     requests.EndSession();
                 _clientBindings.broadcast?.DrainDeferred();
                 clientToServerConn = null;
-                _clientModules.OnLostConnection(conn, false);
+                _clientBindings.modules.OnLostConnection(conn, false);
                 RaiseClientDisconnected(conn, reason);
             }
 #if UNITY_EDITOR
@@ -1730,9 +1534,7 @@ namespace PurrNet
             if (IsProbeEvent(asServer))
                 return;
 
-            if (asServer)
-                _serverModules.OnDataReceived(conn, data, true);
-            else _clientModules.OnDataReceived(conn, data, false);
+            (asServer ? _serverBindings : _clientBindings).modules.OnDataReceived(conn, data, asServer);
         }
 
         private void OnConnectionState(ConnectionState state, bool asServer)
@@ -1765,14 +1567,14 @@ namespace PurrNet
                 isServer = state == ConnectionState.Connected;
                 if (state == ConnectionState.Disconnected)
                     isPromotedHost = false;
-                _serverModules.OnConnectionState(state, true);
+                _serverBindings.modules.OnConnectionState(state, true);
                 onServerConnectionState?.Invoke(state);
                 onAnyServerConnectionState?.Invoke(state);
             }
             else
             {
                 isClient = state == ConnectionState.Connected;
-                _clientModules.OnConnectionState(state, false);
+                _clientBindings.modules.OnConnectionState(state, false);
                 onClientConnectionState?.Invoke(state);
                 onAnyClientConnectionState?.Invoke(state);
             }
@@ -1797,7 +1599,7 @@ namespace PurrNet
         /// <returns>Whether the module was found.</returns>
         public bool TryGetModule<T>(bool asServer, out T module) where T : INetworkModule
         {
-            return asServer ? _serverModules.TryGetModule(out module) : _clientModules.TryGetModule(out module);
+            return (asServer ? _serverBindings : _clientBindings).modules.TryGetModule(out module);
         }
 
         /// <summary>

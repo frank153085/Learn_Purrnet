@@ -27,7 +27,18 @@ namespace PurrNet
 
             // Until the new socket listens, failed probes must not reach the old session.
             public bool probingListen;
-            public bool resetOnLogin;
+            public bool resetOnLogin { get; private set; }
+
+            // A failed attempt can retry with the same modules. Only an accepted
+            // login may reset them; consume the request before notifying modules.
+            public void AwaitLogin(bool reusingClient) => resetOnLogin = reusingClient;
+
+            public void AcceptLogin(in ModulesCollection client)
+            {
+                if (!resetOnLogin) return;
+                resetOnLogin = false;
+                client.TransferToNewServer();
+            }
 
             // A cancellation affects every current run, never one started afterwards.
             private int _cancels;
@@ -257,16 +268,11 @@ namespace PurrNet
                     _transport.StartServerInternalOnly();
             }
 
-            // A transport that reports Connected outside its state event never ended the probe.
+            // Poll-only transports use the same handoff as the Connected event.
             if (_migration.probingListen)
-            {
-                _migration.probingListen = false;
-                InternalRegisterServerModules();
-                OnConnectionState(ConnectionState.Connecting, true);
                 OnConnectionState(ConnectionState.Connected, true);
-            }
 
-            _serverModules.PostPromoteToServer();
+            _serverBindings.modules.PostPromoteToServer();
 
             if (_migration.leaving)
                 return false;
@@ -294,14 +300,7 @@ namespace PurrNet
         private bool isLoggingInToNewServer => _migration.resetOnLogin && clientState == ConnectionState.Connected;
 
         /// <summary>The new server accepted the login: drop the old session's client state before applying it.</summary>
-        internal void ResetClientForNewServer()
-        {
-            if (!_migration.resetOnLogin)
-                return;
-
-            _migration.resetOnLogin = false;
-            _clientModules.TransferToNewServer();
-        }
+        internal void ResetClientForNewServer() => _migration.AcceptLogin(in _clientBindings.modules);
 
         private async System.Threading.Tasks.Task AbortHostMigrationAsync()
         {
@@ -310,14 +309,12 @@ namespace PurrNet
 
             // The client modules are still the old session's (a promotion moves them only once it listens, a
             // transfer resets them only once it logs in), so they can wait for another attempt.
-            bool keepClient = keepClientStateOnFailedHostMigration && !_migration.leaving && _clientModules.hasModules;
+            bool keepClient = keepClientStateOnFailedHostMigration && !_migration.leaving && _clientBindings.modules.hasModules;
             if (keepClient)
                 _migration.preserveClient = true;
-
-            if (!keepClient && clientState == ConnectionState.Disconnected && _clientModules.hasModules)
-                _clientBindings.OnDisconnected();
-            if (serverState == ConnectionState.Disconnected && _serverModules.hasModules)
-                _serverBindings.OnDisconnected();
+            else
+                _clientBindings.CleanupIfDisconnected(clientState);
+            _serverBindings.CleanupIfDisconnected(serverState);
 
             // Nothing ticks once both are down, and the tick is what finishes a stop's cleanup: a server whose listen
             // socket never opened would stay Disconnecting for good, and StartServer would refuse to run again. A
@@ -387,7 +384,7 @@ namespace PurrNet
 
             if (!transferred)
             {
-                _migration.resetOnLogin = false;
+                _migration.AwaitLogin(false);
                 try
                 {
                     await AbortHostMigrationAsync();
@@ -440,12 +437,12 @@ namespace PurrNet
 
                 _clientDisconnect.SetLocalRequest(false);
                 // Also after a login that was lost again right away, or that old login would count for this connection.
-                _migration.resetOnLogin = _clientModules.hasModules;
+                _migration.AwaitLogin(_clientBindings.modules.hasModules);
                 connectStartedAt = Time.unscaledTimeAsDouble;
                 _transport.StartClientInternalOnly();
             }
 
-            _clientModules.PostTransferToNewServer();
+            _clientBindings.modules.PostTransferToNewServer();
             return !_migration.leaving;
         }
 
