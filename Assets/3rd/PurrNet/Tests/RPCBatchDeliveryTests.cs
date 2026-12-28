@@ -17,6 +17,7 @@ namespace PurrNet.Tests
         {
             private PlayerBroadcastDelegate<RPCBatchPacket> _receive;
             public bool loopback;
+            public Action afterSend;
             public readonly Dictionary<PlayerID, int> counts = new();
             public readonly List<bool> sends = new();
             public MTUExceededBehaviour mtuExceededBehaviour => default;
@@ -30,6 +31,7 @@ namespace PurrNet.Tests
                 sends.Add(false);
                 counts.TryGetValue(player, out int count);
                 counts[player] = count + (int)packet.count.value;
+                afterSend?.Invoke();
                 if (loopback)
                     _receive(player, packet, false);
             }
@@ -52,6 +54,37 @@ namespace PurrNet.Tests
 
         [OneTimeSetUp]
         public void RegisterPackers() => NetworkManager.CallAllRegisters();
+
+        [Test]
+        public void DeltaMasksPreserveEveryHeaderKindAcrossAlignedAndShortReads()
+        {
+            var identity = new MinimalIdentityHeader { networkId = new NetworkID(91, A), sceneId = new SceneID(5) };
+            var headers = new[]
+            {
+                default(UnionRPCHeader), Header,
+                new UnionRPCHeader { identityRpc = identity, senderId = A, targetId = B, rpcId = 90 },
+                new UnionRPCHeader { identityRpc = identity, moduleRpc = new MinimalModuleHeader { childId = 4 },
+                    senderId = new PlayerID(1, true), rpcId = 3 },
+                new UnionRPCHeader { staticRpc = Header.staticRpc, identityRpc = identity, targetId = C, rpcId = 5 },
+                new UnionRPCHeader { staticRpc = Header.staticRpc, senderId = new PlayerID(1, true), rpcId = 7 },
+                new UnionRPCHeader { identityRpc = identity, senderId = A, targetId = new PlayerID(2, true), rpcId = 90 }
+            };
+            foreach (var previous in headers)
+            foreach (var next in headers)
+            for (byte prefix = 0; prefix < 8; ++prefix)
+            {
+                using var bits = BitPackerPool.Get();
+                if (prefix > 0) bits.WriteBits(0, prefix);
+                Assert.AreEqual(!previous.Equals(next), UnionRPCHeaderPacking.WriteDelta(bits, previous, next));
+                int end = bits.positionInBits;
+                bits.ResetPositionAndMode(true);
+                if (prefix > 0) bits.ReadBits(prefix);
+                var decoded = Header;
+                UnionRPCHeaderPacking.ReadDelta(bits, previous, ref decoded);
+                Assert.AreEqual(next, decoded);
+                Assert.AreEqual(end, bits.positionInBits);
+            }
+        }
 
         private static RPCModule WithBatches(RPCBatch regular, RPCBatch immediate = null)
         {
@@ -302,6 +335,38 @@ namespace PurrNet.Tests
                 identity.SetIsSpawned(false, true);
                 Object.Destroy(go);
             }
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(true, true)]
+        public void ResetDuringSendCannotReleaseAReplacementBatch(bool shared, bool channelOnly)
+        {
+            var backend = new Backend();
+            using var batch = new RPCBatch(backend, null);
+            using var packer = BitPackerPool.Get();
+            packer.WriteBits(1, 1);
+            var data = new BitData(packer);
+            if (shared)
+                batch.Queue(new[] { A, B, C }, Header, data, Channel.ReliableOrdered);
+            else
+                batch.Queue(A, Header, data, Channel.ReliableOrdered);
+            backend.afterSend = () =>
+            {
+                backend.afterSend = null;
+                batch.Clear();
+                batch.Queue(D, Header, data, Channel.ReliableOrdered);
+            };
+
+            if (channelOnly) batch.FlushChannel(Channel.ReliableOrdered);
+            else batch.Flush();
+
+            Assert.AreEqual(1, backend.sends.Count);
+            Assert.IsTrue(batch.hasPending);
+            batch.Flush();
+            Assert.AreEqual(1, backend.counts[D]);
+            Assert.IsFalse(batch.hasPending);
         }
 
         [TestCase(false)]

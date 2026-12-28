@@ -249,14 +249,12 @@ namespace PurrNet.Modules
         {
             using (_flushMarker.Auto())
             {
-                _groups.Flush(this);
+                if (!_groups.Flush(this)) return;
 
                 for (int i = 0; i < _batchCount; i++)
                 {
                     ref var batch = ref _batches[i];
-                    SendBatch(ref batch);
-                    batch.batchedData?.Dispose();
-                    batch.batchedData = null;
+                    if (!FlushAndRelease(ref batch)) return;
                 }
 
                 _batchCount = 0;
@@ -273,7 +271,7 @@ namespace PurrNet.Modules
             {
                 // Flush and release only groups on this channel; surviving groups on other
                 // channels keep their shared buffers and have their member indices remapped below.
-                _groups.FlushChannel(this, channel);
+                if (!_groups.Flush(this, channel)) return;
 
                 int writeIdx = 0;
                 bool anyMoved = false;
@@ -284,9 +282,7 @@ namespace PurrNet.Modules
 
                     if (batch.key.channel == channel)
                     {
-                        SendBatch(ref batch);
-                        batch.batchedData?.Dispose();
-                        batch.batchedData = null;
+                        if (!FlushAndRelease(ref batch)) return;
                         _batchIndexMap.Remove(batch.key.playerId.id.value, batch.key.channel);
                     }
                     else
@@ -309,6 +305,18 @@ namespace PurrNet.Modules
             }
 
             _local.Drain(this);
+        }
+
+        private bool FlushAndRelease(ref PendingBatchedData batch)
+        {
+            var version = _clearVersion;
+            SendBatch(ref batch);
+            if (version != _clearVersion)
+                return false;
+
+            batch.batchedData?.Dispose();
+            batch.batchedData = null;
+            return true;
         }
 
         private void SendBatch(ref PendingBatchedData batch)
@@ -464,7 +472,8 @@ namespace PurrNet.Modules
 #if UNITY_INCLUDE_TESTS
             if (_playersManager == null)
             {
-                for (int i = 0; i < players.Count; i++)
+                var version = _clearVersion;
+                for (int i = 0; i < players.Count && version == _clearVersion; i++)
                     Send(players[i], count, payload, channel);
                 return;
             }

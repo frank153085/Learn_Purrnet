@@ -59,32 +59,26 @@ namespace PurrNet.Modules
                     _free.Pop().data?.Dispose();
             }
 
-            public void Flush(RPCBatch owner)
+            public bool Flush(RPCBatch owner, Channel? only = null)
             {
+                uint version = owner._clearVersion;
                 for (int g = 0; g < _slots.Count; g++)
                 {
                     var group = _slots[g];
-                    if (group == null)
+                    if (group == null || (only.HasValue && group.channel != only.Value))
                         continue;
 
                     owner.SendGroup(group);
+                    // A synchronous transport can stop the role during Send. Clear has
+                    // already recycled the group and may have reused this slot.
+                    if (version != owner._clearVersion)
+                        return false;
                     Release(owner._batches, g);
                 }
 
-                _slots.Clear();
-            }
-
-            public void FlushChannel(RPCBatch owner, Channel channel)
-            {
-                for (int g = 0; g < _slots.Count; g++)
-                {
-                    var group = _slots[g];
-                    if (group == null || group.channel != channel)
-                        continue;
-
-                    owner.SendGroup(group);
-                    Release(owner._batches, g);
-                }
+                if (!only.HasValue)
+                    _slots.Clear();
+                return true;
             }
 
             public void Clear(PendingBatchedData[] batches)

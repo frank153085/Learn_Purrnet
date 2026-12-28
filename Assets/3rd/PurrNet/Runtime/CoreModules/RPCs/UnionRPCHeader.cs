@@ -267,95 +267,93 @@ namespace PurrNet
                 return false;
             }
 
-            byte oldKind = GetKind(in oldvalue);
-            byte newKind = GetKind(in newvalue);
-            bool kindChanged = newKind != oldKind || newKind == 3;
+            byte kind = GetKind(in newvalue);
+            if (kind == 3)
+                WriteFallback(newvalue, packer);
+            else if (kind == 2)
+                WriteStatic(packer, oldvalue, newvalue, kind != GetKind(in oldvalue));
+            else
+                WriteIdentity(packer, oldvalue, newvalue, kind, kind != GetKind(in oldvalue));
+            return true;
+        }
 
-            if (newKind == 0 || newKind == 1)
-            {
-                var oldId = oldvalue.identityRpc.GetValueOrDefault();
-                var newId = newvalue.identityRpc.GetValueOrDefault();
+        // Every compact header includes this three-bit group. The kind-specific
+        // address fields precede it; the optional module id always follows it.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong CallMask(in UnionRPCHeader previous, in UnionRPCHeader next)
+        {
+            ulong mask = 0;
+            if (previous.rpcId.value != next.rpcId.value) mask |= 1UL;
+            if (!PlayerExactEquals(previous.senderId, next.senderId)) mask |= 2UL;
+            if (!NullablePlayerExactEquals(previous.targetId, next.targetId)) mask |= 4UL;
+            return mask;
+        }
 
-                ulong mask = 0;
-                if (oldId.networkId.id.value != newId.networkId.id.value) mask |= 1UL;
-                if (!PlayerExactEquals(oldId.networkId.scope, newId.networkId.scope)) mask |= 2UL;
-                if (oldId.sceneId.id.value != newId.sceneId.id.value) mask |= 4UL;
-                if (oldvalue.rpcId.value != newvalue.rpcId.value) mask |= 8UL;
-                if (!PlayerExactEquals(oldvalue.senderId, newvalue.senderId)) mask |= 16UL;
-                if (!NullablePlayerExactEquals(oldvalue.targetId, newvalue.targetId)) mask |= 32UL;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteCall(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next, ulong mask)
+        {
+            if ((mask & 1UL) != 0)
+                DeltaPackInteger.WriteDiff32NoFlag(
+                    PackingIntegers.ZigzagEncode((int)(next.rpcId.value - previous.rpcId.value)), packer);
+            if ((mask & 2UL) != 0)
+                WritePlayerChanged(previous.senderId, next.senderId, packer);
+            if ((mask & 4UL) != 0)
+                WriteTargetChanged(previous.targetId, next.targetId, packer);
+        }
 
-                if (newKind == 0)
-                {
-                    if (!kindChanged)
-                        packer.WriteBits(1UL | (mask << 2), 8);
-                    else
-                        packer.WriteBits(3UL | (mask << 4), 10);
-                }
-                else
-                {
-                    var oldMod = oldvalue.moduleRpc.GetValueOrDefault();
-                    var newMod = newvalue.moduleRpc.GetValueOrDefault();
-                    if (oldMod.childId.value != newMod.childId.value) mask |= 64UL;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteIdentity(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next,
+            byte kind, bool changed)
+        {
+            var from = previous.identityRpc.GetValueOrDefault();
+            var to = next.identityRpc.GetValueOrDefault();
+            ulong mask = CallMask(previous, next) << 3;
+            if (from.networkId.id.value != to.networkId.id.value) mask |= 1UL;
+            if (!PlayerExactEquals(from.networkId.scope, to.networkId.scope)) mask |= 2UL;
+            if (from.sceneId.id.value != to.sceneId.id.value) mask |= 4UL;
+            uint child = next.moduleRpc.GetValueOrDefault().childId.value;
+            uint oldChild = previous.moduleRpc.GetValueOrDefault().childId.value;
+            if (kind == 1 && child != oldChild) mask |= 64UL;
 
-                    if (!kindChanged)
-                        packer.WriteBits(1UL | (mask << 2), 9);
-                    else
-                        packer.WriteBits(3UL | (1UL << 2) | (mask << 4), 11);
-                }
+            if (changed)
+                packer.WriteBits(3UL | ((ulong)kind << 2) | (mask << 4), (byte)(10 + kind));
+            else
+                packer.WriteBits(1UL | (mask << 2), (byte)(8 + kind));
 
-                if ((mask & 1UL) != 0)
-                    DeltaPackInteger.WriteDiff64NoFlag(
-                        PackingIntegers.ZigzagEncode((long)(newId.networkId.id.value - oldId.networkId.id.value)), packer);
-                if ((mask & 2UL) != 0)
-                    WritePlayerChanged(oldId.networkId.scope, newId.networkId.scope, packer);
-                if ((mask & 4UL) != 0)
-                    DeltaPackInteger.WriteDiff32NoFlag(
-                        PackingIntegers.ZigzagEncode((int)(newId.sceneId.id.value - oldId.sceneId.id.value)), packer);
-                if ((mask & 8UL) != 0)
-                    DeltaPackInteger.WriteDiff32NoFlag(
-                        PackingIntegers.ZigzagEncode((int)(newvalue.rpcId.value - oldvalue.rpcId.value)), packer);
-                if ((mask & 16UL) != 0)
-                    WritePlayerChanged(oldvalue.senderId, newvalue.senderId, packer);
-                if ((mask & 32UL) != 0)
-                    WriteTargetChanged(oldvalue.targetId, newvalue.targetId, packer);
-                if ((mask & 64UL) != 0)
-                    DeltaPackInteger.WriteDiff32NoFlag(
-                        PackingIntegers.ZigzagEncode((int)(newvalue.moduleRpc.GetValueOrDefault().childId.value -
-                                                           oldvalue.moduleRpc.GetValueOrDefault().childId.value)), packer);
+            if ((mask & 1UL) != 0)
+                DeltaPackInteger.WriteDiff64NoFlag(
+                    PackingIntegers.ZigzagEncode((long)(to.networkId.id.value - from.networkId.id.value)), packer);
+            if ((mask & 2UL) != 0)
+                WritePlayerChanged(from.networkId.scope, to.networkId.scope, packer);
+            if ((mask & 4UL) != 0)
+                DeltaPackInteger.WriteDiff32NoFlag(
+                    PackingIntegers.ZigzagEncode((int)(to.sceneId.id.value - from.sceneId.id.value)), packer);
+            WriteCall(packer, previous, next, mask >> 3);
+            if ((mask & 64UL) != 0)
+                DeltaPackInteger.WriteDiff32NoFlag(PackingIntegers.ZigzagEncode((int)(child - oldChild)), packer);
+        }
 
-                return true;
-            }
+        private static void WriteStatic(BitPacker packer, in UnionRPCHeader previous, in UnionRPCHeader next,
+            bool changed)
+        {
+            uint from = previous.staticRpc.GetValueOrDefault().typeHash;
+            uint to = next.staticRpc.GetValueOrDefault().typeHash;
+            ulong mask = CallMask(previous, next) << 1;
+            if (from != to) mask |= 1UL;
+            if (changed)
+                packer.WriteBits(3UL | (2UL << 2) | (mask << 4), 8);
+            else
+                packer.WriteBits(1UL | (mask << 2), 6);
 
-            if (newKind == 2)
-            {
-                var oldStat = oldvalue.staticRpc.GetValueOrDefault();
-                var newStat = newvalue.staticRpc.GetValueOrDefault();
+            if ((mask & 1UL) != 0)
+                DeltaPackInteger.WriteDiff32NoFlag(PackingIntegers.ZigzagEncode((int)(to - from)), packer);
+            WriteCall(packer, previous, next, mask >> 1);
+        }
 
-                ulong mask = 0;
-                if (oldStat.typeHash != newStat.typeHash) mask |= 1UL;
-                if (oldvalue.rpcId.value != newvalue.rpcId.value) mask |= 2UL;
-                if (!PlayerExactEquals(oldvalue.senderId, newvalue.senderId)) mask |= 4UL;
-                if (!NullablePlayerExactEquals(oldvalue.targetId, newvalue.targetId)) mask |= 8UL;
-
-                if (!kindChanged)
-                    packer.WriteBits(1UL | (mask << 2), 6);
-                else
-                    packer.WriteBits(3UL | (2UL << 2) | (mask << 4), 8);
-
-                if ((mask & 1UL) != 0)
-                    DeltaPackInteger.WriteDiff32NoFlag(
-                        PackingIntegers.ZigzagEncode((int)(newStat.typeHash - oldStat.typeHash)), packer);
-                if ((mask & 2UL) != 0)
-                    DeltaPackInteger.WriteDiff32NoFlag(
-                        PackingIntegers.ZigzagEncode((int)(newvalue.rpcId.value - oldvalue.rpcId.value)), packer);
-                if ((mask & 4UL) != 0)
-                    WritePlayerChanged(oldvalue.senderId, newvalue.senderId, packer);
-                if ((mask & 8UL) != 0)
-                    WriteTargetChanged(oldvalue.targetId, newvalue.targetId, packer);
-
-                return true;
-            }
-
+        // Keep the stream last on two- and three-parameter helpers. Stream-first
+        // signatures with ref parameters are treated as global codecs by the weaver.
+        private static void WriteFallback(in UnionRPCHeader newvalue, BitPacker packer)
+        {
             // Fallback (kind == 3): arbitrary/empty nullable combination
             ulong presence = (newvalue.identityRpc.HasValue ? 1UL : 0UL) |
                              (newvalue.moduleRpc.HasValue ? 2UL : 0UL) |
@@ -370,163 +368,120 @@ namespace PurrNet
             Packer<Size>.Write(packer, newvalue.rpcId);
             Packer<PlayerID>.Write(packer, newvalue.senderId);
             Packer<PlayerID?>.Write(packer, newvalue.targetId);
-            return true;
         }
 
         [UsedByIL]
         public static void ReadDelta(BitPacker packer, UnionRPCHeader oldvalue, ref UnionRPCHeader value)
         {
-            byte kind;
-            uint mask;
+            if (!TryReadMask(packer, oldvalue, out byte kind, out uint mask))
+            {
+                value = oldvalue;
+                return;
+            }
 
+            if (kind == 3)
+            {
+                ReadFallback(mask, ref value, packer);
+                return;
+            }
+
+            // Commit only after every field is available, including the child id.
+            var decoded = oldvalue;
+            if (kind == 2)
+            {
+                uint hash = oldvalue.staticRpc.GetValueOrDefault().typeHash;
+                if ((mask & 1u) != 0)
+                    hash = ReadUIntDiff(packer, hash);
+                decoded.identityRpc = null;
+                decoded.moduleRpc = null;
+                decoded.staticRpc = new MinimalStaticHeader { typeHash = hash };
+                ReadCall(mask >> 1, ref decoded, packer);
+            }
+            else
+            {
+                decoded.staticRpc = null;
+                decoded.identityRpc = ReadIdentity(packer, mask, oldvalue.identityRpc.GetValueOrDefault());
+                ReadCall(mask >> 3, ref decoded, packer);
+                decoded.moduleRpc = null;
+                if (kind == 1)
+                {
+                    uint child = oldvalue.moduleRpc.GetValueOrDefault().childId.value;
+                    if ((mask & 64u) != 0)
+                        child = ReadUIntDiff(packer, child);
+                    decoded.moduleRpc = new MinimalModuleHeader { childId = new Size(child) };
+                }
+            }
+            value = decoded;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool TryReadMask(BitPacker packer, in UnionRPCHeader previous, out byte kind, out uint mask)
+        {
+            kind = 0;
+            mask = 0;
             if (packer.HasReadableBits(11))
             {
                 ulong word = packer.PeekBitsWithoutChecks(11);
                 if ((word & 1UL) == 0)
                 {
                     packer.SkipBitsWithoutChecks(1);
-                    value = oldvalue;
-                    return;
+                    return false;
                 }
 
-                bool kindChanged = (word & 2UL) != 0;
-                kind = kindChanged ? (byte)((word >> 2) & 3UL) : GetKind(in oldvalue);
-                int maskShift = kindChanged ? 4 : 2;
-
-                if (kind == 0)
-                {
-                    mask = (uint)((word >> maskShift) & 0x3FUL);
-                    packer.SkipBitsWithoutChecks(maskShift + 6);
-                }
-                else if (kind == 1)
-                {
-                    mask = (uint)((word >> maskShift) & 0x7FUL);
-                    packer.SkipBitsWithoutChecks(maskShift + 7);
-                }
-                else if (kind == 2)
-                {
-                    mask = (uint)((word >> maskShift) & 0xFUL);
-                    packer.SkipBitsWithoutChecks(maskShift + 4);
-                }
-                else
-                {
-                    mask = (uint)((word >> 4) & 7UL);
-                    packer.SkipBitsWithoutChecks(7);
-                }
+                bool changed = (word & 2UL) != 0;
+                kind = changed ? (byte)((word >> 2) & 3UL) : GetKind(previous);
+                int shift = changed || kind == 3 ? 4 : 2;
+                int width = MaskWidth(kind);
+                mask = (uint)((word >> shift) & ((1UL << width) - 1));
+                packer.SkipBitsWithoutChecks(shift + width);
+                return true;
             }
-            else
+
+            if (!packer.ReadBit())
+                return false;
+            kind = packer.ReadBit() ? (byte)packer.ReadBits(2) : GetKind(previous);
+            mask = (uint)packer.ReadBits(MaskWidth(kind));
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static byte MaskWidth(byte kind) => kind switch { 0 => 6, 1 => 7, 2 => 4, _ => 3 };
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint ReadUIntDiff(BitPacker packer, uint previous) =>
+            (uint)(previous + PackingIntegers.ZigzagDecode((uint)DeltaPackInteger.ReadDiff32NoFlag(packer)));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static MinimalIdentityHeader ReadIdentity(BitPacker packer, uint mask, MinimalIdentityHeader from)
+        {
+            ulong id = from.networkId.id.value;
+            if ((mask & 1u) != 0)
             {
-                if (!packer.ReadBit())
-                {
-                    value = oldvalue;
-                    return;
-                }
-
-                bool kindChanged = packer.ReadBit();
-                kind = kindChanged ? (byte)packer.ReadBits(2) : GetKind(in oldvalue);
-                mask = kind switch
-                {
-                    0 => (uint)packer.ReadBits(6),
-                    1 => (uint)packer.ReadBits(7),
-                    2 => (uint)packer.ReadBits(4),
-                    _ => (uint)packer.ReadBits(3)
-                };
+                long diff = PackingIntegers.ZigzagDecode(DeltaPackInteger.ReadDiff64NoFlag(packer));
+                id = (ulong)((long)id + diff);
             }
+            var scope = from.networkId.scope;
+            if ((mask & 2u) != 0)
+                scope = ReadPlayerChanged(scope, packer);
+            uint scene = from.sceneId.id.value;
+            if ((mask & 4u) != 0)
+                scene = ReadUIntDiff(packer, scene);
+            return new MinimalIdentityHeader { networkId = new NetworkID(id, scope), sceneId = new SceneID((ushort)scene) };
+        }
 
-            if (kind == 0 || kind == 1)
-            {
-                var oldId = oldvalue.identityRpc.GetValueOrDefault();
-                ulong netId = oldId.networkId.id.value;
-                PlayerID scope = oldId.networkId.scope;
-                uint sceneId = oldId.sceneId.id.value;
-                uint rpcId = oldvalue.rpcId.value;
-                PlayerID senderId = oldvalue.senderId;
-                PlayerID? targetId = oldvalue.targetId;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ReadCall(uint mask, ref UnionRPCHeader header, BitPacker packer)
+        {
+            if ((mask & 1u) != 0)
+                header.rpcId = new Size(ReadUIntDiff(packer, header.rpcId.value));
+            if ((mask & 2u) != 0)
+                header.senderId = ReadPlayerChanged(header.senderId, packer);
+            if ((mask & 4u) != 0)
+                header.targetId = ReadTargetChanged(header.targetId, packer);
+        }
 
-                if ((mask & 1u) != 0)
-                {
-                    long diff = PackingIntegers.ZigzagDecode(DeltaPackInteger.ReadDiff64NoFlag(packer));
-                    netId = (ulong)((long)netId + diff);
-                }
-                if ((mask & 2u) != 0)
-                    scope = ReadPlayerChanged(scope, packer);
-                if ((mask & 4u) != 0)
-                {
-                    int diff = PackingIntegers.ZigzagDecode((uint)DeltaPackInteger.ReadDiff32NoFlag(packer));
-                    sceneId = (uint)(sceneId + diff);
-                }
-                if ((mask & 8u) != 0)
-                {
-                    int diff = PackingIntegers.ZigzagDecode((uint)DeltaPackInteger.ReadDiff32NoFlag(packer));
-                    rpcId = (uint)(rpcId + diff);
-                }
-                if ((mask & 16u) != 0)
-                    senderId = ReadPlayerChanged(senderId, packer);
-                if ((mask & 32u) != 0)
-                    targetId = ReadTargetChanged(targetId, packer);
-
-                MinimalModuleHeader? modHeader = null;
-                if (kind == 1)
-                {
-                    uint childId = oldvalue.moduleRpc.GetValueOrDefault().childId.value;
-                    if ((mask & 64u) != 0)
-                    {
-                        int diff = PackingIntegers.ZigzagDecode((uint)DeltaPackInteger.ReadDiff32NoFlag(packer));
-                        childId = (uint)(childId + diff);
-                    }
-                    modHeader = new MinimalModuleHeader { childId = new Size(childId) };
-                }
-
-                value = new UnionRPCHeader
-                {
-                    identityRpc = new MinimalIdentityHeader
-                    {
-                        networkId = new NetworkID(netId, scope),
-                        sceneId = new SceneID((ushort)sceneId)
-                    },
-                    moduleRpc = modHeader,
-                    staticRpc = null,
-                    rpcId = new Size(rpcId),
-                    senderId = senderId,
-                    targetId = targetId
-                };
-                return;
-            }
-
-            if (kind == 2)
-            {
-                uint typeHash = oldvalue.staticRpc.GetValueOrDefault().typeHash;
-                uint rpcId = oldvalue.rpcId.value;
-                PlayerID senderId = oldvalue.senderId;
-                PlayerID? targetId = oldvalue.targetId;
-
-                if ((mask & 1u) != 0)
-                {
-                    int diff = PackingIntegers.ZigzagDecode((uint)DeltaPackInteger.ReadDiff32NoFlag(packer));
-                    typeHash = (uint)(typeHash + diff);
-                }
-                if ((mask & 2u) != 0)
-                {
-                    int diff = PackingIntegers.ZigzagDecode((uint)DeltaPackInteger.ReadDiff32NoFlag(packer));
-                    rpcId = (uint)(rpcId + diff);
-                }
-                if ((mask & 4u) != 0)
-                    senderId = ReadPlayerChanged(senderId, packer);
-                if ((mask & 8u) != 0)
-                    targetId = ReadTargetChanged(targetId, packer);
-
-                value = new UnionRPCHeader
-                {
-                    identityRpc = null,
-                    moduleRpc = null,
-                    staticRpc = new MinimalStaticHeader { typeHash = typeHash },
-                    rpcId = new Size(rpcId),
-                    senderId = senderId,
-                    targetId = targetId
-                };
-                return;
-            }
-
+        private static void ReadFallback(uint mask, ref UnionRPCHeader value, BitPacker packer)
+        {
             // Fallback (kind == 3)
             MinimalIdentityHeader? fbId = null;
             MinimalModuleHeader? fbMod = null;
